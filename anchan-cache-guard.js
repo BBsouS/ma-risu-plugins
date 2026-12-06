@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.7.7
+//@version 0.7.8
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.7
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.8
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,7 +40,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.7.7';
+  const PLUGIN_VERSION = '0.7.8';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const MAX_ASSIST_CHATS = 12;
@@ -607,6 +607,24 @@
     return '[커스텀 프록시/사설 호스트 마스킹됨]';
   }
 
+  function isValidIpv6Address(rawAddr) {
+    if (typeof rawAddr !== 'string' || !rawAddr) return false;
+    const addr = rawAddr.split('%')[0];
+    if (/^::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/i.test(addr)) {
+      return true;
+    }
+    if (addr.includes('::')) {
+      const parts = addr.split('::');
+      if (parts.length !== 2) return false;
+      const left = parts[0] === '' ? [] : parts[0].split(':');
+      const right = parts[1] === '' ? [] : parts[1].split(':');
+      const groups = left.concat(right);
+      if (groups.length > 7) return false;
+      return groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g));
+    }
+    return /^[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){7}$/.test(addr);
+  }
+
   function redactSensitiveText(text) {
     let s = String(text || '');
     if (!s) return '';
@@ -673,14 +691,10 @@
       /(^|[\s"'(\[=])((?:[a-z0-9\u00a1-\uffff-]+\.)+[a-z\u00a1-\uffff-]{2,24}):(\d{2,5})(?:\/[^\s"'<>]*)?/gi,
       (whole, lead, host) => (/[^\x00-\x7f]/.test(host) ? `${lead}[사설 호스트 마스킹됨]` : whole)
     );
-    // 브래킷 IPv6(콜론 최소 2개 또는 ::ffff:IPv4) 최우선 마스킹 -> [88276]/[11719]/[dead]/[18:44:07] 오탐 차단 및 ::ffff:사설IPv4 선행 손상 방지
+    // 브래킷 IPv6 정식 IPv6 문법 검증 후 마스킹 -> [1:2:3]/[dead:beef:cafe]/[aa:bb:cc]/[09:5:32]/[18:44:07]/[:::]/[88276] 오탐 차단 및 ::ffff:사설IPv4 선행 손상 방지
     s = s.replace(
       /\[((?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}|::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?(?:\/[^\s"'<>]*)?/gi,
-      (whole, inner) => {
-        // HH:MM:SS 시각 표기([18:44:07]) 오탐 방지
-        if (!inner.includes('::') && /^\d{1,2}:\d{2}:\d{2}$/.test(inner)) return whole;
-        return '[REDACTED_IPV6]';
-      }
+      (whole, inner) => (isValidIpv6Address(inner) ? '[REDACTED_IPV6]' : whole)
     );
     // 베어 ::ffff:IPv4-mapped IPv6 (사설 IPv4 규칙보다 먼저 매칭해 ::ffff:[REDACTED_PRIVATE_IP] 찌꺼기 방지)
     s = s.replace(
@@ -700,9 +714,7 @@
       /(^|[\s"'(\[=])(?:(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4})(?=$|[\s"',;)\]}])/g,
       (whole, lead) => {
         const body = whole.slice(lead.length);
-        // HH:MM:SS 시각(숫자:숫자:숫자 3그룹, :: 없음) 오탐 방지!
-        if (!body.includes('::') && /^\d{1,2}:\d{2}:\d{2}$/.test(body)) return whole;
-        return `${lead}[REDACTED_IPV6]`;
+        return isValidIpv6Address(body) ? `${lead}[REDACTED_IPV6]` : whole;
       }
     );
     s = s.replace(/\blocalhost:\d{1,5}(?:\/[^\s"'<>]*)?/gi, '[REDACTED_LOCALHOST]');
@@ -3545,6 +3557,7 @@
     let totalUncachedSpendUsd = 0;
     let totalSavedUsd = 0;
     let totalNetSavedUsd = 0;
+    let totalWriteExtraUsd = 0;
     let belowMinTokenLanes = 0;
     const seenBursts = new Set();
     const parallelPrefixHints = [];
@@ -3567,6 +3580,7 @@
           laneUncached += cm.uncachedInputCostUsd + cm.outputCostUsd;
           laneSaved += cm.savedUsd;
           totalNetSavedUsd += cm.netSavedUsd;
+          totalWriteExtraUsd += cm.writeExtraUsd;
         }
       }
       totalCalls += turns.length;
@@ -3638,6 +3652,7 @@
       totalUncachedSpendUsd,
       totalSavedUsd,
       totalNetSavedUsd,
+      totalWriteExtraUsd,
       belowMinTokenLanes,
       parallelPrefixHints,
       rows,
@@ -6185,6 +6200,10 @@
     // 1) 전체 플러그인 요약 전용 감사 Export
     if (scope === 'plugin_summary' && storeRef) {
       const sum = computePluginSummaryMetrics(storeRef);
+      const pSavePct =
+        sum.totalUncachedSpendUsd > 0.00001 && sum.totalNetSavedUsd > 0
+          ? Math.round((sum.totalNetSavedUsd / sum.totalUncachedSpendUsd) * 100)
+          : 0;
       const lines = [
         `# 캐시 감시관 안쨩 v${PLUGIN_VERSION} — 플러그인 통합 캐시 효율 감사 로그`,
         '',
@@ -6196,7 +6215,7 @@
         '## 1. 플러그인 전체 요약',
         `- 활성 플러그인 레인: ${sum.laneCount}개 · 누적 호출: ${sum.totalCalls}회`,
         `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (cached ${formatNumber(sum.totalCachedTokens)} / prompt ${formatNumber(sum.totalPromptTokens)} tok)`,
-        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}` : ''} · 추정 절감액: ${formatUsd(sum.totalSavedUsd)}`,
+        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}${pSavePct > 0 ? ` (-${pSavePct}%)` : ''}` : ''} · 추정 절감액: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
       if (diagnostics) {
         lines.push(
@@ -6268,7 +6287,7 @@
       `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : '미측정 (스트리밍 응답 미기록 또는 기준 턴)'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
       `- 연속 저적중 경보: ${status.lowStreak} / ${config.cacheWarnStreak}턴 (기준 ${config.cacheWarnPct}% 미만)`,
-      `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${formatNumber(effSavedTokens)} tok · 추정 절감액: ${formatUsd(effSavedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}${effUncachedUsd > 0.00001 ? ` · 지출: 실측 ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}` : ''}${effWriteExtraUsd > 0.0001 ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
+      `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${formatNumber(effSavedTokens)} tok · 추정 절감액: ${formatUsd(effSavedUsd)}${effUncachedUsd > 0.00001 ? ` · 지출: 실측 ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}` : ''}${effWriteExtraUsd > 0.0001 ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
     ];
 
     if (status.noCacheControlWarn) {
@@ -6916,7 +6935,7 @@
           ? Math.round(raw.inferredCeilingTokens)
           : null,
       prevTotalBeforeTokens:
-        Number.isFinite(raw.prevTotalBeforeTokens) && raw.prevTotalBeforeTokens >= 4000
+        Number.isFinite(raw.prevTotalBeforeTokens) && raw.prevTotalBeforeTokens > 0
           ? Math.round(raw.prevTotalBeforeTokens)
           : null,
       prevChatIds: Array.isArray(raw.prevChatIds)
@@ -8954,7 +8973,7 @@
     const currentIds = chatItems.map((it) => it.anchorId);
 
     const nextPrevTotalTokens =
-      Number.isFinite(totalBeforeTokens) && totalBeforeTokens >= 4000 ? Math.round(totalBeforeTokens) : null;
+      Number.isFinite(totalBeforeTokens) && totalBeforeTokens > 0 ? Math.round(totalBeforeTokens) : null;
 
     if (chatItems.length <= MIN_KEEP_CHAT_MSGS) {
       // 대화가 짧으면 기존 핀이 사라졌을 때만 리셋
@@ -9043,8 +9062,7 @@
       // 3-C) 구 state 마이그레이션(prevTotalBeforeTokens == null) 방어: 12턴 이상에서 5턴 이상 대량 감소 + 앞쪽 5턴+ 점프
       const jumpedAtLeast5 =
         (prevObjIdx != null && firstCurrObjIdx != null && firstCurrObjIdx - prevObjIdx >= 5) ||
-        firstCurrInPrev >= 5 ||
-        (prevObjIdx == null && firstCurrInPrev < 0);
+        firstCurrInPrev >= 5;
       if (
         state.prevTotalBeforeTokens == null &&
         state.prevChatCount >= 12 &&
@@ -12643,7 +12661,11 @@
 
     const curTel = assistHistory[matchedIdx];
     if (!curTel || curTel.status !== 'applied') return null;
-    if (typeof curTel.trailingPostEstTokens !== 'number' || curTel.trailingPostEstTokens >= GEMINI4_DEADZONE_TOKENS) {
+    const isGeminiFormat = latest.format === 'gemini' || latest.format === 'gemini_interactions';
+    if (
+      (hasDeadzoneDiag || isGeminiFormat) &&
+      (typeof curTel.trailingPostEstTokens !== 'number' || curTel.trailingPostEstTokens >= GEMINI4_DEADZONE_TOKENS)
+    ) {
       return null;
     }
     if (!hasDeadzoneDiag) {
@@ -15746,11 +15768,17 @@
             </div>`;
         }
 
+        const pWriteExtraUsd = pluginSummary ? (pluginSummary.totalWriteExtraUsd || 0) : 0;
+        const pNetSavedUsd = pluginSummary ? (pluginSummary.totalNetSavedUsd || 0) : 0;
+        const pSavedUsd = pluginSummary ? (pluginSummary.totalSavedUsd || 0) : 0;
+        const pHasWriteExtra = pWriteExtraUsd > 0.0001;
+        const pShowNet = pHasWriteExtra && pNetSavedUsd > 0;
+        const pHeadlineUsd = pShowNet ? pNetSavedUsd : pSavedUsd;
         const pSavePct =
           pluginSummary &&
           pluginSummary.totalUncachedSpendUsd > 0.00001 &&
-          pluginSummary.totalNetSavedUsd > 0
-            ? Math.round((pluginSummary.totalNetSavedUsd / pluginSummary.totalUncachedSpendUsd) * 100)
+          pNetSavedUsd > 0
+            ? Math.round((pNetSavedUsd / pluginSummary.totalUncachedSpendUsd) * 100)
             : 0;
         const useChatScope = !isPluginSubLaneView && (st.chatMeasuredCount || 0) > 0;
         const cardSavedTokens = useChatScope ? (st.chatSavedTokens || 0) : (st.totalSavedTokens || 0);
@@ -15759,6 +15787,9 @@
         const cardWriteExtraUsd = useChatScope ? (st.chatWriteExtraUsd || 0) : (st.totalWriteExtraUsd || 0);
         const cardSpendUsd = useChatScope ? (st.chatSpendUsd || 0) : (st.totalSpendUsd || 0);
         const cardUncachedUsd = useChatScope ? (st.chatUncachedSpendUsd || 0) : (st.totalUncachedSpendUsd || 0);
+        const hasWriteExtra = cardWriteExtraUsd > 0.0001;
+        const showNetHeadline = hasWriteExtra && cardNetSavedUsd > 0;
+        const headlineUsd = showNetHeadline ? cardNetSavedUsd : cardSavedUsd;
         const savePct =
           cardUncachedUsd > 0.00001 && cardNetSavedUsd > 0
             ? Math.round((cardNetSavedUsd / cardUncachedUsd) * 100)
@@ -15784,8 +15815,9 @@
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">플러그인 추정 절감액</div>
-                <div class="ag-card-val" style="color:#86efac;">${formatUsd(pluginSummary.totalSavedUsd)}${pSavePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${pSavePct}%)</span>` : ''}</div>
+                <div class="ag-card-val" style="color:#86efac;">${formatUsd(pHeadlineUsd)}${pSavePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${pSavePct}%)</span>` : ''}</div>
                 <div class="ag-card-sub">캐시 히트 ${formatNumber(pluginSummary.totalCachedTokens)} tok</div>
+                ${pHasWriteExtra ? `<div class="ag-card-sub">${pShowNet ? `총할인 ${formatUsd(pSavedUsd)} · 쓰기 +${formatUsd(pWriteExtraUsd)}` : `순절감 ${formatUsd(pNetSavedUsd)} · 쓰기 +${formatUsd(pWriteExtraUsd)}`}</div>` : ''}
               </div>
             </div>`
           : `
@@ -15807,9 +15839,9 @@
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">${useChatScope ? '이번 챗 캐시 절감' : '추정 캐시 절감액'}</div>
-                <div class="ag-card-val" style="color:#86efac;">${formatUsd(cardSavedUsd)}${savePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${savePct}%)</span>` : ''}</div>
+                <div class="ag-card-val" style="color:#86efac;">${formatUsd(headlineUsd)}${savePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${savePct}%)</span>` : ''}</div>
                 <div class="ag-card-sub">${cardUncachedUsd > 0.00001 ? `실측 ${formatUsd(cardSpendUsd)} / 비캐시 ${formatUsd(cardUncachedUsd)}` : '주요 모델 단가 기준'}</div>
-                ${cardWriteExtraUsd > 0.0001 ? `<div class="ag-card-sub">순절감 ${formatUsd(cardNetSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}</div>` : ''}
+                ${hasWriteExtra ? `<div class="ag-card-sub">${showNetHeadline ? `총할인 ${formatUsd(cardSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}` : `순절감 ${formatUsd(cardNetSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}`}</div>` : ''}
               </div>
             </div>`;
 

@@ -1902,8 +1902,8 @@ test('T39: collectionMode main_only skips plugin lanes cleanly while counting sk
 
 // T40. v0.7.1 메타데이터·권한·다중 웨이브·UI 계약 정적 검증
 test('T40: v0.7.1 metadata, monitor_scope arg, opt-in replacer gate, input handler contract, multi-wave timers, and UI contracts', () => {
-  assert.ok(rawSource.includes('//@version 0.7.7'));
-  const verEnd = rawSource.indexOf('//@version 0.7.7') + '//@version 0.7.7'.length;
+  assert.ok(rawSource.includes('//@version 0.7.8'));
+  const verEnd = rawSource.indexOf('//@version 0.7.8') + '//@version 0.7.8'.length;
   assert.ok(Buffer.byteLength(rawSource.slice(0, verEnd), 'utf8') <= 500, '//@version header must stay within 500 UTF-8 bytes');
   const updateUrlLine = '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js';
   assert.ok(rawSource.includes(updateUrlLine), '//@update-url header must be present');
@@ -11085,7 +11085,7 @@ await asyncTest('T139: v0.7.2 custom proxy/plugin aliases, observedModelHint sta
 
 // T140. [v0.7.2] 초대형 Split-Chat 상시 로어북(>1,400 tok) + 후위 assistant 벽 + post system 정적 앵커 승격 & PLUGIN_VERSION/진단 요약 검증
 test('T140: v0.7.2 giant Split-Chat constant lorebook (>1,400 tok) + post wall promotes cleanly under 2,049 deadzone, and PLUGIN_VERSION/export diag match', () => {
-  assert.equal(core.PLUGIN_VERSION, '0.7.7', 'PLUGIN_VERSION must match //@version 0.7.7');
+  assert.equal(core.PLUGIN_VERSION, '0.7.8', 'PLUGIN_VERSION must match //@version 0.7.8');
 
   const summarySkipped = core.formatAssistExportSummary(
     { ...core.createDefaultAssistConfig(), enabled: true, modelScope: 'gemini' },
@@ -14649,7 +14649,7 @@ await asyncTest('T164: v0.7.7 aggregates per-chat actual vs uncached spend with 
   // 3) buildAiConsultExport & buildSafeDiagnosticReport checks
   const mdA = core.buildAiConsultExport(mixedHistory, stA, cfg, 'char1:roomA', null, { scope: 'main' });
   assert.ok(mdA.includes('이번 챗 누적 캐시 히트: 180,000 tok'), `Expected roomA scoped hit count in consult export: ${mdA}`);
-  assert.ok(/추정 절감액: \$[0-9.]+ \(-[0-9]+%\)/.test(mdA), `Expected savings pct in consult export: ${mdA}`);
+  assert.ok(/지출: 실측 \$[0-9.]+ \/ 비캐시 가정 \$[0-9.]+ \(-[0-9]+%\)/.test(mdA), `Expected savings pct next to actual/uncached spend in consult export: ${mdA}`);
   assert.ok(mdA.includes('지출: 실측 $') && mdA.includes('/ 비캐시 가정 $'), `Expected actual/uncached spend in consult export: ${mdA}`);
 
   const mdB = core.buildAiConsultExport(mixedHistory, stB, cfg, 'char1:roomB', null, { scope: 'main' });
@@ -14729,10 +14729,340 @@ await asyncTest('T164: v0.7.7 aggregates per-chat actual vs uncached spend with 
     const anthHtml = h.mockDocument.body.innerHTML;
     assert.ok(anthHtml.includes('이번 챗 캐시 절감'), '4th card label must remain 이번 챗 캐시 절감');
     assert.ok(anthHtml.includes('실측 $') && anthHtml.includes('/ 비캐시 $'), '4th card must keep actual vs uncached 1st sub line');
-    assert.ok(anthHtml.includes('순절감 $') && anthHtml.includes('· 쓰기 +$'), 'Anthropic write extra must render 2nd sub line');
+    assert.ok(anthHtml.includes('총할인 $') && anthHtml.includes('· 쓰기 +$'), 'Anthropic net>0 write extra must render gross+write 2nd sub line');
   } finally {
     await h.triggerUnload();
   }
+});
+
+// T165. [v0.7.8] 외부 리뷰 유효 결함 4건(Anthropic 순절감/할인율 회계 일치 · 브래킷 IPv6 정식 문법 검증 · prevTotalBeforeTokens <4000 완화 & 3-C 조임 · 비-Gemini 전환 안내 2049 제한 해제) 단위 + VM 대시보드 E2E 검증
+await asyncTest('T165: v0.7.8 fixes Anthropic net-savings accounting (main + plugin summary + consult export), strict IPv6 syntax validation, <4000 prevTotalBeforeTokens + 3-C tightening, and non-Gemini transition guard', async () => {
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, chibiTone: false, ttlMode: 'auto' };
+  const tNow = 1765720000000;
+
+  // -------------------------------------------------------------------------
+  // 1) [P1] Anthropic cache-write accounting consistency (Main, Plugin Summary, Consult Export)
+  // -------------------------------------------------------------------------
+  // 1-A) buildAiConsultExport places (-XX%) next to spend comparison, not gross savedUsd
+  const anthTurnNetPos = {
+    id: 't165-anth-pos',
+    ts: tNow - 10000,
+    chatKey: 'char165:roomPos',
+    isLikelyMain: true,
+    isError: false,
+    laneKind: 'main',
+    format: 'anthropic',
+    model: 'claude-sonnet-4-6',
+    urlHost: 'api.anthropic.com',
+    cacheControlCount: 2,
+    usage: { found: true, promptTokens: 100000, cachedTokens: 60000, cacheCreationTokens: 20000, outputTokens: 1000, hitPct: 60, providerType: 'anthropic' },
+    diff: { comparable: true, causeCode: 'append_ok', causeLabel: '정상 추가', prefixMatchPct: 100 },
+  };
+  const stAnthPos = core.evaluateGuardStatus([anthTurnNetPos], cfg, 'char165:roomPos');
+  assert.ok(stAnthPos.chatWriteExtraUsd > 0.0001 && stAnthPos.chatNetSavedUsd > 0 && stAnthPos.chatNetSavedUsd < stAnthPos.chatSavedUsd);
+  const expectedNetPct = Math.round((stAnthPos.chatNetSavedUsd / stAnthPos.chatUncachedSpendUsd) * 100);
+  const mdAnthPos = core.buildAiConsultExport([anthTurnNetPos], stAnthPos, cfg, 'char165:roomPos', null, { scope: 'main' });
+  assert.equal(/추정 절감액: \$[0-9.]+ \(-[0-9]+%\)/.test(mdAnthPos), false, `effSavePct must NOT sit next to gross savedUsd: ${mdAnthPos}`);
+  assert.ok(
+    mdAnthPos.includes(`지출: 실측 ${core.formatUsd(stAnthPos.chatSpendUsd)} / 비캐시 가정 ${core.formatUsd(stAnthPos.chatUncachedSpendUsd)} (-${expectedNetPct}%)`),
+    `effSavePct must sit next to actual/uncached spend comparison: ${mdAnthPos}`
+  );
+  assert.ok(
+    mdAnthPos.includes(`(쓰기 추가 ${core.formatUsd(stAnthPos.chatWriteExtraUsd)} · 순절감 ${core.formatUsd(stAnthPos.chatNetSavedUsd)})`),
+    `Consult export must keep write-extra and net-saved details: ${mdAnthPos}`
+  );
+
+  // 1-B) computePluginSummaryMetrics aggregates totalWriteExtraUsd & totalNetSavedUsd
+  const plugStore = core.createSessionStore();
+  plugStore.pluginLanes.set('lane:anth_mem', {
+    laneId: 'lane:anth_mem',
+    displayName: 'Anthropic Memory',
+    familyLabel: 'Memory',
+    model: 'claude-sonnet-4-6',
+    format: 'anthropic',
+    history: [
+      {
+        id: 'p165-1',
+        ts: tNow,
+        _seq: 1,
+        isError: false,
+        format: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        usage: { found: true, promptTokens: 80000, cachedTokens: 50000, cacheCreationTokens: 15000, outputTokens: 600, hitPct: 62.5, providerType: 'anthropic' },
+        diff: { comparable: true, causeCode: 'plugin_payload_changed', prefixMatchPct: 90 },
+      },
+    ],
+  });
+  const pSum165 = core.computePluginSummaryMetrics(plugStore);
+  assert.ok(pSum165.totalWriteExtraUsd > 0.0001, `Expected plugin summary totalWriteExtraUsd > 0, got ${pSum165.totalWriteExtraUsd}`);
+  assert.ok(pSum165.totalNetSavedUsd > 0 && pSum165.totalNetSavedUsd < pSum165.totalSavedUsd);
+  assert.ok(Math.abs((pSum165.totalSavedUsd - pSum165.totalWriteExtraUsd) - pSum165.totalNetSavedUsd) < 1e-12);
+  assert.ok(Math.abs((pSum165.totalUncachedSpendUsd - pSum165.totalSpendUsd) - pSum165.totalNetSavedUsd) < 1e-12);
+
+  // 1-C) VM Dashboard E2E: (i) net>0 Anthropic headline = netSavedUsd + 2nd sub "총할인 · 쓰기 +",
+  // (ii) plugin_summary view 4th card headline = pNetSavedUsd + 2nd sub "총할인 · 쓰기 +",
+  // (iii) warmup-only net<=0 Anthropic headline = savedUsd ($0.00, no pct badge) + 2nd sub "순절감 -$ · 쓰기 +$"
+  const hPos = createMockRuntimeHarness({ initialArgs: { show_floating: 'off' } });
+  try {
+    await hPos.bootSettle();
+    const baseTime = hPos.getClock();
+    hPos.setFetchLogs([
+      {
+        url: 'https://api.anthropic.com/v1/messages',
+        status: 200,
+        timestamp: baseTime,
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          system: [{ type: 'text', text: 'Main Roleplay System ' + 'M'.repeat(2600), cache_control: { type: 'ephemeral' } }],
+          messages: [
+            { role: 'user', content: 'Hello protagonist in chapter one.' },
+            { role: 'assistant', content: 'Greetings traveler, the rain falls softly.' },
+            { role: 'user', content: 'Continue the Anthropic main turn.' },
+          ],
+        }),
+        response: JSON.stringify({
+          usage: {
+            input_tokens: 20000,
+            cache_read_input_tokens: 60000,
+            cache_creation_input_tokens: 20000,
+            output_tokens: 1000,
+          },
+        }),
+      },
+      {
+        url: 'https://api.anthropic.com/v1/messages',
+        status: 200,
+        timestamp: baseTime + 2000,
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          system: [{ type: 'text', text: 'Translate the following dialogue into Korean accurately. ' + 'T'.repeat(2200), cache_control: { type: 'ephemeral' } }],
+          messages: [{ role: 'user', content: 'Translate: The wind howls outside the tower.' }],
+        }),
+        response: JSON.stringify({
+          usage: {
+            input_tokens: 15000,
+            cache_read_input_tokens: 50000,
+            cache_creation_input_tokens: 15000,
+            output_tokens: 600,
+          },
+        }),
+      },
+    ]);
+    await hPos.openDashboard();
+    await hPos.triggerScanViaOutputHook();
+    await hPos.advanceTime(200);
+
+    const mainHtml = hPos.mockDocument.body.innerHTML;
+    const cmMain = core.estimateTurnCostMetrics(anthTurnNetPos, baseTime);
+    const pctMain = Math.round((cmMain.netSavedUsd / (cmMain.uncachedInputCostUsd + cmMain.outputCostUsd)) * 100);
+    assert.ok(
+      mainHtml.includes(`${core.formatUsd(cmMain.netSavedUsd)}<span`) && mainHtml.includes(`(-${pctMain}%)`),
+      `Main 4th card headline must display netSavedUsd (${core.formatUsd(cmMain.netSavedUsd)}) with (-${pctMain}%): ${mainHtml.slice(0, 400)}`
+    );
+    assert.ok(
+      mainHtml.includes(`총할인 ${core.formatUsd(cmMain.savedUsd)} · 쓰기 +${core.formatUsd(cmMain.writeExtraUsd)}`),
+      `Main 4th card 2nd sub must display gross saved + write extra when net>0`
+    );
+
+    // Switch to plugin_summary tab and verify 4th card accounting consistency!
+    const plugPill = hPos.mockDocument.querySelectorAll('.ag-lane-pill').find((b) => b.getAttribute('data-lane-id') === 'plugin_summary');
+    assert.ok(plugPill, 'Expected plugin_summary lane pill to be rendered');
+    await plugPill.dispatch('click');
+    await hPos.advanceTime(100);
+    const plugHtml = hPos.mockDocument.body.innerHTML;
+    const pctPlug = Math.round((pSum165.totalNetSavedUsd / pSum165.totalUncachedSpendUsd) * 100);
+    assert.ok(
+      plugHtml.includes(`${core.formatUsd(pSum165.totalNetSavedUsd)}<span`) && plugHtml.includes(`(-${pctPlug}%)`),
+      `Plugin summary 4th card headline must display pNetSavedUsd (${core.formatUsd(pSum165.totalNetSavedUsd)}) with (-${pctPlug}%)`
+    );
+    assert.ok(
+      plugHtml.includes(`총할인 ${core.formatUsd(pSum165.totalSavedUsd)} · 쓰기 +${core.formatUsd(pSum165.totalWriteExtraUsd)}`),
+      'Plugin summary 4th card 2nd sub must display gross saved + write extra when net>0'
+    );
+  } finally {
+    await hPos.triggerUnload();
+  }
+
+  // Warmup-only turn (netSavedUsd < 0): headline = cardSavedUsd ($0.00), no pct badge, 2nd sub = "순절감 -$ · 쓰기 +$"
+  const hWarm = createMockRuntimeHarness({ initialArgs: { show_floating: 'off' } });
+  try {
+    await hWarm.bootSettle();
+    hWarm.setFetchLogs([
+      {
+        url: 'https://api.anthropic.com/v1/messages',
+        status: 200,
+        timestamp: hWarm.getClock(),
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-6',
+          system: [{ type: 'text', text: 'Warmup System ' + 'W'.repeat(2600), cache_control: { type: 'ephemeral' } }],
+          messages: [
+            { role: 'user', content: 'Hello protagonist in chapter one.' },
+            { role: 'assistant', content: 'Greetings traveler, the rain falls softly.' },
+            { role: 'user', content: 'First warmup turn.' },
+          ],
+        }),
+        response: JSON.stringify({
+          usage: {
+            input_tokens: 10000,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 40000,
+            output_tokens: 500,
+          },
+        }),
+      },
+    ]);
+    await hWarm.openDashboard();
+    await hWarm.triggerScanViaOutputHook();
+    await hWarm.advanceTime(200);
+    const warmHtml = hWarm.mockDocument.body.innerHTML;
+    assert.ok(warmHtml.includes('>$0.00</div>'), 'Warmup-only net<=0 turn must show $0.00 headline without negative pct badge');
+    assert.equal(/\(-[0-9]+%\)/.test(warmHtml), false, 'Warmup-only net<=0 turn must not show discount percentage badge');
+    assert.ok(warmHtml.includes('순절감 -$') && warmHtml.includes('· 쓰기 +$'), 'Warmup-only net<=0 turn must show 순절감 -$ · 쓰기 +$ in 2nd sub line');
+  } finally {
+    await hWarm.triggerUnload();
+  }
+
+  // -------------------------------------------------------------------------
+  // 2) [P2] redactSensitiveText strict RFC IPv6 syntax validation
+  // -------------------------------------------------------------------------
+  const ipv6Sample = [
+    'p1=[1:2:3]',
+    'p2=[dead:beef:cafe]',
+    'p3=[aa:bb:cc]',
+    'p4=[09:5:32]',
+    'p5=[18:44:07]',
+    'p6=[:::]',
+    'p7=[88276]',
+    'p8=[1::2::3]',
+    'p9=[1:2:3:4::5:6:7:8]',
+    'm1=[::1]',
+    'm2=[::]',
+    'm3=[fe80::1%eth0]',
+    'm4=[2001:db8::1]:8080/v1',
+    'm5=[2001:0db8:85a3:0000:0000:8a2e:0370:7334]',
+    'm6=[::ffff:10.0.0.1]:443',
+  ].join(' | ');
+  const ipv6Out = core.redactSensitiveText(ipv6Sample);
+  for (const keep of ['p1=[1:2:3]', 'p2=[dead:beef:cafe]', 'p3=[aa:bb:cc]', 'p4=[09:5:32]', 'p5=[18:44:07]', 'p6=[:::]', 'p7=[88276]', 'p8=[1::2::3]', 'p9=[1:2:3:4::5:6:7:8]']) {
+    assert.ok(ipv6Out.includes(keep), `Non-IPv6 bracket token "${keep}" must be preserved: ${ipv6Out}`);
+  }
+  for (const masked of ['m1=[REDACTED_IPV6]', 'm2=[REDACTED_IPV6]', 'm3=[REDACTED_IPV6]', 'm4=[REDACTED_IPV6]', 'm5=[REDACTED_IPV6]', 'm6=[REDACTED_IPV6]']) {
+    assert.ok(ipv6Out.includes(masked), `Valid IPv6 "${masked}" must be redacted: ${ipv6Out}`);
+  }
+  for (const leak of ['fe80::1', 'eth0', '2001:db8', '0370:7334', '10.0.0.1', ':8080/v1', ':443']) {
+    assert.equal(ipv6Out.includes(leak), false, `IPv6 redaction leaked "${leak}": ${ipv6Out}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // 3) [P2] prevTotalBeforeTokens < 4000 clamp removal + 3-C firstCurrInPrev < 0 tightening
+  // -------------------------------------------------------------------------
+  const normShort = core.normalizeChatAssistState({ prevTotalBeforeTokens: 1250 });
+  assert.equal(normShort.prevTotalBeforeTokens, 1250, 'normalizeChatAssistState must preserve prevTotalBeforeTokens < 4000');
+  assert.equal(core.normalizeChatAssistState({ prevTotalBeforeTokens: 0 }).prevTotalBeforeTokens, null);
+  assert.equal(core.normalizeChatAssistState({ prevTotalBeforeTokens: -50 }).prevTotalBeforeTokens, null);
+
+  const trimmedMap = core.trimAssistStateMapForStorage(new Map([['c:short', normShort]]), 60000);
+  assert.equal(trimmedMap['c:short'].prevTotalBeforeTokens, 1250, 'Storage serialization must preserve prevTotalBeforeTokens < 4000');
+
+  const gemCtx = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM4 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: false, tailRelocation: false, quantizedWindow: true, systemFreeze: false },
+  };
+  const shortMsgs = [
+    { role: 'system', content: 'Short system prompt.' },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      memo: `short_${i}`,
+      removable: true,
+      content: `Short turn ${i} dialogue line.`,
+    })),
+  ];
+  const resShort = core.applyImplicitCacheAssist(shortMsgs, {
+    type: 'model',
+    chatKey: 'c:short_room',
+    assistConfig: cfgM4,
+    chatState: core.createEmptyChatAssistState(),
+    modelCtx: gemCtx,
+  });
+  assert.ok(
+    resShort.nextChatState.prevTotalBeforeTokens > 0 && resShort.nextChatState.prevTotalBeforeTokens < 4000,
+    `Rooms under 4000 tok must populate prevTotalBeforeTokens after Turn 1, got ${resShort.nextChatState.prevTotalBeforeTokens}`
+  );
+
+  // 3-C tightening: prevTotalBeforeTokens=null, prevChatCount>=12, drop>=5, BUT prevObjIdx==null && firstCurrInPrev<0 -> MUST NOT trigger skippedLtmCut!
+  const legacyNoOverlapState = {
+    ...core.createEmptyChatAssistState(),
+    prevTotalBeforeTokens: null,
+    prevChatCount: 16,
+    prevFirstChatId: 'old_unmatched_0',
+    prevLastChatId: 'old_unmatched_15',
+    prevChatIds: Array.from({ length: 16 }, (_, i) => `old_unmatched_${i}`),
+    windowStartChatId: 'old_unmatched_0',
+  };
+  const disjointChat = Array.from({ length: 10 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    memo: `new_disjoint_${i}`,
+    removable: true,
+    content: `Disjoint message ${i} ` + 'D'.repeat(200),
+  }));
+  const res3C = core.applyImplicitCacheAssist([{ role: 'system', content: 'Sys' }, ...disjointChat], {
+    type: 'model',
+    chatKey: 'c:disjoint3c',
+    assistConfig: cfgM4,
+    chatState: legacyNoOverlapState,
+    modelCtx: gemCtx,
+  });
+  assert.equal(
+    res3C.telemetry.windowSkippedLtmCut,
+    false,
+    '3-C must NOT trigger LTM cut when prevObjIdx==null && firstCurrInPrev<0 (unmatched/replaced IDs)'
+  );
+
+  // -------------------------------------------------------------------------
+  // 4) [P2] findAssistTransitionMatch lifts GEMINI4_DEADZONE_TOKENS cap for non-Gemini (!hasDeadzoneDiag)
+  // -------------------------------------------------------------------------
+  const makeTransitionTurn = (id, format, model) => ({
+    id,
+    ts: tNow,
+    chatKey: 'c165:trans',
+    isLikelyMain: true,
+    isError: false,
+    laneKind: 'main',
+    format,
+    model,
+    urlHost: 'api.example.com',
+    usage: { found: true, promptTokens: 80000, cachedTokens: 1000, cacheCreationTokens: 0, outputTokens: 600, hitPct: 1.3, providerType: format },
+    diff: {
+      comparable: true,
+      causeCode: 'prefix_mutated',
+      causeLabel: 'user #1 앞부분 변동',
+      prefixMatchPct: 45,
+      firstDiff: { segIndex: 1, role: 'user', charOffset: 4000 },
+    },
+    geminiDeadzoneDiag: null,
+  });
+  const histHighTail = [
+    { ts: tNow - 3000, chatKey: 'c165:trans', status: 'applied', trailingPostEstTokens: 3200, staticAnchorPromotedCount: 0, staticAnchorReplayedCount: 4, systemPromotedCount: 0 },
+    { ts: tNow - 60000, chatKey: 'c165:trans', status: 'skipped', reason: 'model_unknown_wait', trailingPostEstTokens: 0 },
+  ];
+
+  // OpenAI & Anthropic with trailingPostEstTokens >= 2049 and !hasDeadzoneDiag -> MUST suppress false red alarm!
+  const stOai = core.evaluateGuardStatus([makeTransitionTurn('t165-oai', 'openai', 'gpt-5')], cfg, 'c165:trans', { assistHistory: histHighTail });
+  assert.equal(stOai.severity, 'ok', 'OpenAI transition turn with trailingPostEstTokens>=2049 (!hasDeadzoneDiag) must show transition guidance');
+  assert.equal(stOai.pillText, '전환');
+  assert.equal(stOai.deadzoneDiag?.transitionSuppressed, true);
+
+  const stAnthTrans = core.evaluateGuardStatus([makeTransitionTurn('t165-anth', 'anthropic', 'claude-sonnet-4-6')], cfg, 'c165:trans', { assistHistory: histHighTail });
+  assert.equal(stAnthTrans.severity, 'ok', 'Anthropic transition turn with trailingPostEstTokens>=2049 (!hasDeadzoneDiag) must show transition guidance');
+  assert.equal(stAnthTrans.pillText, '전환');
+  assert.equal(stAnthTrans.deadzoneDiag?.transitionSuppressed, true);
+
+  // Gemini with trailingPostEstTokens >= 2049 -> MUST STILL reject transition suppression!
+  const stGemHighTail = core.evaluateGuardStatus([makeTransitionTurn('t165-gem', 'gemini', 'gemini-4-carbon')], cfg, 'c165:trans', { assistHistory: histHighTail });
+  assert.equal(stGemHighTail.severity, 'warn', 'Gemini transition turn with trailingPostEstTokens>=2049 must still enforce GEMINI4_DEADZONE_TOKENS cap');
+  assert.equal(stGemHighTail.pillText, 'PF45');
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

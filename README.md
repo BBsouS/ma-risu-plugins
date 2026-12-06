@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.7.7` | 오프라인 KV 캐시 감시관 + 화이트리스트 2중 메인 채팅 판별(보정 ON `beforeRequest` 경량 지문 + 보정 OFF 무권한 `chatObj.message` 교차 대조)·Gemini 4 2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·외부 LTM(AC2 등) 대량 요약 컷 이중 절삭/상한 오염 방지·보정 전환 첫 턴 빨간 오경보 억제·Safari/Firefox `getFetchLogs` URL 오류 배너 감지 및 PocketRisu `v1.18.0+` 안내 정정·`xcustom`/장시간 비스트리밍 안정화·미등록 멀티턴 OOC 보조 모델 자동 분리·Vercel AI Gateway 등 OpenAI 호환 하이브리드 Usage 파싱·프라이버시 전 경로 강화 및 범용 장기기억(LTM) 호환 엔진 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.7.8` | 오프라인 KV 캐시 감시관 + 화이트리스트 2중 메인 채팅 판별(보정 ON `beforeRequest` 경량 지문 + 보정 OFF 무권한 `chatObj.message` 교차 대조)·Gemini 4 2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·외부 LTM(AC2 등) 대량 요약 컷 이중 절삭/상한 오염 방지·보정 전환 첫 턴 빨간 오경보 억제(비-Gemini 포함)·Anthropic 쓰기 추가금 순절감/할인율 회계 일치·브래킷 IPv6 정식 문법 검증·Safari/Firefox `getFetchLogs` URL 오류 배너 감지 및 PocketRisu `v1.18.0+` 안내 정정·`xcustom`/장시간 비스트리밍 안정화·미등록 멀티턴 OOC 보조 모델 자동 분리·Vercel AI Gateway 등 OpenAI 호환 하이브리드 Usage 파싱·프라이버시 전 경로 강화 및 범용 장기기억(LTM) 호환 엔진 |
 
 ---
 
@@ -51,7 +51,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`164/164 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`165/165 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs
