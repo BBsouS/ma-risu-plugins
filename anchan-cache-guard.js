@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.7.10
+//@version 0.7.11
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.10
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.11
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,7 +40,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.7.10';
+  const PLUGIN_VERSION = '0.7.11';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
@@ -505,6 +505,33 @@
     return { in: 1.5, read: 0.25, write: 1.5, write1h: 1.5, out: 6.0 };
   }
 
+  const BENIGN_PREFIX_CODES = new Set([
+    'rewind_or_reroll',
+    'tail_edit',
+    'after_breakpoint_ok',
+    'append_ok',
+    'baseline',
+    'plugin_payload_changed',
+    'stateful_chain',
+    'truncated_log_measured_only',
+  ]);
+
+  function makeNonComparableDiff(currTotalChars, causeCode, causeLabel, segmentMap, prevTotalChars) {
+    return {
+      comparable: false,
+      prefixMatchPct: null,
+      samePrefixChars: 0,
+      prevTotalChars: prevTotalChars || 0,
+      currTotalChars: currTotalChars || 0,
+      firstDiff: null,
+      causeCode,
+      causeLabel,
+      culpritLorebook: null,
+      afterBreakpoint: false,
+      segmentMap: segmentMap || [],
+    };
+  }
+
   function estimateTurnCostMetrics(entry, nowMs) {
     const zero = {
       inputCostUsd: 0,
@@ -548,19 +575,10 @@
     const netSavedUsd = savedUsd - writeExtraUsd;
 
     // 캐시가 깨져 새로 읽힌 입력에 대한 추정 기회비용 (정상 시 ~80% 적중 가정; 정상 편집·리롤·BP 뒤·플러그인 입력 갱신 제외)
-    const benignMissedCauses = new Set([
-      'rewind_or_reroll',
-      'after_breakpoint_ok',
-      'tail_edit',
-      'append_ok',
-      'baseline',
-      'plugin_payload_changed',
-      'stateful_chain',
-    ]);
     let missedExtraUsd = 0;
     if (
       entry.diff?.comparable &&
-      !benignMissedCauses.has(entry.diff.causeCode) &&
+      !BENIGN_PREFIX_CODES.has(entry.diff.causeCode) &&
       entry.diff.prefixMatchPct < 70 &&
       (u.hitPct ?? 100) < 30
     ) {
@@ -695,14 +713,38 @@
     // JSON/키-값 시크릿 (단일·다중 이스케이프된 JSON \"key\":\"val\", \\\"key\\\":\\\"val\\\" 및 따옴표 안 공백 포함 시크릿까지 차단, 일반 영문 문장 오탐 방지)
     const secretKeyAlt =
       '(?:\\bx-[a-z0-9_-]{0,24}(?:api[_-]?key|token|auth|secret|key)|\\brisu[_-]?auth|(?:anthropic|openai|proxy)[_-]?(?:api[_-]?key|key|token|secret|pass(?:word)?)|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|client[_-]?email|project[_-]?id|private[_-]?key(?:[_-]?id)?|set-cookie|cookie|secret|password|authorization)';
-    // 1) 따옴표(또는 1~4중 이스케이프 따옴표 \", \\\")로 감싼 값: 공백 포함·짧은 시크릿(>=4자)까지 닫는 따옴표 직전까지 마스킹
+    // 1) 일반 따옴표(" / ')로 감싼 값(L0): 내부 이스케이프(\" / \\)를 원자적으로 소비(서로소 분기 O(n))하며 닫는 따옴표 직전까지 마스킹
     s = s.replace(
-      new RegExp(`(${secretKeyAlt}(?:\\\\{0,4}["'])?\\s*[:=]\\s*(\\\\{0,4}["']))(?!\\[REDACTED)(?:(?!\\2)[^\\r\\n]){4,4096}(\\2)`, 'gi'),
+      new RegExp(`(${secretKeyAlt}(?:\\\\{0,4}["'])?\\s*[:=]\\s*(["']))(?!\\[REDACTED)(?:\\\\[^\\r\\n]|(?!\\2)[^\\\\\\r\\n]){4,4096}(\\2)`, 'gi'),
       '$1[REDACTED]$3'
     );
-    // 1b) 따옴표 감싼 단독 "token" / "auth" 비숫자 시크릿 값 (숫자 카운터 "token": 1024 나 일반 문장 token budget 오탐 방지)
+    // 1a) 1중 이스케이프 따옴표(\" / \', L1): 내부 이스케이프(\\\", \\\\)를 백슬래시 패리티 기준 서로소 분기로 선형 소비
     s = s.replace(
-      /((?:\\{0,4}["'])(?:token|auth)(?:\\{0,4}["'])\s*:\s*(\\{0,4}["']))(?!\[REDACTED|\d+\2)(?:(?!\2)[^\r\n]){6,4096}(\2)/gi,
+      new RegExp(
+        `(${secretKeyAlt}(?:\\\\{0,4}["'])?\\s*[:=]\\s*(\\\\["']))(?!\\[REDACTED)(?:(?!\\2)(?:\\\\\\\\(?:\\\\\\\\|\\\\["']|[^\\\\\\r\\n])|\\\\(?![\\\\"'\\r\\n])[^\\r\\n]|[^\\\\\\r\\n])){4,4096}(\\2)`,
+        'gi'
+      ),
+      '$1[REDACTED]$3'
+    );
+    // 1a-2) 다중 이스케이프 따옴표(\\\" 등, L2): 7-backslash 내부 따옴표(\\\\\\\")와 8-backslash(\\\\\\\\)를 원자 소비해 4+3 조기 종료 차단
+    s = s.replace(
+      new RegExp(
+        `(${secretKeyAlt}(?:\\\\{0,4}["'])?\\s*[:=]\\s*(\\\\{2,4}["']))(?!\\[REDACTED)(?:(?!\\2)(?:\\\\{4}(?:\\\\{4}|\\\\{3}["']|[^\\\\\\r\\n])|(?!\\\\{4})\\\\{1,3}[^\\\\\\r\\n]|[^\\\\\\r\\n])){4,4096}(\\2)`,
+        'gi'
+      ),
+      '$1[REDACTED]$3'
+    );
+    // 1b) 따옴표 감싼 단독 "token" / "auth" 비숫자 시크릿 값 (L0 / L1 / L2, 숫자 카운터 "token": 1024 나 일반 문장 token budget 오탐 방지)
+    s = s.replace(
+      /((?:\\{0,4}["'])(?:token|auth)(?:\\{0,4}["'])\s*:\s*(["']))(?!\[REDACTED|\d+\2)(?:\\[^\r\n]|(?!\2)[^\\\r\n]){6,4096}(\2)/gi,
+      '$1[REDACTED]$3'
+    );
+    s = s.replace(
+      /((?:\\{0,4}["'])(?:token|auth)(?:\\{0,4}["'])\s*:\s*(\\["']))(?!\[REDACTED|\d+\2)(?:(?!\2)(?:\\\\(?:\\\\|\\["']|[^\\\r\n])|\\(?![\\"'\r\n])[^\r\n]|[^\\\r\n])){6,4096}(\2)/gi,
+      '$1[REDACTED]$3'
+    );
+    s = s.replace(
+      /((?:\\{0,4}["'])(?:token|auth)(?:\\{0,4}["'])\s*:\s*(\\{2,4}["']))(?!\[REDACTED|\d+\2)(?:(?!\2)(?:\\{4}(?:\\{4}|\\{3}["']|[^\\\r\n])|(?!\\{4})\\{1,3}[^\\\r\n]|[^\\\r\n])){6,4096}(\2)/gi,
       '$1[REDACTED]$3'
     );
     // 2) 따옴표 없는 키-값 시크릿
@@ -710,11 +752,11 @@
       new RegExp(`(${secretKeyAlt}\\s*[:=]\\s*)(?!\\[REDACTED|\\\\{0,4}["'])([^\\s"',}\\]\\\\]{4,})`, 'gi'),
       '$1[REDACTED]'
     );
-    // 인증 정보(user@ 또는 user:pass@)가 포함된 HTTP/WS URL 마스킹 (JSON 이스케이프 슬래시 \/ 포함)
-    s = s.replace(/(?:https?|wss?):\\?\/\\?\/[^/\s@\\]+@(?:\\\/|[^\s"'<>\\])+/gi, '[REDACTED_CRED_URL]');
-    // IPv6(IPv4-mapped/zone ID 포함)·언더스코어·유니코드·비표준 포트·JSON 이스케이프 슬래시(\/) 포함 호스트별 사설 프록시 URL 마스킹 및 공식 API 쿼리 제거
+    // 인증 정보(user@ 또는 user:pass@)가 포함된 HTTP/WS URL 마스킹 (단일·다중 JSON 이스케이프 슬래시 \/, \\/ 포함)
+    s = s.replace(/(?:https?|wss?):\\{0,4}\/\\{0,4}\/[^/\s@\\]+@(?:\\{1,4}\/|[^\s"'<>\\])+/gi, '[REDACTED_CRED_URL]');
+    // IPv6(IPv4-mapped/zone ID 포함)·언더스코어·유니코드·비표준 포트·다중 JSON 이스케이프 슬래시(\/, \\/) 포함 호스트별 사설 프록시 URL 마스킹 및 공식 API 쿼리 제거
     s = s.replace(
-      /(https?|wss?):\\?\/\\?\/((?:\[[^\s/"'<>?#\[\]\\]+\]|[^\s/"'<>:?#\[\]\\]+)(?::[^\s/"'<>?#\[\]\\]+)?)(?:(?:\\?\/|[?#])(?:\\\/|[^\s"'<>\\])*)?/gi,
+      /(https?|wss?):\\{0,4}\/\\{0,4}\/((?:\[[^\s/"'<>?#\[\]\\]+\]|[^\s/"'<>:?#\[\]\\]+)(?::[^\s/"'<>?#\[\]\\]+)?)(?:(?:\\{0,4}\/|[?#])(?:\\{1,4}\/|[^\s"'<>\\])*)?/gi,
       (whole, scheme, authority) => {
         if (/^wss?$/i.test(scheme)) return '[사설 URL 마스킹됨]';
         const masked = maskHostForShare(authority);
@@ -1305,6 +1347,11 @@
     const isAnchanAssistTail =
       tailTrim.includes('[An-chan Context Reference') ||
       tailTrim.includes('[Lorebook Reference — world/character context anchored to this turn');
+    const isStrictStandaloneTailCommand =
+      !/["“”'‘’]/.test(tailTrim) &&
+      /^(?:please\s+)?(?:translate|summarize)\b|^(?:다음|아래).{0,28}(?:번역|요약|압축)(?:해\s*줘|해\s*주세요|하십시오|하라|해라)|^(?:장기기억\s*요약|대화\s*로그를)|^(?:choose\s+(?:one\s+)?emotion\b|return\s+only\s+(?:the\s+)?emotion\b|감정\s*(?:태그만|분류만)\s*(?:출력|응답|반환))/i.test(
+        tailHead
+      );
     const isShortTailCommand =
       !isAnchanAssistTail &&
       tailSeg &&
@@ -1312,11 +1359,8 @@
       tailTrim.length > 0 &&
       tailTrim.length < 320 &&
       (assistantTurns === 0 ||
-        tailSeg.role === 'system' ||
-        (!/["“”'‘’]/.test(tailTrim) &&
-          /^(?:please\s+)?(?:translate|summarize)\b|^(?:다음|아래).{0,28}(?:번역|요약|압축)(?:해\s*줘|해\s*주세요|하십시오|하라|해라)|^(?:장기기억\s*요약|대화\s*로그를)/i.test(
-            tailHead
-          )));
+        (tailSeg.role === 'system' && assistantTurns < 2) ||
+        isStrictStandaloneTailCommand);
     const allowTailTaskCheck = !isAnchanAssistTail && ((assistantTurns === 0 && segments.length <= 2) || isShortTailCommand);
     if (allowTailTaskCheck && !checkNegated(tailHead)) {
       for (const re of strongAuxPatterns) {
@@ -2129,23 +2173,25 @@
         u.total_thought_tokens !== undefined;
 
       // Vercel AI Gateway 등 OpenAI 호환 프록시가 cache_creation_input_tokens: 0 등을 병기하거나
-      // OpenAI Responses API가 input_tokens_details를 생략해도 Anthropic 분기로 오인되지 않도록 차단
-      const hasOpenAiShapeFields =
+      // OpenAI Responses API가 input_tokens_details를 생략해도 Anthropic 분기로 오인되지 않도록 차단하되,
+      // LiteLLM/OneAPI 등이 Anthropic usage에 total_tokens만 덧붙인 경우는 Anthropic 분기를 보존
+      const hasExplicitAnthropicCacheFields =
+        u.cache_read_input_tokens !== undefined || u.cache_creation_input_tokens !== undefined;
+      const hasStrictOpenAiShapeFields =
         u.prompt_tokens !== undefined ||
         u.prompt_tokens_details !== undefined ||
         u.completion_tokens !== undefined ||
         u.input_tokens_details !== undefined ||
         u.output_tokens_details !== undefined ||
-        u.total_tokens !== undefined ||
         u.prompt_cache_hit_tokens !== undefined;
+      const hasOpenAiShapeFields =
+        hasStrictOpenAiShapeFields ||
+        (u.total_tokens !== undefined && !hasExplicitAnthropicCacheFields && acc.providerType !== 'anthropic');
 
       const hasAnthropicFields =
         !hasGeminiInteractionsFields &&
         !hasOpenAiShapeFields &&
-        (u.cache_read_input_tokens !== undefined ||
-          u.cache_creation_input_tokens !== undefined ||
-          acc.providerType === 'anthropic' ||
-          u.input_tokens !== undefined);
+        (hasExplicitAnthropicCacheFields || acc.providerType === 'anthropic' || u.input_tokens !== undefined);
 
       if (hasGeminiInteractionsFields) {
         const pt = safeNum(u.total_input_tokens, null);
@@ -2238,7 +2284,11 @@
       errorMessage: null,
     };
 
-    const direct = safeJsonParse(text);
+    let direct = safeJsonParse(text);
+    if (!direct && hasPocketRisuOmittedMarker(text)) {
+      const repaired = repairPocketRisuTruncatedJson(text);
+      if (repaired && repaired.parsed) direct = repaired.parsed;
+    }
     if (direct) {
       extractUsageFromObject(direct, acc);
       if (acc.found) {
@@ -2601,35 +2651,22 @@
 
     // 서버 상태 체인 (previous_interaction_id / previous_response_id)은 서버 측에서 이전 프리픽스를 유지
     if (Array.isArray(currSegs) && currSegs[0]?.role === 'prev_resp') {
-      return {
-        comparable: false,
-        prefixMatchPct: null,
-        samePrefixChars: 0,
-        prevTotalChars: Array.isArray(prevSegs) ? prevSegs.reduce((a, s) => a + s.text.length, 0) : 0,
-        currTotalChars: currSegs.reduce((a, s) => a + s.text.length, 0),
-        firstDiff: null,
-        causeCode: 'stateful_chain',
-        causeLabel: '서버 상태 체인 유지 (previous_interaction_id / previous_response_id)',
-        culpritLorebook: null,
-        afterBreakpoint: false,
-        segmentMap: buildSegmentMapSummary(currSegs, -1, isPluginLane),
-      };
+      return makeNonComparableDiff(
+        currSegs.reduce((a, s) => a + s.text.length, 0),
+        'stateful_chain',
+        '서버 상태 체인 유지 (previous_interaction_id / previous_response_id)',
+        buildSegmentMapSummary(currSegs, -1, isPluginLane),
+        Array.isArray(prevSegs) ? prevSegs.reduce((a, s) => a + s.text.length, 0) : 0
+      );
     }
 
     if (!Array.isArray(prevSegs) || prevSegs.length === 0) {
-      return {
-        comparable: false,
-        prefixMatchPct: null,
-        samePrefixChars: 0,
-        prevTotalChars: 0,
-        currTotalChars: Array.isArray(currSegs) ? currSegs.reduce((a, s) => a + s.text.length, 0) : 0,
-        firstDiff: null,
-        causeCode: 'baseline',
-        causeLabel: '기준 턴 등록 (다음 턴부터 프리픽스 비교 시작)',
-        culpritLorebook: null,
-        afterBreakpoint: false,
-        segmentMap: buildSegmentMapSummary(currSegs, -1, isPluginLane),
-      };
+      return makeNonComparableDiff(
+        Array.isArray(currSegs) ? currSegs.reduce((a, s) => a + s.text.length, 0) : 0,
+        'baseline',
+        '기준 턴 등록 (다음 턴부터 프리픽스 비교 시작)',
+        buildSegmentMapSummary(currSegs, -1, isPluginLane)
+      );
     }
 
     const prevTotalChars = prevSegs.reduce((a, s) => a + s.text.length, 0);
@@ -3015,16 +3052,6 @@
   // =========================================================================
   // 5. 경보 판정 엔진 (채팅방별 격리 · 모델별 최소토큰 · 웜업/스트리밍 분리)
   // =========================================================================
-
-  const BENIGN_PREFIX_CODES = new Set([
-    'rewind_or_reroll',
-    'tail_edit',
-    'after_breakpoint_ok',
-    'append_ok',
-    'baseline',
-    'plugin_payload_changed',
-    'stateful_chain',
-  ]);
 
   function addBoundedSetId(setObj, id, limit = MAX_TTL_ALARM_ENTRY_IDS) {
     if (!id || !(setObj instanceof Set)) return;
@@ -3470,24 +3497,28 @@
       latest.usage.cachedTokens === 0 &&
       (latest.diff?.causeCode === 'baseline' || mainTurns.length <= 1);
 
+    const makeStatus = (fields) => ({
+      measuredHitPct: latestMeasuredHit,
+      lowStreak,
+      lastPrefixPct,
+      hasOpaqueStream,
+      noCacheControlWarn,
+      repeatedWriteWarn,
+      deadzoneWarn,
+      deadzoneDiag,
+      ...costSummaryFields,
+      ttlInfo,
+      ...fields,
+    });
+
     // 2) 경보 우선순위 판정
     // A. 방금 턴 프리픽스 파손 최우선 경보 (브레이크포인트 뒤쪽 변경 · 리롤 · 꼬리 편집 · 플러그인 입력 갱신 · 보정 전환 첫 턴 제외)
-    const benignCodes = new Set([
-      'rewind_or_reroll',
-      'tail_edit',
-      'after_breakpoint_ok',
-      'append_ok',
-      'baseline',
-      'plugin_payload_changed',
-      'stateful_chain',
-      'truncated_log_measured_only',
-    ]);
     const isRealPrefixBreak =
-      !isAssistTransition && lastPrefixPct !== null && lastPrefixPct < prefixWarnPct && !benignCodes.has(latest.diff.causeCode);
+      !isAssistTransition && lastPrefixPct !== null && lastPrefixPct < prefixWarnPct && !BENIGN_PREFIX_CODES.has(latest.diff.causeCode);
 
     if (isRealPrefixBreak) {
       const loreHint = latest.diff.culpritLorebook ? ` [로어북: ${latest.diff.culpritLorebook}]` : '';
-      return {
+      return makeStatus({
         mood: 'angry',
         severity: 'warn',
         pillText: `PF${Math.round(lastPrefixPct)}`,
@@ -3499,16 +3530,7 @@
           ? `삐삐! 프리픽스가 ${lastPrefixPct}%로 쪼개졌슴니다!${loreHint} 원인: ${latest.diff.causeLabel}`
           : `직전 턴 대비 프리픽스 일치율 ${lastPrefixPct}%${loreHint} — ${latest.diff.causeLabel}`,
         measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     // B. 실측 KV 캐시 N연속 급락 (최신 턴이 실측 턴이고 baseline/보정 전환 첫 턴이 아닐 때만 발동 -> 스트리밍/새 세션/보정 전환 시 과거 경보 고착 방지!)
@@ -3521,7 +3543,7 @@
           ? ` · ${latest.diff.causeLabel}`
           : '';
       const writeHint = repeatedWriteWarn ? ' (캐시 반복 재생성 과금 주의)' : '';
-      return {
+      return makeStatus({
         mood: 'angry',
         severity: 'warn',
         pillText: `${Math.round(latestMeasuredHit)}%`,
@@ -3537,22 +3559,12 @@
         bubbleText: config.chibiTone
           ? `삐삐! 최근 ${lowStreak}턴 연속 캐시 적중률이 ${avgPct}%로 떨어졌슴니다!${writeHint}${causeHint}`
           : `최근 ${lowStreak}턴 연속 실측 캐시 적중률 ${avgPct}% (기준 ${warnPct}% 미만)${writeHint}${causeHint}`,
-        measuredHitPct: latestMeasuredHit,
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     // C. Anthropic cache_control 미설정 경고 (채팅방 단위 고정 alertId -> 닫으면 매 턴 부활 방지)
     if (noCacheControlWarn && mainTurns.length >= 2 && (latestMeasuredHit === null || latestMeasuredHit < 5)) {
-      return {
+      return makeStatus({
         mood: 'think',
         severity: 'info',
         pillText: 'BP0',
@@ -3564,21 +3576,12 @@
           ? '삐삐! 클로드 요청인데 cache_control 핀이 하나도 없슴니다! 캐시 포인트 설정을 확인해 주십쇼!'
           : 'Anthropic 요청에 cache_control이 0개입니다. 프롬프트 캐싱 설정을 확인해 주세요.',
         measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     // D. 콜드 스타트(첫 기준 턴) / 캐시 웜업 / 최소 캐시 토큰 미달 / 실측 단발 저적중
     if (isWarmupTurn) {
-      return {
+      return makeStatus({
         mood: 'think',
         severity: 'info',
         pillText: '생성',
@@ -3587,44 +3590,24 @@
           ? `캐시 웜업 완료 (${formatNumber(latest.usage.cacheCreationTokens)}토큰 생성)! 다음 턴부터 적중됨니다!`
           : `캐시 웜업 완료 (${formatNumber(latest.usage.cacheCreationTokens)}토큰 생성)`,
         bubbleText: '',
-        measuredHitPct: latestMeasuredHit,
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     if (isPluginScope && latest.pluginDiag?.belowMinCacheTokens) {
       const minTok = latest.pluginDiag.minCacheTokens || getMinCacheTokensForModel(latest.model, latest.format);
-      return {
+      return makeStatus({
         mood: 'think',
         severity: 'info',
         pillText: '미달',
         alertId: null,
         shortTitle: `최소 캐시 토큰 미달 (${formatNumber(latest.usage?.promptTokens || 0)} < ${formatNumber(minTok)} tok — 프롬프트 파손 아님)`,
         bubbleText: '',
-        measuredHitPct: latestMeasuredHit,
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     // Gemini/OpenAI 첫 기준 턴(0% 콜드 스타트) 전용 안내 -> "실측 0% 빵빵함니다!" 오출력 방지
     if (latest.diff?.causeCode === 'baseline' && (latestMeasuredHit === null || latestMeasuredHit < warnPct)) {
-      return {
+      return makeStatus({
         mood: 'idle',
         severity: 'ok',
         pillText: '기준',
@@ -3633,22 +3616,12 @@
           ? '기준 턴 기록 완료! (첫 턴 0%는 정상, 다음 턴부터 캐시 감시함니다!)'
           : '기준 턴 등록됨 (첫 턴 콜드 스타트 정상, 다음 턴부터 비교)',
         bubbleText: '',
-        measuredHitPct: latestMeasuredHit,
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     // 보정 전환 첫 턴 (직전 미보정/스킵 턴 → 첫 applied 전환으로 1회 분기 · 현재 꼬리 < 2,049 정리 완료)
     if (isAssistTransition) {
-      return {
+      return makeStatus({
         mood: 'idle',
         severity: 'ok',
         pillText: '전환',
@@ -3657,17 +3630,8 @@
           ? `보정 전환 첫 턴 완료! (꼬리 ~${formatNumber(curTransitionTailTok)} tok · 다음 턴부터 적중 기대!)`
           : `보정 전환 첫 턴 완료 (꼬리 ~${formatNumber(curTransitionTailTok)} tok · 다음 턴부터 캐시 적중 기대)`,
         bubbleText: '',
-        measuredHitPct: latestMeasuredHit,
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
         deadzoneWarn: false,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     const latestMinTok = getMinCacheTokensForModel(latest.model, latest.format);
@@ -3679,7 +3643,7 @@
         latestMeasuredHit < warnPct)
     ) {
       const hitText = latestMeasuredHit !== null ? `${latestMeasuredHit}%` : '미측정';
-      return {
+      return makeStatus({
         mood: 'think',
         severity: deadzoneWarn ? 'warn' : 'info',
         pillText: latestMeasuredHit !== null ? `${Math.round(latestMeasuredHit)}%` : 'DZ',
@@ -3696,17 +3660,7 @@
             ? `삐삐! 꼬리가 ~${formatNumber(deadzoneDiag.prevTailEstTokens)} tok으로 2,049 데드존을 넘어서 system만 적중했슴니다! [캐시 보정] 정적 앵커를 확인해 주십쇼!`
             : deadzoneDiag.summary
           : '',
-        measuredHitPct: latestMeasuredHit,
-        lowStreak,
-        lastPrefixPct,
-        hasOpaqueStream,
-        noCacheControlWarn,
-        repeatedWriteWarn,
-        deadzoneWarn,
-        deadzoneDiag,
-        ...costSummaryFields,
-        ttlInfo,
-      };
+      });
     }
 
     // E. 정상 순항
@@ -3717,7 +3671,7 @@
           ? `PF${Math.round(lastPrefixPct)}`
           : 'OK';
 
-    return {
+    return makeStatus({
       mood: hasOpaqueStream && latestMeasuredHit === null && lastPrefixPct === null ? 'think' : 'idle',
       severity: 'ok',
       pillText,
@@ -3745,16 +3699,7 @@
               : '기준 턴 등록됨',
       bubbleText: '',
       measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
-      lowStreak,
-      lastPrefixPct,
-      hasOpaqueStream,
-      noCacheControlWarn,
-      repeatedWriteWarn,
-      deadzoneWarn,
-      deadzoneDiag,
-      ...costSummaryFields,
-      ttlInfo,
-    };
+    });
   }
 
   function computePluginSummaryMetrics(store) {
@@ -3892,7 +3837,6 @@
       mainTurnSeq: 0,
       _entrySeq: 0,
       fastParseCache: new Map(), // LRU Map<fastFp, { kind: 'llm', req } | { kind: 'ignored_media', mediaType }>
-      slotFingerprints: [], // 이전 스캔의 fetchLog 병합 슬롯 지문 목록 (인덱스 기준 신규/리롤 판별)
       clearWatermarkCounts: {}, // Clear 시점의 지문별 무시 카운트
       hasInitialBackfill: false,
       ackedAlertId: null,
@@ -3917,7 +3861,6 @@
         pipeFetchLogRescuedCount: 0,
         recognizedCount: 0,
         ignoredMediaCount: 0,
-        ignoredMediaByType: {},
         skippedPluginCount: 0,
         unrecognizedCount: 0,
         unrecognizedSamples: [],
@@ -3925,8 +3868,6 @@
         hookMode: '',
         hookFireCount: 0,
         hookError: '',
-        inputHookStatus: 'init',
-        inputHookFireCount: 0,
       },
     };
   }
@@ -4001,7 +3942,6 @@
     // 비-LLM 잡로그가 최신 20건을 밀어내는 경우를 방지해 최대 60건까지 스캔.
     if (statsOut && typeof statsOut === 'object') {
       statsOut.emptyBodySkippedCount = 0;
-      statsOut.emptyBodyUsageShiftCount = 0;
       statsOut.emptyBodyOrphans = [];
     }
     const ordered = rawLogs.slice(0, 60).reverse(); // 오래된 것 -> 최신 순
@@ -4014,7 +3954,6 @@
         if (statsOut && typeof statsOut === 'object') {
           statsOut.emptyBodySkippedCount++;
           if (raw.response && isNonLlmSlotUsageShiftSuspect(raw.response, null)) {
-            statsOut.emptyBodyUsageShiftCount++;
             statsOut.emptyBodyOrphans.push({ rawOrderIdx, raw, bodyStr: '', mediaType: null });
           }
         }
@@ -4035,7 +3974,6 @@
             status: log.status ?? prev.log.status,
             response: !currOpaque ? log.response : log.response || prev.log.response,
           };
-          prev.rawOrderIdx = rawOrderIdx;
           prev.mergedPair = true;
           continue;
         }
@@ -4047,7 +3985,7 @@
 
   function markClearWatermark(store, rawLogs) {
     const safeRaw = Array.isArray(rawLogs) ? rawLogs : [];
-    const clearStats = { emptyBodySkippedCount: 0, emptyBodyUsageShiftCount: 0, emptyBodyOrphans: [] };
+    const clearStats = { emptyBodySkippedCount: 0, emptyBodyOrphans: [] };
     const collapsed = collapseAdjacentDuplicateLogs(safeRaw, clearStats);
     const counts = {};
     for (const item of collapsed) {
@@ -4081,7 +4019,6 @@
     }
     store.lastMainByChat.clear();
     store.mainTurnSeq = 0;
-    store.slotFingerprints = collapsed.map((c) => c.fp);
     store.ackedAlertId = null;
     store.ttlAlarmFiredEntryId = null;
     store.ttlAlarmAckedEntryId = null;
@@ -5163,19 +5100,12 @@
             headerHint: targetIsPlugin && s.role !== 'system' && s.role !== 'explicit_cache' ? '' : s.headerHint || '',
           }))
         : [];
-    return {
-      comparable: false,
-      prefixMatchPct: null,
-      samePrefixChars: 0,
-      prevTotalChars: 0,
-      currTotalChars: entry.totalChars || 0,
-      firstDiff: null,
-      causeCode: 'baseline',
-      causeLabel: '기준 턴 등록 (레인 재분류로 비교 기준 초기화)',
-      culpritLorebook: null,
-      afterBreakpoint: false,
-      segmentMap: segMap,
-    };
+    return makeNonComparableDiff(
+      entry.totalChars || 0,
+      'baseline',
+      '기준 턴 등록 (레인 재분류로 비교 기준 초기화)',
+      segMap
+    );
   }
 
   function rebuildMainLanesForChat(store, chatKey) {
@@ -5264,19 +5194,7 @@
         e.laneLabel = '무시된 보조 모델';
         e.pluginDiag = null;
         e.geminiDeadzoneDiag = null;
-        e.diff = {
-          comparable: false,
-          prefixMatchPct: null,
-          samePrefixChars: 0,
-          prevTotalChars: 0,
-          currTotalChars: e.totalChars,
-          firstDiff: null,
-          causeCode: 'aux_call',
-          causeLabel: '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)',
-          culpritLorebook: null,
-          afterBreakpoint: false,
-          segmentMap: [],
-        };
+        e.diff = makeNonComparableDiff(e.totalChars, 'aux_call', '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)');
         rollbackCommittedLane(store, e.chatKey, e.slotId, e._displacedLane);
         delete e._displacedLane;
         affectedMainChats.add(e.chatKey);
@@ -5332,19 +5250,7 @@
             e.auxReason = 'ignored_model';
             e.pluginDiag = null;
             if (!e.isError) {
-              e.diff = {
-                comparable: false,
-                prefixMatchPct: null,
-                samePrefixChars: 0,
-                prevTotalChars: 0,
-                currTotalChars: e.totalChars,
-                firstDiff: null,
-                causeCode: 'aux_call',
-                causeLabel: '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)',
-                culpritLorebook: null,
-                afterBreakpoint: false,
-                segmentMap: [],
-              };
+              e.diff = makeNonComparableDiff(e.totalChars, 'aux_call', '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)');
             }
             store.ignoredAuxHistory.unshift(e);
           } else {
@@ -5720,18 +5626,18 @@
       }
       if (hasCompetingUnresolvedLlm) continue;
 
-      // L과 다음 LLM(또는 타임라인 끝) 사이에 구조 가능한 고아가 2건 이상이면 단일 pipeFetchLog 가설 위반 -> ABORT
-      let nextLlmOrderIdx = Infinity;
-      for (const lAny of llmNodes) {
-        if (lAny.rawOrderIdx > nearestL.rawOrderIdx && lAny.rawOrderIdx < nextLlmOrderIdx) {
-          nextLlmOrderIdx = lAny.rawOrderIdx;
+      // L과 다음 미해결 LLM(또는 타임라인 끝) 사이에 L을 타깃으로 경쟁하는 구조 가능 고아가 2건 이상이면 단일 pipeFetchLog 가설 위반 -> ABORT
+      let nextUnresolvedLlmOrderIdx = Infinity;
+      for (const lUnres of unresolvedLlms) {
+        if (lUnres.rawOrderIdx > nearestL.rawOrderIdx && lUnres.rawOrderIdx < nextUnresolvedLlmOrderIdx) {
+          nextUnresolvedLlmOrderIdx = lUnres.rawOrderIdx;
         }
       }
       let orphansInGap = 0;
       for (const o2 of eligibleOrphans) {
         if (
           o2.rawOrderIdx > nearestL.rawOrderIdx &&
-          o2.rawOrderIdx < nextLlmOrderIdx &&
+          o2.rawOrderIdx < nextUnresolvedLlmOrderIdx &&
           o2.rawOrderIdx - nearestL.rawOrderIdx <= 6
         ) {
           orphansInGap++;
@@ -5776,7 +5682,6 @@
       diag.pipeFetchLogRescuedCount = 0;
       diag.recognizedCount = 0;
       diag.ignoredMediaCount = 0;
-      diag.ignoredMediaByType = {};
       diag.skippedPluginCount = 0;
       diag.unrecognizedCount = 0;
       diag.unrecognizedSamples = [];
@@ -5793,12 +5698,11 @@
     let updated = 0;
     let recognizedCount = 0;
     let ignoredMediaCount = 0;
-    const ignoredMediaByType = {};
     let skippedPluginCount = 0;
     let unrecognizedCount = 0;
     const unrecognizedSamples = [];
 
-    const collapseStats = { emptyBodySkippedCount: 0, emptyBodyUsageShiftCount: 0, emptyBodyOrphans: [] };
+    const collapseStats = { emptyBodySkippedCount: 0, emptyBodyOrphans: [] };
     const collapsed = collapseAdjacentDuplicateLogs(logs, collapseStats);
     const nowMs = Number.isFinite(Number(opts?.nowMs)) ? Number(opts.nowMs) : Date.now();
     const chatDialogueSig =
@@ -6116,19 +6020,11 @@
         if (existingRef.container === 'main' && prevIsLikelyMain && !existing.isLikelyMain) {
           releaseExistingHint(existing);
           if (!isErrorNow) {
-            existing.diff = {
-              comparable: false,
-              prefixMatchPct: null,
-              samePrefixChars: 0,
-              prevTotalChars: 0,
-              currTotalChars: existing.totalChars,
-              firstDiff: null,
-              causeCode: 'aux_call',
-              causeLabel: '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)',
-              culpritLorebook: null,
-              afterBreakpoint: false,
-              segmentMap: [],
-            };
+            existing.diff = makeNonComparableDiff(
+              existing.totalChars,
+              'aux_call',
+              '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)'
+            );
           }
           rollbackCommittedLane(store, existing.chatKey, existing.slotId, existing._displacedLane);
           delete existing._displacedLane;
@@ -6170,19 +6066,11 @@
           existing.auxReason = 'ignored_model';
           existing.pluginDiag = null;
           if (!isErrorNow) {
-            existing.diff = {
-              comparable: false,
-              prefixMatchPct: null,
-              samePrefixChars: 0,
-              prevTotalChars: 0,
-              currTotalChars: existing.totalChars,
-              firstDiff: null,
-              causeCode: 'aux_call',
-              causeLabel: '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)',
-              culpritLorebook: null,
-              afterBreakpoint: false,
-              segmentMap: [],
-            };
+            existing.diff = makeNonComparableDiff(
+              existing.totalChars,
+              'aux_call',
+              '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)'
+            );
           }
           store.ignoredAuxHistory.unshift(existing);
           store.ignoredAuxHistory.sort((a, b) => (b._seq || 0) - (a._seq || 0));
@@ -6199,19 +6087,12 @@
           existing.isError = true;
           existing.geminiDeadzoneDiag = null;
           if (usage.mode === 'api_error' || usage.found) existing.usage = usage;
-          existing.diff = {
-            comparable: false,
-            prefixMatchPct: null,
-            samePrefixChars: 0,
-            prevTotalChars: 0,
-            currTotalChars: existing.totalChars,
-            firstDiff: null,
-            causeCode: 'api_error',
-            causeLabel: `API 오류 (HTTP ${existing.status ?? '?'}${usage.errorMessage ? ` · ${usage.errorMessage}` : ''}) — 캐시 통계에서 제외됨`,
-            culpritLorebook: null,
-            afterBreakpoint: false,
-            segmentMap: existing.diff?.segmentMap || [],
-          };
+          existing.diff = makeNonComparableDiff(
+            existing.totalChars,
+            'api_error',
+            `API 오류 (HTTP ${existing.status ?? '?'}${usage.errorMessage ? ` · ${usage.errorMessage}` : ''}) — 캐시 통계에서 제외됨`,
+            existing.diff?.segmentMap || []
+          );
           if (existingRef.container === 'main') {
             releaseExistingHint(existing);
             rollbackCommittedLane(store, existing.chatKey, existing.slotId, existing._displacedLane);
@@ -6285,8 +6166,6 @@
 
       if (cachedEntry.kind === 'ignored_media') {
         ignoredMediaCount++;
-        const mt = cachedEntry.mediaType || 'other';
-        ignoredMediaByType[mt] = (ignoredMediaByType[mt] || 0) + 1;
         continue;
       }
       if (cachedEntry.kind !== 'llm' || !cachedEntry.req) {
@@ -6628,19 +6507,12 @@
           });
           pluginLaneObj = matchRes.lane;
         }
-        diff = {
-          comparable: false,
-          prefixMatchPct: null,
-          samePrefixChars: 0,
-          prevTotalChars: 0,
-          currTotalChars: req.totalChars,
-          firstDiff: null,
-          causeCode: 'api_error',
-          causeLabel: `API 오류 (HTTP ${log.status ?? '?'}${usage.errorMessage ? ` · ${usage.errorMessage}` : ''}) — 캐시 통계에서 제외됨`,
-          culpritLorebook: null,
-          afterBreakpoint: false,
-          segmentMap: buildSegmentMapSummary(req.segments, -1, req.laneKind === 'plugin'),
-        };
+        diff = makeNonComparableDiff(
+          req.totalChars,
+          'api_error',
+          `API 오류 (HTTP ${log.status ?? '?'}${usage.errorMessage ? ` · ${usage.errorMessage}` : ''}) — 캐시 통계에서 제외됨`,
+          buildSegmentMapSummary(req.segments, -1, req.laneKind === 'plugin')
+        );
       } else if (isTruncatedRawOnly) {
         if (req.laneKind === 'plugin') {
           const matchRes = matchOrCreatePluginLane(store, req, req.pluginSig, {
@@ -6653,19 +6525,11 @@
           });
           pluginLaneObj = matchRes.lane;
         }
-        diff = {
-          comparable: false,
-          prefixMatchPct: null,
-          samePrefixChars: 0,
-          prevTotalChars: 0,
-          currTotalChars: req.totalChars,
-          firstDiff: null,
-          causeCode: 'truncated_log_measured_only',
-          causeLabel: 'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)',
-          culpritLorebook: null,
-          afterBreakpoint: false,
-          segmentMap: [],
-        };
+        diff = makeNonComparableDiff(
+          req.totalChars,
+          'truncated_log_measured_only',
+          'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)'
+        );
       } else if (req.laneKind === 'main') {
         diff = computePrefixDiff(prevMain ? prevMain.segments : null, req.segments, {
           format: req.format,
@@ -6695,19 +6559,7 @@
         });
       } else {
         // ignored_aux (Tier 1: legacy config.ignoredModels)
-        diff = {
-          comparable: false,
-          prefixMatchPct: null,
-          samePrefixChars: 0,
-          prevTotalChars: 0,
-          currTotalChars: req.totalChars,
-          firstDiff: null,
-          causeCode: 'aux_call',
-          causeLabel: '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)',
-          culpritLorebook: null,
-          afterBreakpoint: false,
-          segmentMap: [],
-        };
+        diff = makeNonComparableDiff(req.totalChars, 'aux_call', '사용자가 보조 모델로 지정한 요청 (메인 스트릭 제외)');
       }
 
       let resolvedObservedModelHint = '';
@@ -6915,7 +6767,6 @@
     store.clearWatermarkCounts = nextWm;
 
     store.hasInitialBackfill = true;
-    store.slotFingerprints = collapsed.map((c) => c.fp);
     store.lastScanAt = Date.now();
     diag.rawLogCount = logs.length;
     diag.collapsedCount = collapsed.length;
@@ -6924,7 +6775,6 @@
     diag.pipeFetchLogRescuedCount = pipeFetchLogRescuedCount;
     diag.recognizedCount = recognizedCount;
     diag.ignoredMediaCount = ignoredMediaCount;
-    diag.ignoredMediaByType = ignoredMediaByType;
     diag.skippedPluginCount = skippedPluginCount;
     diag.unrecognizedCount = unrecognizedCount;
     diag.unrecognizedSamples = unrecognizedSamples;
@@ -6998,6 +6848,34 @@
     return `+${s}s`;
   }
 
+  function formatScanDiagnosticsLines(diagnostics, opts) {
+    if (!diagnostics) return [];
+    const shiftTxt =
+      ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+        ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
+        : '') +
+      ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
+        ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
+        : '');
+    const prefix = opts?.consult ? '- fetchLogs 스캔' : '- 스캔 진단';
+    const rawLabel = opts?.consult ? '원본' : '원본 fetchLog';
+    const hookTxt = opts?.includeHook
+      ? `, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, ${opts?.consult ? '' : '발동 '}${diagnostics.hookFireCount ?? 0}회)`
+      : '';
+    const out = [
+      `${prefix}: 상태=${diagnostics.lastScanStatus || '-'}, ${rawLabel}=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}${hookTxt}`,
+    ];
+    if (opts?.includeExtras) {
+      if (diagnostics.lastScanError) {
+        out.push(`- 마지막 스캔 오류: ${redactSensitiveText(diagnostics.lastScanError)}`);
+      }
+      if (Array.isArray(diagnostics.unrecognizedSamples) && diagnostics.unrecognizedSamples.length > 0) {
+        out.push(`- 미인식 로그 샘플: ${diagnostics.unrecognizedSamples.map((x) => redactSensitiveText(x)).join(' | ')}`);
+      }
+    }
+    return out;
+  }
+
   function buildSafeDiagnosticReport(history, status, config, activeChatKey, diagnostics, opts) {
     const scope = opts?.scope || 'main';
     const storeRef = opts?.store || null;
@@ -7011,18 +6889,7 @@
         `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (${formatNumber(sum.totalCachedTokens)} / ${formatNumber(sum.totalPromptTokens)} tok)`,
         `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}` : ''} · 추정 절감: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
-      if (diagnostics) {
-        const shiftTxt =
-          ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
-            ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-            : '') +
-          ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
-            ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
-            : '');
-        lines.push(
-          `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}`
-        );
-      }
+      lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: false, includeHook: false, includeExtras: false }));
       if (sum.parallelPrefixHints.length > 0) {
         lines.push(`- 병렬 캐시 최적화 권고: ${redactSensitiveText(sum.parallelPrefixHints[0].optimizationHint)}`);
       }
@@ -7060,24 +6927,7 @@
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
       `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${formatUsd(effSavedUsd)}${effWriteExtraUsd > 0.0001 ? ` (순절감 ${formatUsd(effNetSavedUsd)})` : ''}${effUncachedUsd > 0.00001 ? ` · 실측 ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
     ];
-    if (diagnostics) {
-      const shiftTxt =
-        ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
-          ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-          : '') +
-        ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
-          ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
-          : '');
-      lines.push(
-        `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, 발동 ${diagnostics.hookFireCount ?? 0}회)`
-      );
-      if (diagnostics.lastScanError) {
-        lines.push(`- 마지막 스캔 오류: ${redactSensitiveText(diagnostics.lastScanError)}`);
-      }
-      if (Array.isArray(diagnostics.unrecognizedSamples) && diagnostics.unrecognizedSamples.length > 0) {
-        lines.push(`- 미인식 로그 샘플: ${diagnostics.unrecognizedSamples.map((x) => redactSensitiveText(x)).join(' | ')}`);
-      }
-    }
+    lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: false, includeHook: true, includeExtras: true }));
     if (!isPluginLaneScope && opts?.assistSummary) {
       lines.push(`- 캐시 보정(안쨩): ${redactSensitiveText(opts.assistSummary)}`);
     }
@@ -7264,18 +7114,7 @@
         `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (cached ${formatNumber(sum.totalCachedTokens)} / prompt ${formatNumber(sum.totalPromptTokens)} tok)`,
         `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}${pSavePct > 0 ? ` (-${pSavePct}%)` : ''}` : ''} · 추정 절감액: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
-      if (diagnostics) {
-        const shiftTxt =
-          ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
-            ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-            : '') +
-          ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
-            ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
-            : '');
-        lines.push(
-          `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}`
-        );
-      }
+      lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: true, includeHook: false, includeExtras: false }));
       if (sum.parallelPrefixHints.length > 0) {
         lines.push('', '## 2. 병렬 프리픽스 역전 감지 (핵심 최적화 포인트)');
         for (const h of sum.parallelPrefixHints) {
@@ -7364,24 +7203,7 @@
       lines.push(`- 병렬 프리픽스 최적화 권고: ${redactSensitiveText(latestPluginNonErr.pluginDiag.optimizationHint)}`);
     }
 
-    if (diagnostics) {
-      const shiftTxt =
-        ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
-          ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-          : '') +
-        ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
-          ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
-          : '');
-      lines.push(
-        `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, ${diagnostics.hookFireCount ?? 0}회)`
-      );
-      if (diagnostics.lastScanError) {
-        lines.push(`- 마지막 스캔 오류: ${redactSensitiveText(diagnostics.lastScanError)}`);
-      }
-      if (Array.isArray(diagnostics.unrecognizedSamples) && diagnostics.unrecognizedSamples.length > 0) {
-        lines.push(`- 미인식 로그 샘플: ${diagnostics.unrecognizedSamples.map((x) => redactSensitiveText(x)).join(' | ')}`);
-      }
-    }
+    lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: true, includeHook: true, includeExtras: true }));
     if (!isPluginLaneScope && opts?.assistSummary) {
       lines.push(`- 캐시 보정(안쨩): ${redactSensitiveText(opts.assistSummary)}`);
     }
@@ -7826,6 +7648,7 @@
   function normalizeChatAssistState(raw) {
     const base = createEmptyChatAssistState();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+    const isFullHash = (h) => typeof h === 'string' && /^\d+:[0-9a-f]{8}$/.test(h);
     const loreLedger = Array.isArray(raw.loreLedger)
       ? raw.loreLedger
           .filter(
@@ -7845,7 +7668,7 @@
             position: e.position === 'after' ? 'after' : 'before',
             key: String(e.key),
             label: safeSlice(redactSensitiveText(String(e.label || '')), 40),
-            hash: typeof e.hash === 'string' && e.hash ? e.hash : sampleHash(e.text),
+            hash: isFullHash(e.hash) ? e.hash : fullHashWithLen(e.text),
             text: String(e.text),
             updatedFrom: typeof e.updatedFrom === 'string' ? e.updatedFrom : null,
           }))
@@ -7886,7 +7709,7 @@
           .filter((b) => b && typeof b === 'object' && typeof b.text === 'string')
           .slice(0, 8)
           .map((b) => ({
-            hash: typeof b.hash === 'string' && b.hash ? b.hash : sampleHash(b.text),
+            hash: isFullHash(b.hash) ? b.hash : fullHashWithLen(b.text),
             text: String(b.text),
           }))
       : null;
@@ -9006,18 +8829,64 @@
       spans.push(sp);
     };
 
+    const isAtLineStart = (idx) => {
+      let p = idx - 1;
+      while (p >= 0 && (s.charCodeAt(p) === 32 || s.charCodeAt(p) === 9)) p--;
+      if (p < 0 || s.charCodeAt(p) === 10 || s.charCodeAt(p) === 13) return true;
+      // RisuAI google.ts가 system 메시지를 user 세그먼트에 병합할 때 붙이는 줄 선두 "system:" 접두사 허용
+      if (p >= 6 && s.charCodeAt(p) === 58 && s.slice(p - 6, p).toLowerCase() === 'system') {
+        let q = p - 7;
+        while (q >= 0 && (s.charCodeAt(q) === 32 || s.charCodeAt(q) === 9)) q--;
+        return q < 0 || s.charCodeAt(q) === 10 || s.charCodeAt(q) === 13;
+      }
+      return false;
+    };
+
+    const isAtXmlTagStart = (idx) => {
+      if (isAtLineStart(idx)) return true;
+      // 인접 XML 태그 직후(예: <Previous Conversation><Past Events Summary>, </사건><사실 ...>) 허용
+      let p = idx - 1;
+      while (p >= 0 && (s.charCodeAt(p) === 32 || s.charCodeAt(p) === 9)) p--;
+      return p >= 0 && s.charCodeAt(p) === 62; // '>'
+    };
+
+    const advanceToInnermostOpen = (innerRe, fromIdx, closeStart, initStart, initAttrs, acceptCandidate) => {
+      let start = initStart;
+      let attrs = initAttrs;
+      innerRe.lastIndex = fromIdx;
+      let innerM;
+      while ((innerM = innerRe.exec(s)) !== null && innerM.index < closeStart) {
+        const candAttrs = innerM[1] || '';
+        if (!acceptCandidate || acceptCandidate(innerM.index, candAttrs)) {
+          start = innerM.index;
+          attrs = candAttrs;
+        }
+        if (innerM[0].length === 0) innerRe.lastIndex++;
+      }
+      return { start, attrs };
+    };
+
     // 1) 명시적 XML 쌍 태그 장기기억 블록 (순정 HypaV3/V2/Supa + LIBRA/GRADIA)
     const pairedXmlRe =
-      /<(Past\s+Events\s+Summary|Past\s+Events\s+Details|Previous\s+Conversation|hypamemory|supamemory|long_term_memory|memory_summary|archive_center|LIBRA_CLASSIC_RECALL|LIBRA_CURRENT_TURN_BRIEF|GRADIA_EXTERNAL_EVIDENCE)\b[^>]*>[\s\S]*?<\/\1>/gi;
+      /<(Past\s+Events\s+Summary|Past\s+Events\s+Details|Previous\s+Conversation|hypamemory|supamemory|long_term_memory|memory_summary|archive_center|LIBRA_CLASSIC_RECALL|LIBRA_CURRENT_TURN_BRIEF|GRADIA_EXTERNAL_EVIDENCE)\b([^>]*)>[\s\S]*?<\/\1>/gi;
     let m;
     while ((m = pairedXmlRe.exec(s)) !== null) {
-      const chunk = m[0].trim();
+      const end = m.index + m[0].length;
+      const openTagEnd = m.index + m[1].length + (m[2] || '').length + 2;
+      const closeStart = end - (m[1].length + 3);
+      const innerOpenRe = new RegExp(`<${escapeRegExpLiteral(m[1])}\\b([^>]*)>`, 'gi');
+      const adj = advanceToInnermostOpen(innerOpenRe, openTagEnd, closeStart, m.index, m[2] || '', (idx) => isAtXmlTagStart(idx));
+      if (!isAtXmlTagStart(adj.start)) {
+        pairedXmlRe.lastIndex = openTagEnd;
+        continue;
+      }
+      const chunk = s.slice(adj.start, end).trim();
       if (chunk.length >= 16) {
         const tagName = m[1].trim();
         const isBrief = /^LIBRA_CURRENT_TURN_BRIEF$/i.test(tagName);
         pushSpan({
-          start: m.index,
-          end: m.index + m[0].length,
+          start: adj.start,
+          end,
           label: tagName,
           text: chunk,
           splittableKind: isBrief ? null : 'paragraphs',
@@ -9025,19 +8894,39 @@
           isPaired: true,
         });
       }
+      if (adj.start > m.index) {
+        pairedXmlRe.lastIndex = openTagEnd;
+      }
     }
 
     // 2) HypaPlus v1.1.0 XML 노드 (<사건 ...>, <사실 ...>, 영문 속성형 <event time=...>, <facts ...>) 인접 연속 묶음
     const hypaPlusXmlRe =
-      /<(사건|사실)(?:\s[^>\r\n]*)?>[\s\S]*?<\/\1>|<(event|facts?)\s+(?:time|시간|location|장소|characters|인물|아는_인물)=[^>\r\n]*>[\s\S]*?<\/\2>/gi;
+      /<(사건|사실)(\s[^>\r\n]*)?>[\s\S]*?<\/\1>|<(event|facts?)(\s+(?:time|시간|location|장소|characters|인물|아는_인물)=[^>\r\n]*)>[\s\S]*?<\/\3>/gi;
     const hpNodes = [];
     while ((m = hypaPlusXmlRe.exec(s)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      if (overlapsProtectedOrExisting(start, end)) continue;
-      hpNodes.push({ start, end });
+      const isKrTag = Boolean(m[1]);
+      const tagName = m[1] || m[3];
+      const initAttrs = (isKrTag ? m[2] : m[4]) || '';
+      const end = m.index + m[0].length;
+      const openTagEnd = m.index + tagName.length + initAttrs.length + 2;
+      const closeStart = end - (tagName.length + 3);
+      const innerRe = isKrTag
+        ? new RegExp(`<${tagName}(\\s[^>\\r\\n]*)?>`, 'gi')
+        : new RegExp(`<${tagName}(\\s+(?:time|시간|location|장소|characters|인물|아는_인물)=[^>\\r\\n]*)>`, 'gi');
+      const adj = advanceToInnermostOpen(innerRe, openTagEnd, closeStart, m.index, initAttrs, (idx) => isAtXmlTagStart(idx));
+      if (!isAtXmlTagStart(adj.start)) {
+        hypaPlusXmlRe.lastIndex = openTagEnd;
+        continue;
+      }
+      if (!overlapsProtectedOrExisting(adj.start, end) && !hpNodes.some((n) => adj.start < n.end && end > n.start)) {
+        hpNodes.push({ start: adj.start, end });
+      }
+      if (adj.start > m.index) {
+        hypaPlusXmlRe.lastIndex = openTagEnd;
+      }
     }
     if (hpNodes.length > 0) {
+      hpNodes.sort((a, b) => a.start - b.start);
       let runStart = hpNodes[0].start;
       let runEnd = hpNodes[0].end;
       const flushHpRun = () => {
@@ -9102,19 +8991,64 @@
       const hit = re.exec(s);
       return hit ? { index: hit.index, length: hit[0].length } : null;
     };
-    for (const spec of pairedBracketSpecs) {
-      spec.openRe.lastIndex = 0;
-      while ((m = spec.openRe.exec(s)) !== null) {
-        const start = m.index;
-        const afterOpen = start + m[0].length;
-        const closeHit = findInsensitiveLiteral(spec.closeLit, afterOpen);
+    const extractDelimitedPairs = ({ openRe, openLit, closeLit, minInnerLen, minChunkLen, requireLineStart, onMatch }) => {
+      let cursor = 0;
+      if (openRe) openRe.lastIndex = 0;
+      while (cursor < s.length) {
+        let openHit = null;
+        if (openRe) {
+          openRe.lastIndex = cursor;
+          const om = openRe.exec(s);
+          if (om) openHit = { index: om.index, length: om[0].length };
+        } else {
+          openHit = findInsensitiveLiteral(openLit, cursor);
+        }
+        if (!openHit) break;
+        const closeHit = findInsensitiveLiteral(closeLit, openHit.index + openHit.length);
         if (!closeHit) break;
         const closeIdx = closeHit.index;
         const end = closeIdx + closeHit.length;
-        spec.openRe.lastIndex = end;
+        cursor = end;
+        // 미닫힘 안내 태그가 실제 블록을 삼키지 않도록 경계 조건을 충족하는 가장 안쪽 동일 여는 태그로만 전진
+        let start = openHit.index;
+        let afterOpen = start + openHit.length;
+        let scanFrom = afterOpen;
+        while (scanFrom < closeIdx) {
+          let innerOpen = null;
+          if (openRe) {
+            openRe.lastIndex = scanFrom;
+            const im = openRe.exec(s);
+            if (im && im.index < closeIdx) innerOpen = { index: im.index, length: im[0].length };
+          } else {
+            const ih = findInsensitiveLiteral(openLit, scanFrom);
+            if (ih && ih.index < closeIdx) innerOpen = ih;
+          }
+          if (!innerOpen) break;
+          const canAdvance = requireLineStart
+            ? isAtLineStart(innerOpen.index)
+            : isAtLineStart(innerOpen.index) || !isAtLineStart(start);
+          if (canAdvance) {
+            start = innerOpen.index;
+            afterOpen = start + innerOpen.length;
+          }
+          scanFrom = innerOpen.index + innerOpen.length;
+        }
+        if (requireLineStart && !isAtLineStart(start)) continue;
         const inner = s.slice(afterOpen, closeIdx).trim();
         const chunk = s.slice(start, end).trim();
-        if (inner.length >= 12 && chunk.length >= 20) {
+        if (inner.length >= minInnerLen && chunk.length >= minChunkLen) {
+          onMatch(start, end, chunk);
+        }
+      }
+    };
+    for (const spec of pairedBracketSpecs) {
+      extractDelimitedPairs({
+        openRe: spec.openRe,
+        closeLit: spec.closeLit,
+        minInnerLen: 12,
+        minChunkLen: 20,
+        requireLineStart: true,
+        onMatch: (start, end, chunk) => {
           pushSpan({
             start,
             end,
@@ -9124,32 +9058,54 @@
             isMutableDirective: spec.directive || isMutableLtmDirective(chunk, spec.label),
             isPaired: true,
           });
-        }
-      }
+        },
+      });
     }
 
     // 4) 사용자 커스텀 LTM 규칙 (쌍 태그: pair / xml / 닫힘 있는 bracket)
     const customRules = parseCustomLtmRules(customRulesRaw);
     const pairedMatchedCustomRules = new Set();
     for (const rule of customRules) {
-      if (rule.kind === 'pair') {
-        let cursor = 0;
-        while (cursor < s.length) {
-          const stHit = findInsensitiveLiteral(rule.start, cursor);
-          if (!stHit) break;
-          const st = stHit.index;
-          const afterOpen = st + stHit.length;
-          const enHit = findInsensitiveLiteral(rule.end, afterOpen);
-          if (!enHit) break;
-          const en = enHit.index;
-          const end = en + enHit.length;
-          cursor = end;
-          const inner = s.slice(afterOpen, en).trim();
-          const chunk = s.slice(st, end).trim();
-          if (inner.length >= 8 && chunk.length >= 16) {
+      if (rule.kind === 'pair' || (rule.kind === 'bracket' && findInsensitiveLiteral(rule.close, 0))) {
+        const isBracketRule = rule.kind === 'bracket';
+        extractDelimitedPairs({
+          openLit: isBracketRule ? rule.open : rule.start,
+          closeLit: isBracketRule ? rule.close : rule.end,
+          minInnerLen: 8,
+          minChunkLen: 16,
+          requireLineStart: isBracketRule,
+          onMatch: (start, end, chunk) => {
             pairedMatchedCustomRules.add(rule);
             pushSpan({
-              start: st,
+              start,
+              end,
+              label: rule.label,
+              text: chunk,
+              splittableKind: 'paragraphs',
+              isMutableDirective: false,
+              isPaired: true,
+              isCustom: true,
+            });
+          },
+        });
+      } else if (rule.kind === 'xml') {
+        const escTag = escapeRegExpLiteral(rule.tag);
+        const cXmlRe = new RegExp(`<${escTag}(\\s[^>\\r\\n]*)?>[\\s\\S]*?<\\/${escTag}>`, 'gi');
+        const cInnerRe = new RegExp(`<${escTag}(\\s[^>\\r\\n]*)?>`, 'gi');
+        while ((m = cXmlRe.exec(s)) !== null) {
+          const end = m.index + m[0].length;
+          const openTagEnd = m.index + rule.tag.length + (m[1] || '').length + 2;
+          const closeStart = end - (rule.tag.length + 3);
+          const adj = advanceToInnermostOpen(cInnerRe, openTagEnd, closeStart, m.index, m[1] || '', (idx) => isAtXmlTagStart(idx));
+          if (!isAtXmlTagStart(adj.start)) {
+            cXmlRe.lastIndex = openTagEnd;
+            continue;
+          }
+          const chunk = s.slice(adj.start, end).trim();
+          if (chunk.length >= 16) {
+            pairedMatchedCustomRules.add(rule);
+            pushSpan({
+              start: adj.start,
               end,
               label: rule.label,
               text: chunk,
@@ -9159,54 +9115,8 @@
               isCustom: true,
             });
           }
-        }
-      } else if (rule.kind === 'xml') {
-        const escTag = escapeRegExpLiteral(rule.tag);
-        const cXmlRe = new RegExp(`<${escTag}(?:\\s[^>\r\n]*)?>[\\s\\S]*?<\\/${escTag}>`, 'gi');
-        while ((m = cXmlRe.exec(s)) !== null) {
-          const chunk = m[0].trim();
-          if (chunk.length >= 16) {
-            pairedMatchedCustomRules.add(rule);
-            pushSpan({
-              start: m.index,
-              end: m.index + m[0].length,
-              label: rule.label,
-              text: chunk,
-              splittableKind: 'paragraphs',
-              isMutableDirective: false,
-              isPaired: true,
-              isCustom: true,
-            });
-          }
-        }
-      } else if (rule.kind === 'bracket') {
-        if (findInsensitiveLiteral(rule.close, 0)) {
-          let cursor = 0;
-          while (cursor < s.length) {
-            const stHit = findInsensitiveLiteral(rule.open, cursor);
-            if (!stHit) break;
-            const st = stHit.index;
-            const afterOpen = st + stHit.length;
-            const enHit = findInsensitiveLiteral(rule.close, afterOpen);
-            if (!enHit) break;
-            const en = enHit.index;
-            const end = en + enHit.length;
-            cursor = end;
-            const inner = s.slice(afterOpen, en).trim();
-            const chunk = s.slice(st, end).trim();
-            if (inner.length >= 8 && chunk.length >= 16) {
-              pairedMatchedCustomRules.add(rule);
-              pushSpan({
-                start: st,
-                end,
-                label: rule.label,
-                text: chunk,
-                splittableKind: 'paragraphs',
-                isMutableDirective: false,
-                isPaired: true,
-                isCustom: true,
-              });
-            }
+          if (adj.start > m.index) {
+            cXmlRe.lastIndex = openTagEnd;
           }
         }
       }
@@ -9470,7 +9380,7 @@
       state.ltmFrozenSlots = {};
     }
     const slotKey = safeSlice(String(meta?.slotKey || `ltm:${label}`), 64);
-    const currHashes = items.map((x) => sampleHash(x.trim()));
+    const currHashes = items.map((x) => fullHashWithLen(x.trim()));
     const prevSlot = state.ltmFrozenSlots[slotKey] || null;
     const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
 
@@ -11099,6 +11009,29 @@
         }
       }
 
+      const tryRelocatePostUserMerge = (body, anchorSource) => {
+        if (
+          body.length >= 16 &&
+          !isCachePinnedStaticText(body) &&
+          !hasAc2PdfTransportMarker(body) &&
+          !(struct.chatDataSet && struct.chatDataSet.has(body)) &&
+          isPostItemBeforeAssistantWall(struct, i)
+        ) {
+          dynamicTailItems.push({
+            kind: 'post_note',
+            label: '최신 입력 직후 주입',
+            text: body,
+            anchorEligible: isAnchorableStaticBlock(body, { customRules, chatNote: struct.chatNote, charName, userName }),
+            anchorSource,
+          });
+          propagateCachePointBackward(struct, it);
+          it.removed = true;
+          relocatedCount++;
+          return true;
+        }
+        return false;
+      };
+
       if (it.region === 'post' && it.role === 'system' && !it.isChatMsg && !it.isExample && !it.hasMultimodals) {
         const body = it.contentStr.trim();
         // Author's Note는 슬롯 순서(postSysOrdinal)를 밀지 않도록 즉시 꼬리로 분리!
@@ -11128,27 +11061,9 @@
         }
 
         // 2D-postUserMerge) 마지막 user 채팅 직후 post 구간에서 비-프리필 assistant/model 벽 전에 인접 병합되는 role:'system' 카드 꼬리/정적 앵커 분리
-        if (
-          body.length >= 16 &&
-          !isCachePinnedStaticText(body) &&
-          !hasAc2PdfTransportMarker(body) &&
-          !(struct.chatDataSet && struct.chatDataSet.has(body)) &&
-          isPostItemBeforeAssistantWall(struct, i)
-        ) {
-          dynamicTailItems.push({
-            kind: 'post_note',
-            label: '최신 입력 직후 주입',
-            text: body,
-            anchorEligible: isAnchorableStaticBlock(body, { customRules, chatNote: struct.chatNote, charName, userName }),
-            anchorSource: '2d_post_sys',
-          });
-          propagateCachePointBackward(struct, it);
-          it.removed = true;
-          relocatedCount++;
-          continue;
-        }
+        if (tryRelocatePostUserMerge(body, '2d_post_sys')) continue;
 
-        const h = sampleHash(it.contentStr);
+        const h = fullHashWithLen(it.contentStr);
         const wasKnownStatic = prevStaticHashes.has(h);
         const prevMeta = prevPostList[postSysOrdinal] || null;
         const prevHash = typeof prevMeta === 'string' ? prevMeta : prevMeta?.hash || null;
@@ -11198,26 +11113,7 @@
 
       // 2D-postUserMerge) 마지막 user 채팅 직후 post 구간에서 비-프리필 assistant 벽 전에 인접 병합되는 role:'user' 주입 카드 꼬리/정적 앵커 분리
       if (it.region === 'post' && it.role === 'user' && !it.isChatMsg && !it.isExample && !it.hasMultimodals) {
-        const body = it.contentStr.trim();
-        if (
-          body.length >= 16 &&
-          !isCachePinnedStaticText(body) &&
-          !hasAc2PdfTransportMarker(body) &&
-          !(struct.chatDataSet && struct.chatDataSet.has(body)) &&
-          isPostItemBeforeAssistantWall(struct, i)
-        ) {
-          dynamicTailItems.push({
-            kind: 'post_note',
-            label: '최신 입력 직후 주입',
-            text: body,
-            anchorEligible: isAnchorableStaticBlock(body, { customRules, chatNote: struct.chatNote, charName, userName }),
-            anchorSource: '2d_post_user',
-          });
-          propagateCachePointBackward(struct, it);
-          it.removed = true;
-          relocatedCount++;
-          continue;
-        }
+        if (tryRelocatePostUserMerge(it.contentStr.trim(), '2d_post_user')) continue;
       }
     }
 
@@ -11284,7 +11180,7 @@
             prevSuffixHash: '',
             confirmCount: 0,
             tailBaseLen: baseLen,
-            tailBaseHash: sampleHash(txt.slice(0, baseLen)),
+            tailBaseHash: fullHashWithLen(txt.slice(0, baseLen)),
             prevText: txt.slice(baseLen),
           };
         };
@@ -11294,7 +11190,7 @@
           return loreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })));
         };
         if (tr && tr.confirmCount >= 2 && tr.prefixLen >= 200 && tr.prefixHash) {
-          if (curr0.length >= tr.prefixLen && sampleHash(curr0.slice(0, tr.prefixLen)) === tr.prefixHash) {
+          if (curr0.length >= tr.prefixLen && fullHashWithLen(curr0.slice(0, tr.prefixLen)) === tr.prefixHash) {
             const suffixRaw = curr0.slice(tr.prefixLen).trim();
             if (
               suffixRaw.length >= 24 &&
@@ -11306,7 +11202,7 @@
               const cleanPrefix = curr0.slice(0, tr.prefixLen).replace(/(?:\r\n|\r|\n)+$/, '');
               sys0.msg.content = cleanPrefix;
               sys0.contentStr = cleanPrefix;
-              tr.prevSuffixHash = sampleHash(suffixRaw);
+              tr.prevSuffixHash = fullHashWithLen(suffixRaw);
               dynamicTailItems.push({
                 kind: 'memory',
                 label: '자동 감지 장기기억 (System 후미)',
@@ -11324,7 +11220,7 @@
         } else if (isNewDistinctTurn) {
           const baseLen = Number.isInteger(tr.tailBaseLen) && tr.tailBaseLen > 0 ? tr.tailBaseLen : 0;
           const baseStillIntact =
-            baseLen === 0 || (curr0.length >= baseLen && sampleHash(curr0.slice(0, baseLen)) === tr.tailBaseHash);
+            baseLen === 0 || (curr0.length >= baseLen && fullHashWithLen(curr0.slice(0, baseLen)) === tr.tailBaseHash);
           if (!baseStillIntact) {
             state.sys0SuffixTracker = makeSeedTracker(curr0);
           } else {
@@ -11357,8 +11253,8 @@
                 !matchesAnyKnownLore(prevSuffix);
 
               if (validSuffixCandidate) {
-                const candPrefixHash = sampleHash(curr0.slice(0, boundaryEnd));
-                const currSuffixHash = sampleHash(currSuffix);
+                const candPrefixHash = fullHashWithLen(curr0.slice(0, boundaryEnd));
+                const currSuffixHash = fullHashWithLen(currSuffix);
                 if (
                   tr.confirmCount >= 1 &&
                   tr.prefixLen === boundaryEnd &&
@@ -11437,7 +11333,7 @@
       for (let k = 0; k < eligibleAutoPre.length; k++) {
         const it = eligibleAutoPre[k];
         const body = it.contentStr.trim();
-        const currHash = sampleHash(body);
+        const currHash = fullHashWithLen(body);
         const currHead = safeSlice(body.replace(/\s+/g, ' '), 120);
         const prevSlot = slotsAligned ? prevSlots[k] : null;
         let mutCount = prevSlot ? prevSlot.mutCount || 0 : 0;
@@ -11625,7 +11521,7 @@
     const reservedBaseCounts = new Map(baseCounts);
     for (const it of allSecondaryPre) {
       const body = it.contentStr.trim();
-      const h = sampleHash(body);
+      const h = fullHashWithLen(body);
       const remBase = reservedBaseCounts.get(h) || 0;
       if (remBase > 0) {
         reservedBaseCounts.set(h, remBase - 1);
@@ -11727,7 +11623,7 @@
     };
 
     for (const ex of extracted) {
-      const hash = sampleHash(ex.text);
+      const hash = fullHashWithLen(ex.text);
       const dedupSig = `${ex.key}|${hash}`;
       if (seenThisTurn.has(dedupSig)) continue;
       seenThisTurn.add(dedupSig);
@@ -12111,7 +12007,7 @@
     }
 
     const currSnap = leadingSys.map((it) => ({
-      hash: sampleHash(it.contentStr),
+      hash: fullHashWithLen(it.contentStr),
       text: it.contentStr,
     }));
 
@@ -12328,21 +12224,23 @@
     const matchedHashes = new Set();
     const matchedSlotKeys = new Set();
 
+    const isEligibleStaticAnchorItem = (it) =>
+      Boolean(
+        it &&
+          !it.removed &&
+          it.region === 'post' &&
+          !it.isChatMsg &&
+          !it.isTrailingPrefill &&
+          !it.isExample &&
+          !it.hasMultimodals &&
+          (it.role === 'user' || it.role === 'system')
+      );
+
     // 1A) 이미 staticAnchorLedger에 앵커링된 대형/구조적 post 항목은 매 턴 즉시 중복 제거 (이중 전송 방지 · 유일한 post user는 Continue.로 보존!)
     if (ledgerByHash.size > 0) {
       for (let i = 0; i < struct.items.length; i++) {
         const it = struct.items[i];
-        if (
-          it.removed ||
-          it.region !== 'post' ||
-          it.isChatMsg ||
-          it.isTrailingPrefill ||
-          it.isExample ||
-          it.hasMultimodals ||
-          (it.role !== 'user' && it.role !== 'system')
-        ) {
-          continue;
-        }
+        if (!isEligibleStaticAnchorItem(it)) continue;
         const body = it.contentStr.trim();
         if (!body) continue;
         const h = fullHashWithLen(body);
@@ -12453,17 +12351,7 @@
       let medStructuredTokens = 0;
       for (let i = 0; i < struct.items.length; i++) {
         const it = struct.items[i];
-        if (
-          it.removed ||
-          it.region !== 'post' ||
-          it.isChatMsg ||
-          it.isTrailingPrefill ||
-          it.isExample ||
-          it.hasMultimodals ||
-          (it.role !== 'user' && it.role !== 'system')
-        ) {
-          continue;
-        }
+        if (!isEligibleStaticAnchorItem(it)) continue;
         const body = it.contentStr.trim();
         if (!body) continue;
         const estTok = estimateTokens(body);
@@ -12476,17 +12364,7 @@
 
       for (let i = 0; i < struct.items.length; i++) {
         const it = struct.items[i];
-        if (
-          it.removed ||
-          it.region !== 'post' ||
-          it.isChatMsg ||
-          it.isTrailingPrefill ||
-          it.isExample ||
-          it.hasMultimodals ||
-          (it.role !== 'user' && it.role !== 'system')
-        ) {
-          continue;
-        }
+        if (!isEligibleStaticAnchorItem(it)) continue;
         const body = it.contentStr.trim();
         if (!body) continue;
         const estTok = estimateTokens(body);
@@ -13923,7 +13801,6 @@
     LUCHAN_LEASE_TTL_MS,
     classifyFetchLogEntry,
     classifyAndExtractRequest,
-    compareRawMeta,
     formatAssistExportSummary,
     compactAssistTelemetryForHistory,
     formatAssistHistoryLines,
@@ -13936,8 +13813,6 @@
     isSafeStructuralHeaderHint,
     formatSegmentLayoutForExport,
     extractPluginSignature,
-    scrubDynamicTokens,
-    extractDialogueProbeHashes,
     stripNonDialogueMarkupForProbe,
     repairPocketRisuTruncatedJson,
     buildBeforeRequestMainFingerprint,
@@ -13951,10 +13826,8 @@
     createSessionStore,
     ingestFetchLogs,
     applyOverrideAndReroute,
-    analyzeBurstParallelPrefix,
     markClearWatermark,
     highlightDiffPair,
-    identifyLorebookCulprit,
     enrichEntryWithLorebooks,
     getMinCacheTokensForModel,
     getPricingForModel,
@@ -13986,15 +13859,12 @@
     createEmptyWidgetSnap,
     diffWidgetSnap,
     parseIntArg,
-    parseMonitorScope,
     parseLogTimestampMs,
     ANCHAN_HEADS,
     // v0.5.0 ~ v0.6.0 Gemini 암시적 캐싱 보조 & 범용 LTM/우선순위 Pure API
     createDefaultAssistConfig,
     normalizeCustomLtmRules,
-    parseCustomLtmRules,
     normalizeAssistConfig,
-    pruneAssistRoomOverrides,
     createEmptyChatAssistState,
     normalizeChatAssistState,
     trimAssistStateMapForStorage,
@@ -14006,13 +13876,10 @@
     removeSpansPreservingSeam,
     extractProtectedStaticSpans,
     isCachePinnedStaticText,
-    splitLtmEntries,
     looksLikeDynamicMemoryDiff,
     isStandaloneLtmMessage,
     extractInlineLtmSpans,
-    stripLoreDecorators,
     buildLoreMatcher,
-    findLoreSpanInText,
     analyzePromptStructure,
     computeSystemDelta,
     buildAssistEmitFingerprint,
@@ -14020,14 +13887,10 @@
     applyImplicitCacheAssist,
     // v0.7.0 Gemini 4 2,049 데드존 감지 · 정적 앵커 · 체크포인트 #1 안전망 Pure API
     GEMINI4_DEADZONE_TOKENS,
-    GEMINI4_TAIL_SAFE_BUDGET_TOKENS,
-    STATIC_PROMOTE_TO_SYS_MIN_TOKENS,
     computeGemini4DeadzoneDiag,
-    formatStaticAnchorMessage,
-    // v0.7.10 공식 RisuAI Tauri pipeFetchLog 밀림 고아 응답 안전 복구 Pure API
+    // v0.7.10+ 공식 RisuAI Tauri pipeFetchLog 밀림 고아 응답 안전 복구 Pure API
     isNonLlmSlotUsageShiftSuspect,
     isRescuableOrphanLlmResponse,
-    isRescueFormatCompatible,
     isRescueModelCompatible,
     matchPipeFetchLogOrphans,
   };
@@ -14064,6 +13927,8 @@
     let widgetListeners = []; // { target, type, id } 완전 해제 추적
     let activeDragListeners = []; // 드래그 중에만 rootDoc에 동적 등록되는 리스너 (유휴 시 0개 유지)
     let dragWatchdogTimer = null;
+    let dragWatchdogEpoch = null;
+    let dragSessionEpoch = 0;
     const activeBlobUrls = new Set(); // 다운로드 Blob URL onUnload 정리 추적
     let lastWidgetSnap = createEmptyWidgetSnap();
     let widgetMountEpoch = 0;
@@ -14122,6 +13987,7 @@
     let toastTimerId = null;
     let mainDomDeniedNotice = false;
     let deviceStorageLoadFailed = false;
+    let deviceStorageError = '';
     let scanDebounceTimer = null;
     let postTurnSweepTimers = [];
     let isUnloaded = false;
@@ -14454,6 +14320,7 @@
           const raw = await ls.getItem(STORAGE_KEY_DEVICE);
           if (raw == null || raw === '') {
             deviceStorageLoadFailed = false;
+            deviceStorageError = '';
           } else {
             let saved = null;
             if (typeof raw === 'string') {
@@ -14461,15 +14328,18 @@
                 saved = JSON.parse(raw);
               } catch {
                 deviceStorageLoadFailed = true;
+                deviceStorageError = '장치 설정 저장소 JSON이 손상되어 자동 덮어쓰기를 차단했습니다.';
                 saved = null;
               }
             } else if (typeof raw === 'object' && !Array.isArray(raw)) {
               saved = raw;
             } else {
               deviceStorageLoadFailed = true;
+              deviceStorageError = '장치 설정 저장소 형식이 올바르지 않아 자동 덮어쓰기를 차단했습니다.';
             }
             if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
               deviceStorageLoadFailed = false;
+              deviceStorageError = '';
               if (Number.isFinite(saved.posRight)) {
                 config.posRight = Math.max(8, Math.min(3000, Math.round(saved.posRight)));
               }
@@ -14481,38 +14351,56 @@
               }
               if (!argScopeRaw && typeof saved.collectionMode === 'string') {
                 config.collectionMode = parseMonitorScope(saved.collectionMode);
+                if (typeof Risu.setArgument === 'function') {
+                  try {
+                    await Risu.setArgument('monitor_scope', config.collectionMode);
+                  } catch {}
+                }
               }
               if (saved.laneOverrides && typeof saved.laneOverrides === 'object') {
                 config.laneOverrides = pruneLaneOverrides(saved.laneOverrides);
               }
             } else if (raw != null && raw !== '') {
               deviceStorageLoadFailed = true;
+              if (!deviceStorageError) {
+                deviceStorageError = '장치 설정 저장소 구조가 손상되어 자동 덮어쓰기를 차단했습니다.';
+              }
             }
           }
         }
-      } catch {
+      } catch (err) {
         deviceStorageLoadFailed = true;
+        deviceStorageError = safeSlice(
+          redactSensitiveText(err && err.message ? String(err.message) : '장치 설정 저장소 읽기 실패'),
+          140
+        );
       }
     }
 
-    async function saveDeviceState() {
-      if (deviceStorageLoadFailed) return;
+    async function saveDeviceState(opts) {
+      if (deviceStorageLoadFailed && !opts?.forceReset) return false;
       try {
         config.laneOverrides = pruneLaneOverrides(config.laneOverrides);
         const ls = await loadLocalStore();
-        if (ls && typeof ls.setItem === 'function') {
-          await ls.setItem(
-            STORAGE_KEY_DEVICE,
-            JSON.stringify({
-              posRight: config.posRight,
-              posBottom: config.posBottom,
-              ignoredModels: config.ignoredModels,
-              collectionMode: config.collectionMode,
-              laneOverrides: config.laneOverrides,
-            })
-          );
+        if (!ls || typeof ls.setItem !== 'function') return false;
+        const written = await ls.setItem(
+          STORAGE_KEY_DEVICE,
+          JSON.stringify({
+            posRight: config.posRight,
+            posBottom: config.posBottom,
+            ignoredModels: config.ignoredModels,
+            laneOverrides: config.laneOverrides,
+          })
+        );
+        if (written === false) return false;
+        if (opts?.forceReset) {
+          deviceStorageLoadFailed = false;
+          deviceStorageError = '';
         }
-      } catch {}
+        return true;
+      } catch {
+        return false;
+      }
     }
 
     async function savePluginArgs() {
@@ -14788,7 +14676,7 @@
           Object.entries(s.ltmFrozenSlots || {}).map(([k, v]) => [
             k,
             {
-              baselineHash: sampleHash(v?.baselineText || ''),
+              baselineHash: fullHashWithLen(v?.baselineText || ''),
               itemCount: v?.itemCount || 0,
               turnsSinceBaseline: v?.turnsSinceBaseline || 0,
             },
@@ -14803,7 +14691,7 @@
               confirmCount: s.sys0SuffixTracker.confirmCount || 0,
               tailBaseLen: s.sys0SuffixTracker.tailBaseLen || 0,
               tailBaseHash: s.sys0SuffixTracker.tailBaseHash || '',
-              prevTextHash: s.sys0SuffixTracker.prevText ? sampleHash(s.sys0SuffixTracker.prevText) : '',
+              prevTextHash: s.sys0SuffixTracker.prevText ? fullHashWithLen(s.sys0SuffixTracker.prevText) : '',
             }
           : null,
         lastObservedTurnId: s.lastObservedTurnId || null,
@@ -14879,6 +14767,18 @@
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           assistStorageLoadFailed = true;
           assistStorageError = '보정 저장소 구조가 손상되어 자동 덮어쓰기를 차단했습니다.';
+          assistConfig = createDefaultAssistConfig();
+          return;
+        }
+        if (
+          parsed.schemaVersion !== undefined &&
+          (typeof parsed.schemaVersion !== 'number' ||
+            !Number.isInteger(parsed.schemaVersion) ||
+            parsed.schemaVersion < 1 ||
+            parsed.schemaVersion > 2)
+        ) {
+          assistStorageLoadFailed = true;
+          assistStorageError = `지원하지 않는 보정 저장소 버전(schemaVersion=${safeSlice(String(parsed.schemaVersion), 16)})이 감지되어 자동 덮어쓰기를 차단했습니다.`;
           assistConfig = createDefaultAssistConfig();
           return;
         }
@@ -15219,70 +15119,74 @@
       try {
         // [옵트인 실험적] 공식 RisuAI live Set 2-Pass 즉시 양보:
         // 다른 LTM 플러그인이 안쨩 뒤에 있으면 1회 remove->add로 맨 뒤로 양보해 같은 턴 Pass 2에서 후행 LTM 결과까지 처리!
-        const rawCharsNow = messages.reduce(
-          (acc, m) => acc + (typeof m?.content === 'string' ? m.content.length : flattenContentValue(m?.content).text.length),
-          0
-        );
-        let curLastUserMemo = '';
-        let curLastUserText = '';
-        for (let i = messages.length - 1; i >= 0; i--) {
-          if (messages[i] && messages[i].role === 'user') {
-            curLastUserMemo = typeof messages[i].memo === 'string' ? messages[i].memo : '';
-            curLastUserText =
-              typeof messages[i].content === 'string'
-                ? messages[i].content
-                : flattenContentValue(messages[i].content).text;
-            break;
-          }
-        }
-        const curLastUserTail = curLastUserText.trim().slice(-80);
-        if (pendingInFlightYield) {
-          const prevYield = pendingInFlightYield;
-          pendingInFlightYield = null;
-          const elapsed = Date.now() - prevYield.ts;
-          const sameUserMemo = Boolean(prevYield.lastUserMemo && curLastUserMemo && prevYield.lastUserMemo === curLastUserMemo);
-          const sameUserTail = Boolean(prevYield.lastUserTail && curLastUserText.includes(prevYield.lastUserTail));
-          // 느린 LTM 플러그인(HypaPlus/JevArchive/LIBRA 임베딩·리랭킹 최대 40~60초)의 Pass 2를 허용하되,
-          // 새 턴은 sameUserMemo/Tail 불일치로, 빠른 리롤은 output/input 훅의 pendingInFlightYield 확정으로 즉시 스냅샷 판별!
-          const sameTurnPass2 = elapsed <= 60000 && (sameUserMemo || sameUserTail || (!prevYield.lastUserMemo && !prevYield.lastUserTail));
-          if (sameTurnPass2) {
-            // Pass 2 동일 턴 즉시 도착 -> live Set 2-Pass 동작 확인!
-            const changedBetweenPasses = messages.length !== prevYield.len || rawCharsNow !== prevYield.chars;
-            if (changedBetweenPasses) {
-              assistPriorityState.overtookOtherPlugins = true;
-              assistPriorityState.lastDetail = `2-Pass 양보 성공 — 후행 LTM 플러그인(+${Math.max(0, rawCharsNow - prevYield.chars)}자) 실행 후 보정 완료`;
-            } else {
-              assistPriorityState.lastDetail = '2-Pass 양보 검증 완료 — 현재 맨 뒤 실행 순서 유지 중';
+        // 단, 백그라운드 보조 플러그인 등 passthrough 요청은 pendingInFlightYield를 소비·장전하지 않음!
+        const earlyConflict = detectAssistConflict(messages, { type });
+        if (!earlyConflict.passthrough) {
+          const rawCharsNow = messages.reduce(
+            (acc, m) => acc + (typeof m?.content === 'string' ? m.content.length : flattenContentValue(m?.content).text.length),
+            0
+          );
+          let curLastUserMemo = '';
+          let curLastUserText = '';
+          for (let i = messages.length - 1; i >= 0; i--) {
+            if (messages[i] && messages[i].role === 'user') {
+              curLastUserMemo = typeof messages[i].memo === 'string' ? messages[i].memo : '';
+              curLastUserText =
+                typeof messages[i].content === 'string'
+                  ? messages[i].content
+                  : flattenContentValue(messages[i].content).text;
+              break;
             }
-            assistPriorityState.status = 'yield_verified';
-          } else {
-            // 직전 양보에서 같은 턴 Pass 2가 호출되지 않음(새 턴 진입 또는 15초 초과) -> 호스트가 스냅샷 복사 순회 방식임 -> 자동 비활성화!
-            assistPriorityState.hostSnapshotIteration = true;
-            assistPriorityState.lastDetail = '호스트 스냅샷 순회 감지 — 지연 재배치 모드로 자동 전환됨';
           }
-        } else if (
-          assistConfig.inFlightTailYield &&
-          inFlightYieldArmed &&
-          !assistPriorityState.hostSnapshotIteration &&
-          assistReplacerFn &&
-          store.permissionState.replacer === 'granted' &&
-          typeof Risu.removeRisuReplacer === 'function' &&
-          assistPriorityState.promotions < MAX_PRIORITY_PROMOTIONS_PER_SESSION
-        ) {
-          inFlightYieldArmed = false;
-          const yRes = await promoteAssistReplacerToTail('inflight_tail_yield', { force: true });
-          if (yRes.ok) {
-            lastAssistEmitSnapByChat.clear();
-            const baselineMain = store.mainHistory.find((e) => e && e.isLikelyMain && e.laneKind !== 'plugin' && !e.isError);
-            pendingInFlightYield = {
-              ts: Date.now(),
-              len: messages.length,
-              chars: rawCharsNow,
-              lastUserMemo: curLastUserMemo,
-              lastUserTail: curLastUserTail,
-              baselineMainId: baselineMain?.id || '',
-            };
-            return messages;
+          const curLastUserTail = curLastUserText.trim().slice(-80);
+          if (pendingInFlightYield) {
+            const prevYield = pendingInFlightYield;
+            pendingInFlightYield = null;
+            const elapsed = Date.now() - prevYield.ts;
+            const sameUserMemo = Boolean(prevYield.lastUserMemo && curLastUserMemo && prevYield.lastUserMemo === curLastUserMemo);
+            const sameUserTail = Boolean(prevYield.lastUserTail && curLastUserText.includes(prevYield.lastUserTail));
+            // 느린 LTM 플러그인(HypaPlus/JevArchive/LIBRA 임베딩·리랭킹 최대 40~60초)의 Pass 2를 허용하되,
+            // 새 턴은 sameUserMemo/Tail 불일치로, 빠른 리롤은 output/input 훅의 pendingInFlightYield 확정으로 즉시 스냅샷 판별!
+            const sameTurnPass2 = elapsed <= 60000 && (sameUserMemo || sameUserTail || (!prevYield.lastUserMemo && !prevYield.lastUserTail));
+            if (sameTurnPass2) {
+              // Pass 2 동일 턴 즉시 도착 -> live Set 2-Pass 동작 확인!
+              const changedBetweenPasses = messages.length !== prevYield.len || rawCharsNow !== prevYield.chars;
+              if (changedBetweenPasses) {
+                assistPriorityState.overtookOtherPlugins = true;
+                assistPriorityState.lastDetail = `2-Pass 양보 성공 — 후행 LTM 플러그인(+${Math.max(0, rawCharsNow - prevYield.chars)}자) 실행 후 보정 완료`;
+              } else {
+                assistPriorityState.lastDetail = '2-Pass 양보 검증 완료 — 현재 맨 뒤 실행 순서 유지 중';
+              }
+              assistPriorityState.status = 'yield_verified';
+            } else {
+              // 직전 양보에서 같은 턴 Pass 2가 호출되지 않음(새 턴 진입 또는 15초 초과) -> 호스트가 스냅샷 복사 순회 방식임 -> 자동 비활성화!
+              assistPriorityState.hostSnapshotIteration = true;
+              assistPriorityState.lastDetail = '호스트 스냅샷 순회 감지 — 지연 재배치 모드로 자동 전환됨';
+            }
+          } else if (
+            assistConfig.inFlightTailYield &&
+            inFlightYieldArmed &&
+            !assistPriorityState.hostSnapshotIteration &&
+            assistReplacerFn &&
+            store.permissionState.replacer === 'granted' &&
+            typeof Risu.removeRisuReplacer === 'function' &&
+            assistPriorityState.promotions < MAX_PRIORITY_PROMOTIONS_PER_SESSION
+          ) {
+            inFlightYieldArmed = false;
+            const yRes = await promoteAssistReplacerToTail('inflight_tail_yield', { force: true });
+            if (yRes.ok) {
+              lastAssistEmitSnapByChat.clear();
+              const baselineMain = store.mainHistory.find((e) => e && e.isLikelyMain && e.laneKind !== 'plugin' && !e.isError);
+              pendingInFlightYield = {
+                ts: Date.now(),
+                len: messages.length,
+                chars: rawCharsNow,
+                lastUserMemo: curLastUserMemo,
+                lastUserTail: curLastUserTail,
+                baselineMainId: baselineMain?.id || '',
+              };
+              return messages;
+            }
           }
         }
 
@@ -15559,9 +15463,11 @@
       cancelTtlPulse();
       lastWidgetSnap = createEmptyWidgetSnap();
       store.activeBubbleKind = null;
+      dragSessionEpoch++;
       if (dragWatchdogTimer != null) {
         clearTimeout(dragWatchdogTimer);
         dragWatchdogTimer = null;
+        dragWatchdogEpoch = null;
       }
       for (const item of activeDragListeners.splice(0)) {
         try {
@@ -15884,7 +15790,6 @@
           // 모바일·데스크톱 공통 드래그 (유휴 시 document 리스너 0개 · pointerup/pointercancel 선등록 · 60초 워치독)
           let dragging = false;
           let dragMoved = false;
-          let dragSessionEpoch = 0;
           let startX = 0;
           let startY = 0;
           let startRight = config.posRight;
@@ -15892,33 +15797,56 @@
           let dragVp = { width: 1024, height: 768 };
           let lastMoveSentAt = 0;
 
-          const detachDragListeners = async () => {
-            if (dragWatchdogTimer != null) {
-              clearTimeout(dragWatchdogTimer);
-              dragWatchdogTimer = null;
+          const removeSingleListener = async (target, type, id) => {
+            try {
+              if (target && typeof target.removeEventListener === 'function') {
+                await target.removeEventListener(type, id);
+              }
+            } catch {}
+          };
+
+          const detachDragListeners = async (expectedEpoch) => {
+            if (expectedEpoch === undefined || dragWatchdogEpoch === expectedEpoch) {
+              if (dragWatchdogTimer != null) {
+                clearTimeout(dragWatchdogTimer);
+                dragWatchdogTimer = null;
+              }
+              if (expectedEpoch === undefined || dragWatchdogEpoch === expectedEpoch) {
+                dragWatchdogEpoch = null;
+              }
             }
-            for (const item of activeDragListeners.splice(0)) {
-              try {
-                if (item.target && typeof item.target.removeEventListener === 'function') {
-                  await item.target.removeEventListener(item.type, item.id);
+            const toRemove = [];
+            if (expectedEpoch === undefined) {
+              toRemove.push(...activeDragListeners.splice(0));
+            } else {
+              for (let i = activeDragListeners.length - 1; i >= 0; i--) {
+                if (activeDragListeners[i].epoch === expectedEpoch) {
+                  toRemove.push(activeDragListeners.splice(i, 1)[0]);
                 }
-              } catch {}
+              }
+            }
+            for (const item of toRemove) {
+              await removeSingleListener(item.target, item.type, item.id);
             }
           };
 
           const finishDrag = async (cancelled, expectedEpoch) => {
             if (!dragging) return;
             if (expectedEpoch != null && expectedEpoch !== dragSessionEpoch) return;
+            const closingEpoch = dragSessionEpoch;
+            const wasMoved = dragMoved;
+            const snapVp = { width: dragVp.width, height: dragVp.height };
             dragSessionEpoch++;
             dragging = false;
-            await detachDragListeners();
+            await detachDragListeners(closingEpoch);
             if (isMountStale()) return;
-            if (widgetAvatar) await widgetAvatar.setStyle('cursor', 'grab');
+            if (!dragging && widgetAvatar) await widgetAvatar.setStyle('cursor', 'grab');
             if (isMountStale()) return;
-            if (dragMoved) {
-              await applyWidgetPositionStyles(dragVp);
+            if (wasMoved) {
+              if (!dragging) await applyWidgetPositionStyles(snapVp);
               await saveDeviceState();
             } else if (!cancelled) {
+              if (isMountStale() || dragging) return;
               await openDashboard();
             }
           };
@@ -15938,19 +15866,19 @@
               try {
                 // pointerup/pointercancel을 pointermove보다 먼저 등록해 고착 원천 방지
                 const upId = await rootDoc.addEventListener('pointerup', () => finishDrag(false, myDragEpoch));
-                activeDragListeners.push({ target: rootDoc, type: 'pointerup', id: upId });
                 if (isDragStale()) {
-                  await detachDragListeners();
-                  if (myDragEpoch === dragSessionEpoch) dragging = false;
+                  await removeSingleListener(rootDoc, 'pointerup', upId);
+                  await detachDragListeners(myDragEpoch);
                   return;
                 }
+                activeDragListeners.push({ target: rootDoc, type: 'pointerup', id: upId, epoch: myDragEpoch });
                 const cancelId = await rootDoc.addEventListener('pointercancel', () => finishDrag(true, myDragEpoch));
-                activeDragListeners.push({ target: rootDoc, type: 'pointercancel', id: cancelId });
                 if (isDragStale()) {
-                  await detachDragListeners();
-                  if (myDragEpoch === dragSessionEpoch) dragging = false;
+                  await removeSingleListener(rootDoc, 'pointercancel', cancelId);
+                  await detachDragListeners(myDragEpoch);
                   return;
                 }
+                activeDragListeners.push({ target: rootDoc, type: 'pointercancel', id: cancelId, epoch: myDragEpoch });
                 const moveId = await rootDoc.addEventListener('pointermove', async (mvEv) => {
                   if (isDragStale() || !widgetRoot) return;
                   // 빠른 탭으로 pointerup 리스너 등록 직전에 손을 뗀 경우 비터치 buttons===0으로 즉시 복구
@@ -15971,27 +15899,32 @@
                   lastMoveSentAt = now;
                   await applyWidgetPositionStyles(dragVp);
                 });
-                activeDragListeners.push({ target: rootDoc, type: 'pointermove', id: moveId });
                 if (isDragStale()) {
-                  await detachDragListeners();
-                  if (myDragEpoch === dragSessionEpoch) dragging = false;
+                  await removeSingleListener(rootDoc, 'pointermove', moveId);
+                  await detachDragListeners(myDragEpoch);
                   return;
                 }
+                activeDragListeners.push({ target: rootDoc, type: 'pointermove', id: moveId, epoch: myDragEpoch });
+                if (dragWatchdogTimer != null && dragWatchdogEpoch === myDragEpoch) {
+                  clearTimeout(dragWatchdogTimer);
+                }
+                dragWatchdogEpoch = myDragEpoch;
                 dragWatchdogTimer = setTimeout(() => {
                   finishDrag(true, myDragEpoch);
                 }, 60000);
-                dragVp = await getRootViewportSize();
+                const nextVp = await getRootViewportSize();
                 if (isDragStale() || !widgetAvatar) {
-                  await detachDragListeners();
+                  await detachDragListeners(myDragEpoch);
                   if (myDragEpoch === dragSessionEpoch) dragging = false;
                   return;
                 }
+                dragVp = nextVp;
                 await widgetAvatar.setStyle('cursor', 'grabbing');
               } catch {
+                await detachDragListeners(myDragEpoch);
                 if (myDragEpoch === dragSessionEpoch) {
                   dragSessionEpoch++;
                   dragging = false;
-                  await detachDragListeners();
                 }
               }
             }))
@@ -16439,15 +16372,6 @@
 
         // 실제 비정상 메인 프리픽스 Diff가 새로 생겼을 때만 로어북 지연 조회 (플러그인 레인은 스킵!)
         if (res.added > 0) {
-          const benign = new Set([
-            'rewind_or_reroll',
-            'tail_edit',
-            'after_breakpoint_ok',
-            'append_ok',
-            'baseline',
-            'plugin_payload_changed',
-            'stateful_chain',
-          ]);
           const needsLore = store.mainHistory
             .slice(0, Math.min(store.mainHistory.length, Math.max(1, res.added)))
             .filter(
@@ -16457,7 +16381,7 @@
                 !e.isError &&
                 e.diff?.firstDiff &&
                 !e.diff.culpritLorebook &&
-                !benign.has(e.diff.causeCode)
+                !BENIGN_PREFIX_CODES.has(e.diff.causeCode)
             );
           if (needsLore.length > 0) {
             const lorebookEntries = await fetchLorebookEntriesSafe();
@@ -16964,6 +16888,12 @@
             ? [...store.mainHistory, ...store.ignoredAuxHistory].sort((a, b) => (b._seq || 0) - (a._seq || 0))
             : store.mainHistory;
 
+      const deviceStorageBannerHtml = deviceStorageLoadFailed
+        ? `<div class="ag-banner ag-banner-danger" id="ag-device-storage-banner" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div><b>장치 설정 저장소 보호 모드:</b> ${escapeHtml(deviceStorageError || '손상된 장치 설정 데이터 감지')} 기존 데이터를 보호하기 위해 자동 저장이 잠겨 있습니다.</div>
+            <button class="ag-btn ag-btn-sm" id="ag-device-reset-corrupt-storage" style="flex-shrink:0;">장치 설정 저장소 초기화</button>
+          </div>`
+        : '';
       let bannersHtml = '';
       if (showConsultExport) {
         const consultText = buildAiConsultExport(
@@ -17474,15 +17404,7 @@
                   usageBadge = `<span class="ag-badge ag-badge-dim">SSE(usage 미포함)</span>`;
                 }
 
-                const benignCause = [
-                  'rewind_or_reroll',
-                  'tail_edit',
-                  'after_breakpoint_ok',
-                  'append_ok',
-                  'plugin_payload_changed',
-                  'stateful_chain',
-                  'truncated_log_measured_only',
-                ].includes(d.causeCode);
+                const benignCause = BENIGN_PREFIX_CODES.has(d.causeCode);
                 let pfBadge = `<span class="ag-badge ag-badge-dim">기준 턴</span>`;
                 if (item.isError) {
                   pfBadge = `<span class="ag-badge ag-badge-dim">통계 제외</span>`;
@@ -18210,7 +18132,7 @@
               <button class="ag-tab ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">위젯 · 경보 설정</button>
             </div>
             <div id="ag-toast-slot"></div>
-            <div class="ag-body">${tabBodyHtml}</div>
+            <div class="ag-body">${deviceStorageBannerHtml}${tabBodyHtml}</div>
           </div>
         </div>`;
 
@@ -18520,6 +18442,23 @@
         });
       });
 
+      document.getElementById('ag-device-reset-corrupt-storage')?.addEventListener('click', async () => {
+        config.posRight = 20;
+        config.posBottom = 88;
+        config.ignoredModels = [];
+        config.laneOverrides = {};
+        const ok = await saveDeviceState({ forceReset: true });
+        applyOverrideAndReroute(store, config, { hintRecMap: lastBeforeRequestHintByChat });
+        await applyWidgetPositionStyles();
+        await updateFloatingWidget();
+        renderDashboard();
+        showTempToast(
+          ok
+            ? '손상된 장치 설정 저장소를 안전하게 초기화했습니다.'
+            : '장치 설정 저장소 초기화 쓰기에 실패했습니다. 보호 모드를 유지합니다.'
+        );
+      });
+
       document.querySelectorAll('.ag-lane-override-btn').forEach((btn) => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
@@ -18533,10 +18472,14 @@
             [tk]: { role, modelHint, headerPreview, ts: Date.now() },
           });
           applyOverrideAndReroute(store, config, { hintRecMap: lastBeforeRequestHintByChat });
-          await saveDeviceState();
+          const saved = await saveDeviceState();
           await updateFloatingWidget();
           expandedEntryId = null;
           renderDashboard();
+          if (!saved && deviceStorageLoadFailed) {
+            showTempToast('화면에는 반영되었으나 장치 설정 저장소 보호 모드로 저장이 보류되었습니다. 상단에서 장치 설정 저장소를 초기화해 주세요.');
+            return;
+          }
           showTempToast(
             role === 'plugin'
               ? '이 레인을 플러그인으로 분리하고 메인 기준선을 보호했습니다.'
@@ -18552,8 +18495,12 @@
           const next = { ...config.laneOverrides };
           delete next[tk];
           config.laneOverrides = next;
-          await saveDeviceState();
+          const saved = await saveDeviceState();
           renderDashboard();
+          if (!saved && deviceStorageLoadFailed) {
+            showTempToast('화면에는 반영되었으나 장치 설정 저장소 보호 모드로 저장이 보류되었습니다. 상단에서 장치 설정 저장소를 초기화해 주세요.');
+            return;
+          }
           showTempToast('수동 레인 지정을 해제했습니다. 다음 스캔부터 자동 분류가 적용됩니다.');
         });
       });
@@ -18571,9 +18518,13 @@
             config.ignoredModels = [...config.ignoredModels, m].slice(-30);
           }
           applyOverrideAndReroute(store, config, { hintRecMap: lastBeforeRequestHintByChat });
-          await saveDeviceState();
+          const saved = await saveDeviceState();
           await updateFloatingWidget();
           renderDashboard();
+          if (!saved && deviceStorageLoadFailed) {
+            showTempToast('화면에는 반영되었으나 장치 설정 저장소 보호 모드로 저장이 보류되었습니다. 상단에서 장치 설정 저장소를 초기화해 주세요.');
+            return;
+          }
           if (warnSameModel) {
             showTempToast(
               `주의: [${m}] 모델이 메인 채팅에도 사용 중입니다. 특정 플러그인만 분리하려면 [이 레인을 플러그인으로 분리]를 이용해 주세요.`
@@ -18587,9 +18538,12 @@
           const m = btn.getAttribute('data-model');
           config.ignoredModels = config.ignoredModels.filter((x) => x !== m);
           applyOverrideAndReroute(store, config, { hintRecMap: lastBeforeRequestHintByChat });
-          await saveDeviceState();
+          const saved = await saveDeviceState();
           await updateFloatingWidget();
           renderDashboard();
+          if (!saved && deviceStorageLoadFailed) {
+            showTempToast('화면에는 반영되었으나 장치 설정 저장소 보호 모드로 저장이 보류되었습니다. 상단에서 장치 설정 저장소를 초기화해 주세요.');
+          }
         });
       });
 
@@ -18598,7 +18552,6 @@
         const prevMode = config.collectionMode;
         config.collectionMode = parseMonitorScope(e.target.value);
         await savePluginArgs();
-        await saveDeviceState();
         if (prevMode === 'main_only' && config.collectionMode === 'all') {
           await scanFetchLogsNow({ silent: true, retryIfOpaque: false });
           showTempToast('플러그인 독립 레인 감시를 다시 켰습니다.');
@@ -18698,9 +18651,21 @@
       document.getElementById('ag-reset-pos')?.addEventListener('click', async () => {
         config.posRight = 20;
         config.posBottom = 88;
-        await saveDeviceState();
+        const saved = await saveDeviceState();
         await applyWidgetPositionStyles();
+        if (!saved && deviceStorageLoadFailed) {
+          showTempToast('위치만 임시 초기화되었습니다. 장치 설정 저장소 보호 모드로 저장이 보류되었습니다.');
+        }
       });
+
+      const guardAssistEdit = (opts) => {
+        if (!assistStorageLoadFailed) return false;
+        if (opts?.toast !== false) {
+          showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
+        }
+        if (opts?.rerender) renderDashboard();
+        return true;
+      };
 
       // 캐시 보정 탭 이벤트 바인딩
       document.getElementById('ag-assist-enabled')?.addEventListener('change', async (e) => {
@@ -18732,10 +18697,7 @@
       });
 
       document.getElementById('ag-assist-reset-room')?.addEventListener('click', async () => {
-        if (assistStorageLoadFailed) {
-          showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-          return;
-        }
+        if (guardAssistEdit()) return;
         await getCurrentChatKey({ forceRefresh: true });
         await fetchCurrentChatObjSafe();
         const ck = lastKnownChatKey || 'default';
@@ -18753,11 +18715,7 @@
       });
 
       document.getElementById('ag-assist-model-scope')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ rerender: true })) return;
         assistConfig.modelScope = e.target.value === 'all' ? 'all' : 'gemini';
         await saveAssistStorage();
         renderDashboard();
@@ -18769,11 +18727,7 @@
       });
 
       document.getElementById('ag-assist-room-override')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ rerender: true })) return;
         const mode = String(e.target.value || 'inherit');
         await getCurrentChatKey({ forceRefresh: true });
         await fetchCurrentChatObjSafe();
@@ -18799,10 +18753,7 @@
 
       document.querySelectorAll('.ag-assist-remove-room-override-btn').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          if (assistStorageLoadFailed) {
-            showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-            return;
-          }
+          if (guardAssistEdit()) return;
           const ck = btn.getAttribute('data-chat-key');
           if (!ck || !assistConfig.roomOverrides) return;
           const nextMap = { ...assistConfig.roomOverrides };
@@ -18816,11 +18767,7 @@
 
       const bindAssistModuleToggle = (elemId, modKey, label) => {
         document.getElementById(elemId)?.addEventListener('change', async (e) => {
-          if (assistStorageLoadFailed) {
-            showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-            renderDashboard();
-            return;
-          }
+          if (guardAssistEdit({ rerender: true })) return;
           assistConfig.modules[modKey] = Boolean(e.target.checked);
           await saveAssistStorage();
           renderDashboard();
@@ -18832,11 +18779,7 @@
       bindAssistModuleToggle('ag-assist-mod-window', 'quantizedWindow', '청크 단위 슬라이딩 윈도우');
       bindAssistModuleToggle('ag-assist-mod-sysfreeze', 'systemFreeze', '시스템 미세변동 동결 [실험적]');
       document.getElementById('ag-assist-mod-promote-sys')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ rerender: true })) return;
         const nextOn = Boolean(e.target.checked);
         assistConfig.modules.promoteStaticToSystem = nextOn;
         // 토글 전환 시 모든 방의 체크포인트 #1 승격 상태·M3 동결 기준선을 안전 초기화해 즉시 롤백/재적용 보장
@@ -18855,10 +18798,7 @@
       });
 
       document.getElementById('ag-assist-window-chunk')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ toast: false, rerender: true })) return;
         const v = Number.parseInt(String(e.target.value), 10);
         assistConfig.windowChunkPct = [15, 20, 25, 30].includes(v) ? v : 20;
         await saveAssistStorage();
@@ -18866,10 +18806,7 @@
       });
 
       document.getElementById('ag-assist-window-budget')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ toast: false, rerender: true })) return;
         const raw = Number.parseInt(String(e.target.value ?? '0'), 10);
         assistConfig.windowMaxTokens = Number.isFinite(raw) && raw >= 8000 ? Math.min(2000000, raw) : 0;
         e.target.value = String(assistConfig.windowMaxTokens);
@@ -18878,10 +18815,7 @@
       });
 
       document.getElementById('ag-assist-sysfreeze-pct')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ toast: false, rerender: true })) return;
         const raw = Number.parseInt(String(e.target.value ?? '15'), 10);
         assistConfig.systemFreezeMaxDiffPct = Number.isFinite(raw) ? Math.max(3, Math.min(35, raw)) : 15;
         e.target.value = String(assistConfig.systemFreezeMaxDiffPct);
@@ -18915,10 +18849,7 @@
       });
 
       document.getElementById('ag-assist-inflight-yield')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ toast: false, rerender: true })) return;
         assistConfig.inFlightTailYield = Boolean(e.target.checked);
         inFlightYieldArmed = assistConfig.inFlightTailYield;
         if (!assistConfig.inFlightTailYield) pendingInFlightYield = null;
@@ -18932,10 +18863,7 @@
       });
 
       document.getElementById('ag-assist-ltm-strategy')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ toast: false, rerender: true })) return;
         const v = String(e.target.value || 'auto');
         assistConfig.ltmStrategy = v === 'tail' || v === 'smart_split' ? v : 'auto';
         await saveAssistStorage();
@@ -18949,10 +18877,7 @@
       });
 
       document.getElementById('ag-assist-auto-unknown-ltm')?.addEventListener('change', async (e) => {
-        if (assistStorageLoadFailed) {
-          renderDashboard();
-          return;
-        }
+        if (guardAssistEdit({ toast: false, rerender: true })) return;
         assistConfig.autoDetectUnknownLtm = Boolean(e.target.checked);
         await saveAssistStorage();
         renderDashboard();
@@ -18960,10 +18885,7 @@
       });
 
       document.getElementById('ag-assist-save-custom-ltm')?.addEventListener('click', async () => {
-        if (assistStorageLoadFailed) {
-          showTempToast('보정 저장소 보호 모드입니다. 먼저 손상된 보정 저장소를 초기화해 주세요.');
-          return;
-        }
+        if (guardAssistEdit()) return;
         const ta = document.getElementById('ag-assist-custom-ltm');
         const rawVal = ta ? String(ta.value || '') : '';
         assistConfig.customLtmRules = normalizeCustomLtmRules(rawVal);
@@ -18977,7 +18899,7 @@
       });
 
       document.getElementById('ag-assist-clear-custom-ltm')?.addEventListener('click', async () => {
-        if (assistStorageLoadFailed) return;
+        if (guardAssistEdit({ toast: false })) return;
         assistConfig.customLtmRules = [];
         await saveAssistStorage();
         renderDashboard();
@@ -19155,7 +19077,6 @@
             assistPriorityState.hostSnapshotIteration = true;
             assistPriorityState.lastDetail = '호스트 스냅샷 순회 감지(새 입력 전 Pass 2 미호출) — 지연 재배치 모드로 자동 전환됨';
           }
-          store.diagnostics.inputHookFireCount = (store.diagnostics.inputHookFireCount || 0) + 1;
           scheduleTimer(() => scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 0 }), 0);
         }
       } catch {}
@@ -19202,13 +19123,9 @@
           }
           return;
         }
-        store.diagnostics.inputHookStatus = 'registered';
-      } catch {
-        store.diagnostics.inputHookStatus = 'failed';
-      }
+      } catch {}
     } else {
       store.diagnostics.hookStatus = 'missing';
-      store.diagnostics.inputHookStatus = 'missing';
     }
 
     if (!isUnloaded && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

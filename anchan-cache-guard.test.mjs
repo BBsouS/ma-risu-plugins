@@ -1902,8 +1902,10 @@ test('T39: collectionMode main_only skips plugin lanes cleanly while counting sk
 
 // T40. v0.7.1 메타데이터·권한·다중 웨이브·UI 계약 정적 검증
 test('T40: v0.7.1 metadata, monitor_scope arg, opt-in replacer gate, input handler contract, multi-wave timers, and UI contracts', () => {
-  assert.ok(rawSource.includes('//@version 0.7.10'));
-  const verEnd = rawSource.indexOf('//@version 0.7.10') + '//@version 0.7.10'.length;
+  const verM40 = rawSource.match(/^\/\/@version\s+([^\r\n]+)/m);
+  assert.ok(verM40, '//@version header must be present');
+  assert.equal(verM40[1].trim(), core.PLUGIN_VERSION, '//@version header must match core.PLUGIN_VERSION');
+  const verEnd = verM40.index + verM40[0].length;
   assert.ok(Buffer.byteLength(rawSource.slice(0, verEnd), 'utf8') <= 500, '//@version header must stay within 500 UTF-8 bytes');
   const updateUrlLine = '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js';
   assert.ok(rawSource.includes(updateUrlLine), '//@update-url header must be present');
@@ -3427,11 +3429,23 @@ function createMockRuntimeHarness(opts = {}) {
     return node;
   };
 
+  const rootRectGates = [];
+  let delayNextRootRectCalls = 0;
   const rootBody = makeMockNode('body');
+  const origRootBodyRect = rootBody.getBoundingClientRect;
+  rootBody.getBoundingClientRect = async () => {
+    if (delayNextRootRectCalls > 0) {
+      delayNextRootRectCalls--;
+      await new Promise((resolve) => rootRectGates.push(resolve));
+    }
+    return origRootBodyRect();
+  };
   const rootListeners = new Map();
   let rootListenerSeq = 1;
   const rootAddListenerGates = [];
   let delayNextRootAddListenerCalls = 0;
+  const rootRemoveListenerGates = [];
+  let delayNextRootRemoveListenerCalls = 0;
   const rootDoc = {
     async createElement(tag) {
       if (delayNextCreateElementCalls > 0) {
@@ -3457,6 +3471,10 @@ function createMockRuntimeHarness(opts = {}) {
       return id;
     },
     async removeEventListener(type, id) {
+      if (delayNextRootRemoveListenerCalls > 0) {
+        delayNextRootRemoveListenerCalls--;
+        await new Promise((resolve) => rootRemoveListenerGates.push(resolve));
+      }
       rootListeners.delete(id);
     },
   };
@@ -3914,12 +3932,22 @@ function createMockRuntimeHarness(opts = {}) {
     pluginStorageMap,
     safeLocalMap,
     localMap,
+    argsStore,
+    setArgCalls,
     permRequests,
     permGates,
     removeReplacerGates,
     rootAddListenerGates,
     setDelayNextRootAddListenerCalls(n) {
       delayNextRootAddListenerCalls = Number(n) || 0;
+    },
+    rootRectGates,
+    setDelayNextRootRectCalls(n) {
+      delayNextRootRectCalls = Number(n) || 0;
+    },
+    rootRemoveListenerGates,
+    setDelayNextRootRemoveListenerCalls(n) {
+      delayNextRootRemoveListenerCalls = Number(n) || 0;
     },
     async triggerRootEvent(type, ev = {}) {
       for (const l of [...rootListeners.values()]) {
@@ -10805,8 +10833,8 @@ test('T135: v0.7.1 validates storage schema corruption, guards atomic forceReset
   assert.ok(forceResetIdx > 0 && /if\s*\(opts\?\.forceReset\)\s*\{\s*assistStorageLoadFailed\s*=\s*false;/.test(afterSetItem), 'forceReset must clear assistStorageLoadFailed only after setItem succeeds');
 
   // Drag listeners: pointerup/pointercancel registered before pointermove inside pointerdown, cleaned on finishDrag/unmount
-  const dragBlockStart = rawSource.indexOf('const detachDragListeners = async () => {');
-  const dragBlock = rawSource.slice(dragBlockStart, dragBlockStart + 4800);
+  const dragBlockStart = rawSource.indexOf('const detachDragListeners = async (');
+  const dragBlock = rawSource.slice(dragBlockStart, dragBlockStart + 5600);
   const upIdx = dragBlock.indexOf("rootDoc.addEventListener('pointerup'");
   const cancelIdx = dragBlock.indexOf("rootDoc.addEventListener('pointercancel'");
   const moveIdx = dragBlock.indexOf("rootDoc.addEventListener('pointermove'");
@@ -11120,7 +11148,8 @@ await asyncTest('T139: v0.7.2 custom proxy/plugin aliases, observedModelHint sta
 
 // T140. [v0.7.2] 초대형 Split-Chat 상시 로어북(>1,400 tok) + 후위 assistant 벽 + post system 정적 앵커 승격 & PLUGIN_VERSION/진단 요약 검증
 test('T140: v0.7.2 giant Split-Chat constant lorebook (>1,400 tok) + post wall promotes cleanly under 2,049 deadzone, and PLUGIN_VERSION/export diag match', () => {
-  assert.equal(core.PLUGIN_VERSION, '0.7.10', 'PLUGIN_VERSION must match //@version 0.7.10');
+  const verM140 = rawSource.match(/^\/\/@version\s+([^\r\n]+)/m);
+  assert.ok(verM140 && core.PLUGIN_VERSION === verM140[1].trim(), 'PLUGIN_VERSION must dynamically match //@version header');
 
   const summarySkipped = core.formatAssistExportSummary(
     { ...core.createDefaultAssistConfig(), enabled: true, modelScope: 'gemini' },
@@ -13213,7 +13242,7 @@ test('T154: v0.7.5 pre-release privacy red-team audit seals segment headers, sni
     'ECONNREFUSED 192.168.1.50:8080/v1',
     'tailnet 100.77.12.34:6002/relay',
     'local localhost:18792/api',
-    'ASIAIOSFODNN7EXAMPLE',
+    'ASIA' + 'IOSFODNN7EXAMPLE',
     'nvapi-1234567890abcdefghij',
     'vck_1234567890abcdefghij',
     '{"project_id":"my-secret-gcp-99","proxy_key":"myProxySecret888","x-hub-token":"hubSecret777"}',
@@ -13228,7 +13257,7 @@ test('T154: v0.7.5 pre-release privacy red-team audit seals segment headers, sni
     '192.168.1.50',
     '100.77.12.34',
     'localhost:18792',
-    'ASIAIOSFODNN7EXAMPLE',
+    'ASIA' + 'IOSFODNN7EXAMPLE',
     'nvapi-1234567890',
     'vck_1234567890',
     'my-secret-gcp-99',
@@ -15714,12 +15743,13 @@ test('T172: v0.7.9 prevents OpenAI Responses API usage from misclassifying as An
         }),
       },
     ],
-    cfg,
-    'c172:r1'
+    'c172:r1',
+    {}
   );
   assert.equal(store.mainHistory.length, 1);
   assert.equal(store.mainHistory[0].format, 'openai_responses', 'Format must remain openai_responses (never upgraded to anthropic)');
   const st = core.evaluateGuardStatus(store.mainHistory, cfg, 'c172:r1');
+  assert.notEqual(st.mood, 'sleep', 'T172 must actually evaluate the ingested room turn (never idle/sleep false pass)');
   assert.equal(st.noCacheControlWarn, false, 'OpenAI Responses API must NEVER trigger false Anthropic BP0 warning');
 });
 
@@ -15882,8 +15912,10 @@ await asyncTest('T175: v0.7.9 aligns Lu-chan lease TTL=15s, fixes plugin_summary
     const setTab = hCorrupt.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
     await setTab.dispatch('click');
     await hCorrupt.flushMicrotasks();
-    // Changing monitor_scope calls saveDeviceState() -> must NOT overwrite corruptedRaw!
+    // Changing monitor_scope or resetting widget pos must NOT overwrite corruptedRaw!
     await hCorrupt.mockDocument.getElementById('ag-set-scope').dispatch('change', { value: 'main_only' });
+    await hCorrupt.flushMicrotasks();
+    await hCorrupt.mockDocument.getElementById('ag-reset-pos').dispatch('click');
     await hCorrupt.flushMicrotasks();
     assert.equal(
       hCorrupt.localMap.get('anchan_cache_guard_device_v3'),
@@ -15894,11 +15926,13 @@ await asyncTest('T175: v0.7.9 aligns Lu-chan lease TTL=15s, fixes plugin_summary
     await hCorrupt.triggerUnload();
   }
 
-  // 4) Dead code & export contracts + header byte limits + offline/getDatabase purity
+  // 4) Dead code & export contracts + dynamic header/version/arg/SafeElement invariants
   assert.equal(rawSource.includes('function bucketMatchesDialogueProbes'), false, 'Confirmed dead function bucketMatchesDialogueProbes must be removed');
   assert.equal(typeof core.isSafeStructuralHeaderHint, 'function', 'Exported isSafeStructuralHeaderHint must remain intact');
-  assert.equal(core.PLUGIN_VERSION, '0.7.10');
-  const verLineEnd = rawSource.indexOf('//@version 0.7.10') + '//@version 0.7.10'.length;
+  const verMatch = rawSource.match(/^\/\/@version\s+([^\r\n]+)/m);
+  assert.ok(verMatch, '//@version header line must exist');
+  assert.equal(verMatch[1].trim(), core.PLUGIN_VERSION, '//@version header must match core.PLUGIN_VERSION dynamically');
+  const verLineEnd = verMatch.index + verMatch[0].length;
   const updMatch = rawSource.match(/\/\/@update-url [^\r\n]+/);
   assert.ok(updMatch);
   const updLineEnd = updMatch.index + updMatch[0].length;
@@ -15906,6 +15940,10 @@ await asyncTest('T175: v0.7.9 aligns Lu-chan lease TTL=15s, fixes plugin_summary
   const updEndBytes = Buffer.byteLength(rawSource.slice(0, updLineEnd), 'utf8');
   assert.ok(verEndBytes <= 500, `verEndBytes must be <= 500, got ${verEndBytes}`);
   assert.ok(updEndBytes <= 500, `updEndBytes must be <= 500, got ${updEndBytes}`);
+  const argLines = rawSource.match(/^\/\/@arg\s+[^\r\n]+/gm) || [];
+  assert.equal(argLines.length, 9, `An-chan must preserve exactly 9 //@arg lines, got ${argLines.length}`);
+  const codeWithoutComments = rawSource.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.equal(/setAttribute\s*\(\s*['"]src['"]/.test(codeWithoutComments), false, 'SafeElement setAttribute("src", ...) must never be used');
 });
 
 // =========================================================================
@@ -16999,6 +17037,713 @@ await asyncTest('T186: v0.7.10 closes post-review defects (sequential 2-turn sin
   } finally {
     await hCross.triggerUnload();
   }
+});
+
+// =========================================================================
+// v0.7.11 로렌 탄 결함 전량 봉합(S1~S10) & A2 저장소 복구 회귀 테스트 (T187 ~ T196)
+// =========================================================================
+
+// T187. [S1] extractInlineLtmSpans 미닫힘 안내 태그(<사실>/<Past Events Summary>/[Memory]/커스텀) 뒤 캐릭터 카드 삼킴 원천 차단
+test('T187: v0.7.11 S1 extractInlineLtmSpans never swallows Character Card after unclosed guidance mentions across XML, HypaPlus, bracket, and custom rules', () => {
+  const charCard = '# Character Card\nName: Angela\nPersonality: Sharp-tongued royal maid with platinum hair.\nLore: Protects the central clocktower.';
+  // 1) HypaPlus <사실> guidance mention before Character Card + real <사실 time="day1"> block after
+  const txtHp = `<사실> 태그의 기억을 자연스럽게 반영하세요.\n\n${charCard}\n\n<사실 time="day1" 아는_인물="안젤라">\n실제 기억: 시계탑 지하 열쇠를 발견했다.\n</사실>`;
+  const spHp = core.extractInlineLtmSpans(txtHp);
+  assert.equal(spHp.length, 1);
+  assert.equal(spHp[0].text.includes('Character Card'), false, 'HypaPlus span must NOT swallow Character Card');
+  assert.equal(spHp[0].text.startsWith('<사실 time="day1"'), true);
+
+  // 2) pairedXmlRe <Past Events Summary> unclosed mention before Character Card + real block after
+  const txtXml = `지침: <Past Events Summary> 블록을 우선 참고하세요.\n\n${charCard}\n\n<Past Events Summary>\n1일차: 항구에서 단서를 확보했다.\n</Past Events Summary>`;
+  const spXml = core.extractInlineLtmSpans(txtXml);
+  assert.equal(spXml.length, 1);
+  assert.equal(spXml[0].text.includes('Character Card'), false, 'Past Events Summary span must NOT swallow Character Card');
+  assert.equal(spXml[0].text.startsWith('<Past Events Summary>\n1일차'), true);
+
+  // 3) pairedBracketSpecs [Memory] unclosed mention before Character Card + real block after
+  const txtBr = `참고: [Memory] 구역의 사실과 모순되지 않게 서술하세요.\n\n${charCard}\n\n[Memory]\n#12 Alice: "We hid the key under the lantern."\n[/Memory]`;
+  const spBr = core.extractInlineLtmSpans(txtBr);
+  assert.equal(spBr.length, 1);
+  assert.equal(spBr[0].text.includes('Character Card'), false, '[Memory] span must NOT swallow Character Card');
+  assert.equal(spBr[0].text.startsWith('[Memory]\n#12 Alice'), true);
+
+  // 4) Custom XML & Bracket unclosed mention before Character Card + real block after
+  const txtCustom = `<my_mem> 안내 문장입니다.\n[MyBox] 안내 문장입니다.\n\n${charCard}\n\n<my_mem>\n커스텀 기억 본문 데이터입니다.\n</my_mem>\n\n[MyBox]\n커스텀 브래킷 기억 본문입니다.\n[/MyBox]`;
+  const spCustom = core.extractInlineLtmSpans(txtCustom, { customRules: ['<my_mem>', '[MyBox]'] });
+  assert.equal(spCustom.length, 2);
+  assert.equal(spCustom.every((x) => !x.text.includes('Character Card')), true, 'Custom spans must NOT swallow Character Card');
+
+  // 5) Mid-line bare inline mention without line-start boundary must NOT match
+  const inlineOnly = '이 문장은 중간에 <사실> 인라인 언급만 있고 같은 줄에 </사실> 닫힘이 와도 추출 금지';
+  assert.equal(core.extractInlineLtmSpans(inlineOnly).length, 0, 'Mid-line bare <사실> mention must not be extracted');
+  const inlineBrOnly = '주의: 문장 중간에 [Memory] 인라인 예시만 있고 같은 줄 [/Memory] 닫힘은 무시';
+  assert.equal(core.extractInlineLtmSpans(inlineBrOnly).length, 0, 'Mid-line bare [Memory] mention must not be extracted');
+});
+
+// T188. [S2] beforeRequest fullHashWithLen 적용 — 1.6KB 로어북/LTM/M3 시스템 중앙 사각지대(offset ~500) 1글자 편집 감지
+test('T188: v0.7.11 S2 fullHashWithLen detects 1-char mid-body edits in 1.6KB lorebook, LTM smart_split, M3 systemFreeze, and post system blocks', () => {
+  const mkBlindspotPair = (prefix, suffix) => {
+    const head = 'H'.repeat(300);
+    const blindA = 'A'.repeat(200);
+    const blindB = 'A'.repeat(100) + 'X' + 'A'.repeat(99); // offset 400 (outside first 256, mid 256, last 256 of 1.6KB!)
+    const mid = 'M'.repeat(400);
+    const tail = 'T'.repeat(700);
+    return [`${prefix}${head}${blindA}${mid}${tail}${suffix}`, `${prefix}${head}${blindB}${mid}${tail}${suffix}`];
+  };
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+
+  // 1) 1.6KB Lorebook mid-body edit (M1)
+  const [loreV1, loreV2] = mkBlindspotPair('[World Rule: Clocktower] ', ' End.');
+  assert.equal(loreV1.length, loreV2.length);
+  const cfgM1 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+  const stM1 = core.createEmptyChatAssistState();
+  const baseChat = [
+    { role: 'user', memo: 'u1', removable: true, content: 'Start.' },
+    { role: 'assistant', memo: 'a1', removable: true, content: 'Welcome.' },
+    { role: 'user', memo: 'u2', removable: true, content: 'Tell me about the clocktower.' },
+  ];
+  const rLore1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Static Sys.\n\n${loreV1}` }, ...baseChat],
+    { type: 'model', chatKey: 'r188_lore', assistConfig: cfgM1, chatState: stM1, modelCtx: gem, lorebookEntries: [{ comment: 'Clocktower', content: loreV1, alwaysActive: false }] }
+  );
+  const rLore2 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Static Sys.\n\n${loreV2}` }, ...baseChat, { role: 'assistant', memo: 'a2', removable: true, content: 'It chimes.' }, { role: 'user', memo: 'u3', removable: true, content: 'More.' }],
+    { type: 'model', chatKey: 'r188_lore', assistConfig: cfgM1, chatState: rLore1.nextChatState, modelCtx: gem, lorebookEntries: [{ comment: 'Clocktower', content: loreV2, alwaysActive: false }] }
+  );
+  const joinedLore2 = rLore2.messages.map((m) => m.content).join('\n');
+  assert.equal(joinedLore2.includes(loreV2), true, 'M1 must detect 1-char mid-body edit in 1.6KB lorebook and emit updated text');
+
+  // 2) 1.6KB LTM smart_split item mid-body edit (M2)
+  const [ltmA1, ltmA2] = mkBlindspotPair('Event 1: ', ' Fin.');
+  const ltm2 = 'Event 2: ' + 'B'.repeat(1600);
+  const ltm3 = 'Event 3: ' + 'C'.repeat(1600);
+  const wrapMem = (e1) => `<Past Events Summary>\n${e1}\n\n${ltm2}\n\n${ltm3}\n</Past Events Summary>`;
+  const cfgM2 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'smart_split',
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+  const stM2 = core.createEmptyChatAssistState();
+  const rLtm1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base Sys.' }, { role: 'system', memo: 'supaMemory', content: wrapMem(ltmA1) }, ...baseChat],
+    { type: 'model', chatKey: 'r188_ltm', assistConfig: cfgM2, chatState: stM2, modelCtx: gem }
+  );
+  const rLtm2 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base Sys.' }, { role: 'system', memo: 'supaMemory', content: wrapMem(ltmA2) }, ...baseChat, { role: 'assistant', memo: 'a2', removable: true, content: 'Ok.' }, { role: 'user', memo: 'u3', removable: true, content: 'Next.' }],
+    { type: 'model', chatKey: 'r188_ltm', assistConfig: cfgM2, chatState: rLtm1.nextChatState, modelCtx: gem }
+  );
+  const tailM2 = rLtm2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.equal(tailM2.includes(ltmA2), true, 'M2 smart_split must detect 1-char mid-body edit in 1.6KB LTM entry and emit delta to tail');
+
+  // 3) 1.6KB M3 systemFreeze mid-body edit
+  const [sysV1, sysV2] = mkBlindspotPair('System Status: ', ' End.');
+  const cfgM3 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: false, tailRelocation: false, quantizedWindow: false, systemFreeze: true, promoteStaticToSystem: false },
+  };
+  const stM3 = core.createEmptyChatAssistState();
+  const rSys1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: sysV1 }, ...baseChat],
+    { type: 'model', chatKey: 'r188_sys', assistConfig: cfgM3, chatState: stM3, modelCtx: gem }
+  );
+  const rSys2 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: sysV2 }, ...baseChat, { role: 'assistant', memo: 'a2', removable: true, content: 'Ok.' }, { role: 'user', memo: 'u3', removable: true, content: 'Next.' }],
+    { type: 'model', chatKey: 'r188_sys', assistConfig: cfgM3, chatState: rSys1.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rSys2.messages[0].content, sysV1, 'M3 must keep frozen prefix intact');
+  const tailM3 = rSys2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.equal(tailM3.includes('X'), true, 'M3 must detect 1-char mid-body edit in 1.6KB system block and relay delta');
+
+  // 4) 1.6KB post-history system block mid-body edit (M2 2D postChatSystemHashes -> must detect mutation and relocate to tail!)
+  const [postSysV1, postSysV2] = mkBlindspotPair('[Post Directive] ', ' End.');
+  const stPost = core.createEmptyChatAssistState();
+  const rPost1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base Sys.' }, ...baseChat, { role: 'assistant', memo: 'a_wall', removable: false, content: 'Wall.' }, { role: 'system', content: postSysV1 }],
+    { type: 'model', chatKey: 'r188_post', assistConfig: cfgM2, chatState: stPost, modelCtx: gem }
+  );
+  const rPost2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      ...baseChat,
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Ok.' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Next.' },
+      { role: 'assistant', memo: 'a_wall', removable: false, content: 'Wall.' },
+      { role: 'system', content: postSysV2 },
+    ],
+    { type: 'model', chatKey: 'r188_post', assistConfig: cfgM2, chatState: rPost1.nextChatState, modelCtx: gem }
+  );
+  const tailPost2 = rPost2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.equal(tailPost2.includes(postSysV2), true, 'M2 2D post-system block must detect 1-char mid-body edit via fullHashWithLen and relocate to tail');
+});
+
+// T189. [S3] 플로팅 위젯 연속 드래그 중 지연 getRootViewportSize() 완료가 새 드래그의 리스너/워치독을 파괴하지 않음
+await asyncTest('T189: v0.7.11 S3 floating widget drag epoch protects new drag listeners/watchdog when previous drag getRootViewportSize resolves late', async () => {
+  const h = createMockRuntimeHarness({ initialArgs: { show_floating: 'on' } });
+  try {
+    await h.bootSettle();
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    assert.ok(avatar, 'Widget avatar must be mounted');
+
+    // Drag #1 suspends inside getRootViewportSize() AFTER registering its 3 listeners
+    h.setDelayNextRootRectCalls(1);
+    const drag1Promise = avatar.trigger('pointerdown', { clientX: 200, clientY: 200 });
+    await h.flushMicrotasks(20);
+    assert.equal(h.rootRectGates.length, 1, 'Drag #1 must suspend on getRootViewportSize');
+    assert.equal(h.getRootListenerCount(), 3, 'Drag #1 should have registered 3 listeners');
+
+    // Drag #1 finishes via pointerup while its getRootViewportSize is STILL pending!
+    await h.triggerRootEvent('pointerup', {});
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 0, 'Drag #1 pointerup must detach Drag #1 listeners');
+
+    // Drag #2 starts immediately (normal fast getRootViewportSize)
+    await avatar.trigger('pointerdown', { clientX: 300, clientY: 300 });
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 3, 'Drag #2 must hold 3 active listeners');
+
+    // Now Drag #1's stale getRootViewportSize resolves late!
+    h.rootRectGates.shift()();
+    await drag1Promise;
+    await h.flushMicrotasks(20);
+
+    // Drag #2's 3 listeners MUST STILL BE ALIVE (never wiped by Drag #1's stale cleanup!)
+    assert.equal(h.getRootListenerCount(), 3, 'Stale Drag #1 resolution must NEVER detach Drag #2 listeners');
+
+    // Drag #2 moves and finishes cleanly -> 0 listeners left
+    await h.triggerRootEvent('pointermove', { clientX: 240, clientY: 250, pointerType: 'mouse', buttons: 1 });
+    await h.triggerRootEvent('pointerup', {});
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 0, 'Drag #2 finish must cleanly detach all listeners');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T190. [S4] redactSensitiveText 이중 이스케이프 JSON URL + 내부 \" 시크릿 완전 마스킹 + 50KB ReDoS 선형 시간 검증
+test('T190: v0.7.11 S4 redactSensitiveText masks double-escaped JSON URLs, escaped-quote secret tails, and runs in linear time on 50KB adversarial inputs', () => {
+  const input = [
+    'url1=https:\\/\\/alice:superpass123@secret-relay.example.com\\/v1\\/chat',
+    'url2=https:\\/\\/my-private-proxy.internal:8443\\/v1\\/completions?token=abc',
+    'raw={"api_key": "sk_fake_head\\"still_secret_tail_999", "token": "tok_head\\"tok_secret_tail_888"}',
+    'esc="{\\"api_key\\":\\"esc_head\\\\\\"esc_secret_tail_777\\",\\"auth\\":\\"auth_head\\\\\\"auth_tail_666\\"}"',
+  ].join('\n');
+  const out = core.redactSensitiveText(input);
+  for (const leak of [
+    'alice',
+    'superpass123',
+    'secret-relay.example.com',
+    'my-private-proxy.internal',
+    'still_secret_tail_999',
+    'tok_secret_tail_888',
+    'esc_secret_tail_777',
+    'auth_tail_666',
+  ]) {
+    assert.equal(out.includes(leak), false, `S4 redaction must mask: ${leak} (got: ${out})`);
+  }
+  assert.equal(out.includes('[REDACTED_CRED_URL]'), true);
+  assert.equal(out.includes('[사설 URL 마스킹됨]'), true);
+
+  // 50KB adversarial ReDoS inputs (unclosed quotes, repeated escapes, double-escaped slashes)
+  const samples = [
+    '"api_key": "' + 'a'.repeat(50000),
+    '"api_key": "' + '\\"'.repeat(25000),
+    '\\"api_key\\":\\"' + '\\\\\\"'.repeat(12500),
+    'https:\\/\\/user:pass@' + 'a'.repeat(40000) + '\\\\',
+  ];
+  const t0 = Date.now();
+  for (const s of samples) {
+    core.redactSensitiveText(s);
+  }
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 300, `50KB ReDoS benchmark must finish quickly in linear time, took ${elapsedMs}ms`);
+});
+
+// T191. [S5] parseResponseUsage: LiteLLM/OneAPI Anthropic 응답 + total_tokens 정확 분류 및 OpenAI Responses 보존
+test('T191: v0.7.11 S5 parseResponseUsage keeps Anthropic accounting when proxies append total_tokens while preserving OpenAI Responses classification', () => {
+  const anthWithTotal = core.parseResponseUsage(
+    JSON.stringify({
+      id: 'msg_litellm_191',
+      model: 'claude-sonnet-4-6',
+      usage: {
+        input_tokens: 120,
+        cache_read_input_tokens: 9000,
+        cache_creation_input_tokens: 480,
+        output_tokens: 200,
+        total_tokens: 9800,
+      },
+    })
+  );
+  assert.equal(anthWithTotal.found, true);
+  assert.equal(anthWithTotal.providerType, 'anthropic', 'Anthropic usage with extra total_tokens must stay anthropic');
+  assert.equal(anthWithTotal.promptTokens, 9600, 'Anthropic promptTokens must sum base + cache_read + cache_creation');
+  assert.equal(anthWithTotal.cachedTokens, 9000);
+  assert.equal(anthWithTotal.cacheCreationTokens, 480);
+
+  // OpenAI Responses API without Anthropic cache fields still routes to openai
+  const oaiResp = core.parseResponseUsage(
+    JSON.stringify({
+      id: 'resp_191',
+      model: 'gpt-5',
+      usage: { input_tokens: 5000, output_tokens: 150, total_tokens: 5150 },
+    })
+  );
+  assert.equal(oaiResp.providerType, 'openai');
+  assert.equal(oaiResp.promptTokens, 5000);
+});
+
+// T192. [S6] 장기 멀티턴 RP(assistantTurns >= 2) 끝 320자 미만 system 감정/출력 태그 지침 메인 레인 보존
+test('T192: v0.7.11 S6 long multi-turn RP with trailing short system emotion/output rule stays in Main lane (not hijacked as tail_command)', () => {
+  const msgs = [{ role: 'system', content: 'You are Angela, a loyal android maid in a gothic manor.' }];
+  for (let i = 1; i <= 15; i++) {
+    msgs.push({ role: 'user', content: `Turn ${i}: Master inspects the lantern near the corridor.` });
+    msgs.push({ role: 'assistant', content: `Turn ${i} reply: Angela adjusts her ribbon and answers calmly.` });
+  }
+  msgs.push({ role: 'user', content: 'Let us head downstairs.' });
+  msgs.push({ role: 'system', content: '[Output Rule] 응답 끝에 감정 태그만 출력하세요.' });
+
+  const req = core.classifyAndExtractRequest(
+    JSON.stringify({ model: 'gemini-4-carbon', messages: msgs }),
+    'https://api.example-proxy.com/v1/chat/completions'
+  );
+  assert.equal(req.laneKind, 'main', `Long RP with trailing system emotion rule must stay main (got ${req.laneKind} / ${req.auxReason})`);
+
+  // English trailing system emotion rule on multi-turn RP
+  const msgsEn = [...msgs.slice(0, -1), { role: 'system', content: 'Always reply with one emotion tag at the end of your narrative.' }];
+  const reqEn = core.classifyAndExtractRequest(
+    JSON.stringify({ model: 'gemini-4-carbon', messages: msgsEn }),
+    'https://api.example-proxy.com/v1/chat/completions'
+  );
+  assert.equal(reqEn.laneKind, 'main', `Long RP with English trailing system emotion rule must stay main (got ${reqEn.laneKind})`);
+
+  // Standalone 0-turn emotion classifier MUST still be classified as plugin!
+  const soloAux = core.classifyAndExtractRequest(
+    JSON.stringify({
+      model: 'gemini-4-carbon',
+      messages: [
+        { role: 'user', content: 'She smiled softly.' },
+        { role: 'system', content: 'Return only the emotion tag for the message above.' },
+      ],
+    }),
+    'https://api.example-proxy.com/v1/chat/completions'
+  );
+  assert.equal(soloAux.laneKind, 'plugin', 'Standalone 0-turn emotion classifier must remain plugin');
+});
+
+// T193. [S7] Tauri pipeFetchLog 고아 복구: 중간 해결 LLM 모호성 차단 + Streamed Fetch+Streaming 병합 시 더 이른 rawOrderIdx 보존
+test('T193: v0.7.11 S7 blocks competing orphans across intervening resolved LLM and preserves earlier rawOrderIdx when merging Streamed Fetch + Streaming', () => {
+  // 1) matchPipeFetchLogOrphans: [L_unresolved(0), O1(1), L_resolved(2), O2(3)] -> both O1 and O2 target L_unresolved(0) -> ABORT!
+  const usage1 = { found: true, mode: 'measured_json', providerType: 'gemini', promptTokens: 2200, cachedTokens: 1800, outputTokens: 120, responseModel: 'gemini-4-carbon' };
+  const usage2 = { found: true, mode: 'measured_json', providerType: 'gemini', promptTokens: 2300, cachedTokens: 1900, outputTokens: 140, responseModel: 'gemini-4-carbon' };
+  const timeline = [
+    { rawOrderIdx: 0, role: 'llm', slotId: 'slot_unres', isUnresolvedOpaque: true, hasRealLogTs: true, rawTs: 10000, estTokens: 2100, streamRequested: true, format: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', model: 'gemini-4-carbon' },
+    { rawOrderIdx: 1, role: 'orphan_candidate', rescuable: true, orphanKey: 'o1', hasRealLogTs: true, rawTs: 11000, usage: usage1 },
+    { rawOrderIdx: 2, role: 'llm', slotId: 'slot_resolved', isUnresolvedOpaque: false, hasRealLogTs: true, rawTs: 12000, estTokens: 2100, streamRequested: false, format: 'gemini', url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent', model: 'gemini-4-carbon' },
+    { rawOrderIdx: 3, role: 'orphan_candidate', rescuable: true, orphanKey: 'o2', hasRealLogTs: true, rawTs: 13000, usage: usage2 },
+  ];
+  const matches = core.matchPipeFetchLogOrphans(timeline, { isBackfill: false, rawLogCount: 4 });
+  assert.equal(matches.size, 0, 'Two eligible orphans competing for the same unresolved LLM across a resolved LLM must ABORT');
+
+  // 2) collapseAdjacentDuplicateLogs preserves earlier rawOrderIdx so orphan between Streamed Fetch(idx 0) and Streaming(idx 2) is rescued!
+  const store = core.createSessionStore();
+  const gemUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent';
+  const reqBody = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: true,
+    contents: [{ role: 'user', parts: [{ text: 'Detailed roleplay prompt body for Tauri rescue test. '.repeat(120) }] }],
+  });
+  const orphanResp = JSON.stringify({
+    modelVersion: 'gemini-4-carbon',
+    usageMetadata: { promptTokenCount: 1600, cachedContentTokenCount: 1200, candidatesTokenCount: 90 },
+  });
+  // fetchLogs are newest-first: [idx2: Streaming, idx1: empty-body orphan, idx0: Streamed Fetch]
+  const rawLogs = [
+    { url: gemUrl, status: 200, body: reqBody, response: 'Streaming', date: new Date(1766000003000).toISOString() },
+    { url: 'https://proxy.local/asset.png', status: 200, body: '', response: orphanResp, date: new Date(1766000002000).toISOString() },
+    { url: gemUrl, status: undefined, body: reqBody, response: 'Streamed Fetch', date: new Date(1766000001000).toISOString() },
+  ];
+  core.ingestFetchLogs(store, rawLogs, 'c193:r1', {});
+  assert.equal(store.mainHistory.length, 1);
+  assert.equal(store.mainHistory[0].usage.found, true, 'Orphan between Streamed Fetch(idx 0) and Streaming(idx 2) must be rescued via earlier rawOrderIdx');
+  assert.equal(store.mainHistory[0].usage.cachedTokens, 1200);
+});
+
+// T194. [S8] handleBeforeRequest 동시 보조 플러그인 요청이 pendingInFlightYield를 소비/비활성화하지 않음
+await asyncTest('T194: v0.7.11 S8 passthrough auxiliary beforeRequest call never consumes or disables pendingInFlightYield during 2-Pass yield', async () => {
+  const gemChat = {
+    id: 'room194',
+    note: '',
+    message: [{ role: 'char', chatId: 'a1', data: 'hi', generationInfo: { model: 'gemini-4-carbon', maxContext: 64000 } }],
+  };
+  const h = createMockRuntimeHarness({
+    startNow: 1766100000000,
+    chatObj: gemChat,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        schemaVersion: 1,
+        config: { ...core.createDefaultAssistConfig(), enabled: true, ltmStrategy: 'tail', inFlightTailYield: true },
+        chatStates: {},
+      }),
+    },
+  });
+  try {
+    await h.bootSettle();
+    const mainTurnMsgs = [
+      { role: 'system', content: 'Static Main RP System.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Open the heavy oak gate slowly.' },
+    ];
+    // Pass 1: arms pendingInFlightYield and returns raw messages
+    const pass1Out = await h.runBeforeRequest(mainTurnMsgs, 'model');
+    assert.equal(pass1Out.length, 2, 'Pass 1 should yield raw messages');
+
+    // Concurrent background auxiliary plugin call (passthrough=true) arrives BEFORE Pass 2!
+    const auxMsgs = [
+      { role: 'system', content: 'Summarize the following conversation into bullet points.' },
+      { role: 'user', content: 'Alice walked to the harbor.' },
+    ];
+    const auxOut = await h.runBeforeRequest(auxMsgs, 'model');
+    assert.equal(auxOut, auxMsgs, 'Aux plugin prompt must pass through untouched');
+
+    // Pass 2 of the main turn arrives with late LTM injected -> MUST still verify 2-Pass yield (NOT hostSnapshotIteration)!
+    const pass2Msgs = [
+      { role: 'system', content: 'Static Main RP System.\n\n[Memory]\nLate LTM memory injected during Pass 1.\n[/Memory]' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Open the heavy oak gate slowly.' },
+    ];
+    const pass2Out = await h.runBeforeRequest(pass2Msgs, 'model');
+    assert.equal(pass2Out.some((m) => m.memo === 'anchan_assist_tail'), true, 'Pass 2 must relocate late LTM to tail');
+
+    await h.openDashboard();
+    const assistTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+    await assistTab.dispatch('click');
+    await h.flushMicrotasks();
+    const html = h.mockDocument.body.innerHTML;
+    assert.equal(html.includes('2-Pass 양보 성공'), true, 'Priority status must record 2-Pass yield success (never poisoned by aux call)');
+    assert.equal(html.includes('호스트 스냅샷 순회 감지'), false, 'Aux call must NOT falsely latch hostSnapshotIteration');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T195. [S10] parseResponseUsage PocketRisu 2MB 생략 마커 비-SSE JSON 응답 usage 복구
+test('T195: v0.7.11 S10 parseResponseUsage recovers usage from PocketRisu 2MB omitted-marker non-SSE JSON responses', () => {
+  const truncatedGemJson =
+    '{"candidates":[{"content":{"parts":[{"text":"Long response start ' +
+    '\n\n...[1950000 chars omitted]...\n\n' +
+    ' end."}]}}],"modelVersion":"gemini-4-carbon","usageMetadata":{"promptTokenCount":42000,"cachedContentTokenCount":36000,"candidatesTokenCount":600}}';
+  const uGem = core.parseResponseUsage(truncatedGemJson);
+  assert.equal(uGem.mode, 'measured_json');
+  assert.equal(uGem.found, true);
+  assert.equal(uGem.promptTokens, 42000);
+  assert.equal(uGem.cachedTokens, 36000);
+  assert.equal(uGem.outputTokens, 600);
+
+  const truncatedOaiJson =
+    '{"id":"chatcmpl_195","model":"gpt-5","choices":[{"message":{"content":"Start' +
+    '\r\n\r\n...[1500000 bytes omitted]...\r\n\r\n' +
+    'End"}}],"usage":{"prompt_tokens":18000,"completion_tokens":300,"prompt_tokens_details":{"cached_tokens":12000}}}';
+  const uOai = core.parseResponseUsage(truncatedOaiJson);
+  assert.equal(uOai.mode, 'measured_json');
+  assert.equal(uOai.found, true);
+  assert.equal(uOai.promptTokens, 18000);
+  assert.equal(uOai.cachedTokens, 12000);
+});
+
+// T196. [A2] deviceStorageLoadFailed UI 복구 배너 & forceReset 초기화 + collectionMode 단일 소유화 + loadAssistStorage schemaVersion 차단
+await asyncTest('T196: v0.7.11 A2 renders deviceStorageLoadFailed recovery banner, supports forceReset without collectionMode duplication, and guards unsupported assist schemaVersion', async () => {
+  const corruptedDevice = '{broken_device_json::!';
+  const futureAssist = JSON.stringify({
+    schemaVersion: 99,
+    config: core.createDefaultAssistConfig(),
+    chatStates: {},
+  });
+  const h = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off', monitor_scope: 'all' },
+    initialLocalStorage: { anchan_cache_guard_device_v3: corruptedDevice },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: futureAssist },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    const html1 = h.mockDocument.body.innerHTML;
+    assert.equal(html1.includes('ag-device-storage-banner'), true, 'Dashboard must render device storage protection banner');
+    assert.equal(html1.includes('ag-device-reset-corrupt-storage'), true, 'Dashboard must render device storage reset button');
+
+    // Attempt to reset pos while protected -> must preserve corruptedDevice & show hold toast
+    const setTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
+    await setTab.dispatch('click');
+    await h.flushMicrotasks();
+    await h.mockDocument.getElementById('ag-reset-pos').dispatch('click');
+    await h.flushMicrotasks();
+    assert.equal(h.localMap.get('anchan_cache_guard_device_v3'), corruptedDevice, 'Protected device storage must not be overwritten');
+    const toastSlotHtml = h.mockDocument.getElementById('ag-toast-slot')?.innerHTML || '';
+    assert.equal(toastSlotHtml.includes('저장이 보류되었습니다'), true, `Must show hold toast instead of silent failure (got: ${toastSlotHtml})`);
+
+    // Click [장치 설정 저장소 초기화] -> forceReset clears flag, removes banner, writes clean payload WITHOUT collectionMode
+    await h.mockDocument.getElementById('ag-device-reset-corrupt-storage').dispatch('click');
+    await h.flushMicrotasks();
+    const savedDevice = JSON.parse(h.localMap.get('anchan_cache_guard_device_v3'));
+    assert.equal(savedDevice.posRight, 20);
+    assert.equal(savedDevice.posBottom, 88);
+    assert.equal('collectionMode' in savedDevice, false, 'Single-ownership: saveDeviceState must not duplicate collectionMode');
+    assert.equal(h.mockDocument.body.innerHTML.includes('ag-device-storage-banner'), false, 'Banner must clear after successful forceReset');
+
+    // Assist storage with unsupported schemaVersion=99 must stay locked and never overwrite
+    const assistTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+    await assistTab.dispatch('click');
+    await h.flushMicrotasks();
+    assert.equal(h.mockDocument.body.innerHTML.includes('schemaVersion=99'), true, 'Unsupported assist schemaVersion must show protection banner');
+    assert.equal(h.pluginStorageMap.get('anchan_cache_guard_assist_v1'), futureAssist, 'Unsupported schemaVersion assist payload must never be overwritten');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// =========================================================================
+// v0.7.11 사후 적대적 감사(#25) 6건 봉합 회귀 테스트 (T197 ~ T201)
+// =========================================================================
+
+// T197. [High 1 / S1] 자기 태그 언급 무손실 보존 + 크로스 태그 스킵 차단 + 속성 포함 mid-line 지침 삼킴 차단
+test('T197: v0.7.11 S1 preserves self-mentioning LTM bodies, prevents cross-tag skipping, and blocks mid-line attr guidance swallows', () => {
+  const charCard = '# Character Card\nName: Angela\nRole: Royal android maid guarding the clocktower.';
+
+  // 1) Self-mention inside legitimate LTM body must NOT drop or truncate
+  const selfXml = '<Past Events Summary>\n1일차: 유저가 시스템의 <Past Events Summary> 구조를 물어봤다.\n2일차: 시계탑 지하 열쇠를 찾았다.\n</Past Events Summary>';
+  const spSelfXml = core.extractInlineLtmSpans(selfXml);
+  assert.equal(spSelfXml.length, 1, 'Self-mention inside <Past Events Summary> must not drop span');
+  assert.equal(spSelfXml[0].start, 0);
+
+  const selfHp = '<사실 time="day1">\n안젤라가 "<사실> 태그를 확인했습니다."라고 답했다.\n</사실>';
+  const spSelfHp = core.extractInlineLtmSpans(selfHp);
+  assert.equal(spSelfHp.length, 1, 'Self-mention inside <사실 time=...> must not drop span');
+  assert.equal(spSelfHp[0].start, 0);
+
+  const selfMem = '[Memory]\nTurn 5: User asked Angela how [Memory] injection works.\n[/Memory]';
+  const spSelfMem = core.extractInlineLtmSpans(selfMem);
+  assert.equal(spSelfMem.length, 1, 'Self-mention inside [Memory] must not drop span');
+  assert.equal(spSelfMem[0].start, 0);
+
+  const selfCustomXml = '<my_mem>\n본문에서 <my_mem> 태그 구조를 설명했다.\n</my_mem>';
+  assert.equal(core.extractInlineLtmSpans(selfCustomXml, { customRules: ['<my_mem>'] }).length, 1);
+
+  const selfCustomBr = '[MyBox]\n본문에서 [MyBox] 포맷을 인용했다.\n[/MyBox]';
+  assert.equal(core.extractInlineLtmSpans(selfCustomBr, { customRules: ['[MyBox]'], pairedOnly: true }).length, 1);
+
+  const selfPair = '===LTM_START===\nTurn 1: First memory line.\nTurn 2: User mentioned ===LTM_START=== inside dialogue.\nTurn 3: Final clue.\n===LTM_END===';
+  const spSelfPair = core.extractInlineLtmSpans(selfPair, { customRules: ['===LTM_START===::===LTM_END==='] });
+  assert.equal(spSelfPair.length, 1);
+  assert.equal(spSelfPair[0].start, 0, 'Custom pair rule must not truncate line-start opener onto mid-line self-mention');
+  assert.equal(spSelfPair[0].text.includes('Turn 1: First memory line.'), true);
+
+  // 2) Cross-tag skip prevention: unclosed <사건> + <사실> mentions before Character Card -> BOTH <사실> and <사건> blocks extracted!
+  const crossHp = `지침: <사건> 및 <사실> 태그를 참고하세요.\n\n${charCard}\n\n<사실 time="day1">\n사실 기억 1번: 항구 창고 열쇠 위치.\n</사실>\n\n<사건 time="day2">\n사건 기억 2번: 자정 시계탑 침입.\n</사건>`;
+  const spCrossHp = core.extractInlineLtmSpans(crossHp);
+  const crossHpText = spCrossHp.map((x) => x.text).join('\n');
+  assert.equal(crossHpText.includes('Character Card'), false, 'Cross-tag HypaPlus must not swallow Character Card');
+  assert.equal(crossHpText.includes('사실 기억 1번'), true, 'Intervening <사실> block must NOT be skipped');
+  assert.equal(crossHpText.includes('사건 기억 2번'), true, 'Following <사건> block must also be extracted');
+
+  const crossLibra = `안내: <LIBRA_CLASSIC_RECALL> 와 <LIBRA_CURRENT_TURN_BRIEF> 를 따르세요.\n\n${charCard}\n\n<LIBRA_CURRENT_TURN_BRIEF>\n현재 턴 브리핑 내용입니다.\n</LIBRA_CURRENT_TURN_BRIEF>\n\n<LIBRA_CLASSIC_RECALL>\n장기 회상 기록 내용입니다.\n</LIBRA_CLASSIC_RECALL>`;
+  const spCrossLibra = core.extractInlineLtmSpans(crossLibra);
+  assert.equal(spCrossLibra.length, 2, 'Both LIBRA spans must be extracted without cross-tag skip');
+  assert.equal(spCrossLibra.every((x) => !x.text.includes('Character Card')), true);
+
+  // 3) Mid-line attr guidance mention must NOT swallow Character Card
+  const midAttr = `지침: 기억은 <사실 time="예시"> 형식으로 시작합니다.\n\n${charCard}\n\n끝에는 </사실> 로 닫힙니다.`;
+  assert.equal(core.extractInlineLtmSpans(midAttr).length, 0, 'Mid-line attr guidance <사실 time="예시"> must NOT swallow Character Card');
+});
+
+// T198. [High 2 / S3] 플로팅 위젯 cross-mount dragSessionEpoch 충돌 방지 + finishDrag dragMoved 스냅샷 레이스 차단
+await asyncTest('T198: v0.7.11 S3 prevents cross-mount dragSessionEpoch collision deadlock and finishDrag dragMoved/openDashboard race', async () => {
+  // 1) Cross-mount epoch collision test
+  const h = createMockRuntimeHarness({ initialArgs: { show_floating: 'on' } });
+  try {
+    await h.bootSettle();
+    const avatar1 = h.getNode(['x-anchan-avatar', '1']);
+    assert.ok(avatar1, 'Mount #1 avatar must exist');
+
+    h.setDelayNextRootRectCalls(1);
+    const m1Drag = avatar1.trigger('pointerdown', { clientX: 100, clientY: 100 });
+    await h.flushMicrotasks(20);
+    assert.equal(h.rootRectGates.length, 1);
+
+    // Toggle floating OFF -> ON via settings dashboard (forces unmount + Mount #2!)
+    await h.openDashboard();
+    const setTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
+    await setTab.dispatch('click');
+    await h.flushMicrotasks();
+    await h.mockDocument.getElementById('ag-set-floating').dispatch('change', { checked: false });
+    await h.flushMicrotasks(20);
+    await h.mockDocument.getElementById('ag-set-floating').dispatch('change', { checked: true });
+    await h.flushMicrotasks(20);
+
+    const avatar2 = h.getNode(['x-anchan-avatar', '1']);
+    assert.ok(avatar2 && avatar2 !== avatar1, 'Mount #2 must create a fresh avatar node');
+
+    // Mount #2 starts Drag #1 -> must get a strictly higher global epoch than Mount #1's epoch!
+    await avatar2.trigger('pointerdown', { clientX: 200, clientY: 200 });
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 3, 'Mount #2 drag should hold 3 listeners');
+
+    // Now Mount #1's stale getRootViewportSize resolves!
+    h.rootRectGates.shift()();
+    await m1Drag;
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 3, 'Stale Mount #1 drag must NEVER wipe Mount #2 listeners or watchdog');
+
+    // Mount #2 finishes cleanly -> 0 listeners
+    await h.triggerRootEvent('pointerup', {});
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 0);
+  } finally {
+    await h.triggerUnload();
+  }
+
+  // 2) finishDrag dragMoved snapshot & mid-Drag2 openDashboard race
+  const h2 = createMockRuntimeHarness({ initialArgs: { show_floating: 'on' } });
+  try {
+    await h2.bootSettle();
+    const avatar = h2.getNode(['x-anchan-avatar', '1']);
+    await avatar.trigger('pointerdown', { clientX: 200, clientY: 200 });
+    await h2.flushMicrotasks(20);
+    await h2.triggerRootEvent('pointermove', { clientX: 150, clientY: 160, pointerType: 'mouse', buttons: 1 });
+    await h2.flushMicrotasks(20);
+
+    // Suspend finishDrag inside detachDragListeners(closingEpoch)
+    h2.setDelayNextRootRemoveListenerCalls(1);
+    const finish1Promise = h2.triggerRootEvent('pointerup', {});
+    await h2.flushMicrotasks(20);
+    assert.equal(h2.rootRemoveListenerGates.length, 1, 'finishDrag must suspend in removeEventListener');
+
+    // Start Drag #2 immediately (resets dragMoved = false, dragging = true)
+    await avatar.trigger('pointerdown', { clientX: 300, clientY: 300 });
+    await h2.flushMicrotasks(20);
+    const beforeContainerEvents = h2.containerEvents.length;
+
+    // Resume finishDrag #1 -> must use snapshotted wasMoved=true (saves device state!) and NEVER open dashboard mid-Drag2!
+    h2.rootRemoveListenerGates.shift()();
+    await finish1Promise;
+    await h2.flushMicrotasks(20);
+
+    assert.ok(h2.localMap.has('anchan_cache_guard_device_v3'), 'finishDrag #1 must still saveDeviceState using snapshotted wasMoved');
+    assert.equal(
+      h2.containerEvents.slice(beforeContainerEvents).includes('show:fullscreen'),
+      false,
+      'finishDrag #1 must NEVER open fullscreen dashboard mid-Drag #2'
+    );
+
+    // Finish Drag #2 cleanly
+    await h2.triggerRootEvent('pointerup', {});
+    await h2.flushMicrotasks(20);
+    assert.equal(h2.getRootListenerCount(), 0);
+  } finally {
+    await h2.triggerUnload();
+  }
+});
+
+// T199. [Medium 3 / A2] 레거시 STORAGE_KEY_DEVICE collectionMode 마이그레이션 즉시 monitor_scope 영속화
+await asyncTest('T199: v0.7.11 A2 persists migrated legacy collectionMode into monitor_scope arg before subsequent saveDeviceState', async () => {
+  const legacyDevice = JSON.stringify({ posRight: 32, posBottom: 96, ignoredModels: [], collectionMode: 'main_only', laneOverrides: {} });
+  const h = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off', monitor_scope: '' },
+    initialLocalStorage: { anchan_cache_guard_device_v3: legacyDevice },
+  });
+  try {
+    await h.bootSettle();
+    assert.equal(h.argsStore.monitor_scope, 'main_only', 'Legacy collectionMode must be persisted to monitor_scope arg on boot');
+
+    // Trigger unrelated saveDeviceState (reset pos) -> strips legacy collectionMode from device JSON while monitor_scope remains main_only
+    await h.openDashboard();
+    const setTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
+    await setTab.dispatch('click');
+    await h.flushMicrotasks();
+    await h.mockDocument.getElementById('ag-reset-pos').dispatch('click');
+    await h.flushMicrotasks();
+
+    const saved = JSON.parse(h.localMap.get('anchan_cache_guard_device_v3'));
+    assert.equal('collectionMode' in saved, false, 'Rewritten device storage must omit legacy collectionMode');
+    assert.equal(h.argsStore.monitor_scope, 'main_only', 'monitor_scope arg must retain migrated main_only');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T200. [Medium 4 / S4] redactSensitiveText 삼중 JSON.stringify (L2, \\\\\\\") 이스케이프 따옴표 시크릿 꼬리 마스킹 + 50KB L2 ReDoS 선형성
+test('T200: v0.7.11 S4 redactSensitiveText masks L2 double-stringified JSON escaped-quote tails and stays linear on 50KB L2 adversarial inputs', () => {
+  const tripleJson = JSON.stringify(JSON.stringify(JSON.stringify({ api_key: 'head"SECRET_TAIL_Q', token: 'tok_head"TOK_TAIL_Q' })));
+  const out = core.redactSensitiveText(tripleJson);
+  assert.equal(out.includes('SECRET_TAIL_Q'), false, `L2 api_key tail leaked: ${out}`);
+  assert.equal(out.includes('TOK_TAIL_Q'), false, `L2 token tail leaked: ${out}`);
+
+  const advL2 = [
+    '\\\\\\"api_key\\\\\\":\\\\\\"' + '\\\\\\\\\\\\\\"'.repeat(6000),
+    '\\\\\\"api_key\\\\\\":\\\\\\"' + '\\'.repeat(50000),
+    '\\\\\\"token\\\\\\":\\\\\\"' + '\\\\\\\\\\\\\\"'.repeat(6000),
+  ];
+  const t0 = Date.now();
+  for (const s of advL2) core.redactSensitiveText(s);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 200, `50KB L2 ReDoS benchmark must stay linear, took ${elapsed}ms`);
+});
+
+// T201. [Low 5 / S2] v0.7.10 -> v0.7.11 업그레이드 시 24-hex sampleHash loreLedger/frozenSystemBlocks 자동 재계산으로 Turn 1 무중복 보장
+test('T201: v0.7.11 S2 upgrades legacy 24-hex sampleHash in persisted loreLedger & frozenSystemBlocks to fullHashWithLen without Turn-1 duplicates', () => {
+  const loreText = '[Ancient Citadel] ' + 'L'.repeat(1350) + ' End.';
+  const sysText = 'Static System Header. ' + 'S'.repeat(1350) + ' End.';
+  const legacy24Hex = `${loreText.length}:202d4f0ef50d93ec47fd7761`;
+  const normalized = core.normalizeChatAssistState({
+    loreLedger: [{ anchorId: 'u1', position: 'before', key: 'lore:citadel', label: 'Citadel', hash: legacy24Hex, text: loreText }],
+    frozenSystemBlocks: [{ hash: `${sysText.length}:abcdef0123456789abcdef01`, text: sysText }],
+  });
+  assert.match(normalized.loreLedger[0].hash, /^\d+:[0-9a-f]{8}$/, 'Legacy 24-hex loreLedger hash must upgrade to 8-hex fullHashWithLen');
+  assert.match(normalized.frozenSystemBlocks[0].hash, /^\d+:[0-9a-f]{8}$/, 'Legacy 24-hex frozenSystemBlocks hash must upgrade to 8-hex fullHashWithLen');
+
+  // Unchanged lorebook on Turn 1 must NOT append a duplicate loreLedger entry!
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM1 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Base Sys.\n\n${loreText}` },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hello.' },
+    ],
+    {
+      type: 'model',
+      chatKey: 'r201',
+      assistConfig: cfgM1,
+      chatState: normalized,
+      modelCtx: gem,
+      lorebookEntries: [{ comment: 'Citadel', content: loreText, alwaysActive: false }],
+    }
+  );
+  // Note: buildLoreMatcher key is based on lorebook comment/content; check via same key directly!
+  const actualKey = r1.nextChatState.loreLedger[r1.nextChatState.loreLedger.length - 1].key;
+  const legacySameKey = core.normalizeChatAssistState({
+    loreLedger: [{ anchorId: 'u1', position: 'before', key: actualKey, label: 'Citadel', hash: legacy24Hex, text: loreText }],
+  });
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Base Sys.\n\n${loreText}` },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hello.' },
+    ],
+    {
+      type: 'model',
+      chatKey: 'r201',
+      assistConfig: cfgM1,
+      chatState: legacySameKey,
+      modelCtx: gem,
+      lorebookEntries: [{ comment: 'Citadel', content: loreText, alwaysActive: false }],
+    }
+  );
+  assert.equal(r2.nextChatState.loreLedger.length, 1, 'Upgraded loreLedger must deduplicate unchanged lorebook on Turn 1 (no duplicate entry)');
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

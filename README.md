@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.7.10` | 오프라인 KV 캐시 감시관 + 공식 RisuAI Tauri `pipeFetchLog` 밀림 고아 응답 5중 가드 자동 회수(`밀림 복구`) + 공식 RisuAI 웹·Node 로컬리스 `nativeFetch` 전용 `프리픽스 감시 모드` UX + 화이트리스트 2중 메인 채팅 판별(후행 프롬프트 세그먼트 최대 160개 역순 탐색·CoT/HTML 선행 제거)·PocketRisu 2MB 로그 절단 2단계 자동 복구(PDF `inlineData` 안정 해시 및 구조 절단 실측 전용 폴백)·Gemini 4 2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망(연속 프리픽스 순서 보존·진동 자동 롤백)·외부 LTM(AC2 등) 대량 요약 컷 이중 절삭/상한 오염 방지·Anthropic 쓰기 추가금 순절감/할인율 회계 일치·`non-json` 7종 및 `pipeFetchLog` 밀림 진단·OpenAI Responses API/Vercel AI Gateway 하이브리드 Usage 파싱·프라이버시 전 경로 마스킹(4,096자 시크릿·정식 RFC IPv6) 및 범용 장기기억(LTM) 호환 엔진 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.7.11` | 오프라인 KV 캐시 감시관 + 공식 RisuAI Tauri `pipeFetchLog` 밀림 고아 응답 5중 가드 자동 회수(`밀림 복구`) + 공식 RisuAI 웹·Node 로컬리스 `nativeFetch` 전용 `프리픽스 감시 모드` UX + 화이트리스트 2중 메인 채팅 판별(후행 프롬프트 세그먼트 최대 160개 역순 탐색·장기 RP 말미 `system` 감정 지침 보존·CoT/HTML 선행 제거)·PocketRisu 2MB 로그 절단 2단계 자동 복구(요청/비-SSE JSON 응답 모두 지원)·Gemini 암시적 캐싱 보정(전체 해시 무결성·LTM 중첩/경계 보호·2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·외부 LTM 이중 절삭 회피)·장치 설정 저장소 손상 보호 모드·플로팅 위젯 드래그 epoch 격리·Anthropic 쓰기 순절감/게이트웨이 `total_tokens` 회계 일치·OpenAI Responses API/Vercel AI Gateway 하이브리드 Usage 파싱·프라이버시 전 경로 마스킹(이중·삼중 이스케이프 JSON URL/시크릿·4,096자·정식 RFC IPv6) 및 범용 장기기억(LTM) 호환 엔진 |
 
 ---
 
@@ -30,6 +30,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
   - Gemini, Anthropic, OpenAI(Chat Completions & Responses API), DeepSeek, OpenRouter, Vercel AI Gateway의 JSON 및 SSE 실측 캐시 적중률과 프리픽스 Diff, 범인 로어북 자동 특정, 이번 챗 실측/비캐시 지출 비교 및 Anthropic 쓰기 추가금 순절감·할인율 회계 산출.
   - **PocketRisu 2MB 로그 절단 자동 복구 (`v0.7.9`)**: PDF 변환(`inlineData`) 등으로 요청 본문이 2MB를 넘어 PocketRisu 본체에서 `...[N KB omitted]...`로 잘린 로그도 1단계 JSON 복구 + 앞·뒤 256자 불변 해시로 정상 감시하며, 복수 PDF·중간 구조 절단 케이스에서도 `response` 기반 서버 실측 적중률·절감액·TTL을 거짓 파손 경보 없이 정상 수집합니다.
   - **공식 RisuAI Tauri 밀림 자동 회수 & 웹·Node 프리픽스 감시 모드 (`v0.7.10`)**: Tauri 데스크톱 앱에서 `pipeFetchLog` 인덱스 `0` 고정 버그로 앞쪽 비채팅·빈바디 슬롯에 잘못 덮어쓰인 고아 LLM 응답을 방향·유일성·토큰 규모(`0.35x..2.8x`)·포맷·모델 티어 5중 가드로 검증해 뒤쪽 `Streamed Fetch` 턴으로 자동 복구(`밀림 복구` 배지)합니다. 또한 공식 RisuAI 웹·Node 로컬리스 `nativeFetch`처럼 서버 실측이 0건인 환경에서는 `프리픽스 감시 모드`로 전환해 로컬 프리픽스 일치율·유지 프리픽스(추정)·최근 분기 지점·캐시 보정 상태를 전면 KPI로 표시합니다.
+  - **대규모 무결성·정확도·저장소 안정화 (`v0.7.11`)**: `beforeRequest` 캐시 보정의 인라인 LTM 중첩·줄 시작 경계 보호 및 전체 해시(`fullHashWithLen`) 전환으로 1KB 초과 로어북·LTM·상태창 편집 반영 누락과 안내 태그 캐릭터 카드 오추출을 원천 차단했습니다. 플로팅 위젯 드래그 `epoch` 격리, 이중·삼중 이스케이프 JSON URL·`\"` 시크릿 선형 마스킹, 장치 설정 저장소 손상 시 보호 모드 복구 배너·초기화 버튼 신설, Anthropic + `total_tokens` 게이트웨이 및 장기 RP 말미 감정 지침·PocketRisu 2MB 비-SSE 응답 정확도까지 보강했습니다.
 - **옵트인 Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
   - 동적 로어북 턴-앵커 승격(M1), Depth·장기기억 꼬리 재배치 및 대형 LTM 스마트 프리픽스+델타 분할(M2), 시스템 선두 미세변동 동결(M3, 실험), 올인원 청크 단위 슬라이딩 윈도우(M4 · `15~30%` · 자동 감지 및 수동 상한 `8,000~2,000,000 tok` · `assistant` 고아 정렬 · `cachePoint` 승계 · LTM 요약 컷 이중 절삭 자동 회피).
   - M1/M2 정적 꼬리·Depth 카드 1회 앞단 고정 앵커링으로 Gemini 4 `2,049` 토큰 데드존 자동 억제.
@@ -56,7 +57,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`186/186 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`201/201 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs
