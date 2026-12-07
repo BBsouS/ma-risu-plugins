@@ -1902,8 +1902,8 @@ test('T39: collectionMode main_only skips plugin lanes cleanly while counting sk
 
 // T40. v0.7.1 메타데이터·권한·다중 웨이브·UI 계약 정적 검증
 test('T40: v0.7.1 metadata, monitor_scope arg, opt-in replacer gate, input handler contract, multi-wave timers, and UI contracts', () => {
-  assert.ok(rawSource.includes('//@version 0.7.9'));
-  const verEnd = rawSource.indexOf('//@version 0.7.9') + '//@version 0.7.9'.length;
+  assert.ok(rawSource.includes('//@version 0.7.10'));
+  const verEnd = rawSource.indexOf('//@version 0.7.10') + '//@version 0.7.10'.length;
   assert.ok(Buffer.byteLength(rawSource.slice(0, verEnd), 'utf8') <= 500, '//@version header must stay within 500 UTF-8 bytes');
   const updateUrlLine = '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js';
   assert.ok(rawSource.includes(updateUrlLine), '//@update-url header must be present');
@@ -11120,7 +11120,7 @@ await asyncTest('T139: v0.7.2 custom proxy/plugin aliases, observedModelHint sta
 
 // T140. [v0.7.2] 초대형 Split-Chat 상시 로어북(>1,400 tok) + 후위 assistant 벽 + post system 정적 앵커 승격 & PLUGIN_VERSION/진단 요약 검증
 test('T140: v0.7.2 giant Split-Chat constant lorebook (>1,400 tok) + post wall promotes cleanly under 2,049 deadzone, and PLUGIN_VERSION/export diag match', () => {
-  assert.equal(core.PLUGIN_VERSION, '0.7.9', 'PLUGIN_VERSION must match //@version 0.7.9');
+  assert.equal(core.PLUGIN_VERSION, '0.7.10', 'PLUGIN_VERSION must match //@version 0.7.10');
 
   const summarySkipped = core.formatAssistExportSummary(
     { ...core.createDefaultAssistConfig(), enabled: true, modelScope: 'gemini' },
@@ -15897,8 +15897,8 @@ await asyncTest('T175: v0.7.9 aligns Lu-chan lease TTL=15s, fixes plugin_summary
   // 4) Dead code & export contracts + header byte limits + offline/getDatabase purity
   assert.equal(rawSource.includes('function bucketMatchesDialogueProbes'), false, 'Confirmed dead function bucketMatchesDialogueProbes must be removed');
   assert.equal(typeof core.isSafeStructuralHeaderHint, 'function', 'Exported isSafeStructuralHeaderHint must remain intact');
-  assert.equal(core.PLUGIN_VERSION, '0.7.9');
-  const verLineEnd = rawSource.indexOf('//@version 0.7.9') + '//@version 0.7.9'.length;
+  assert.equal(core.PLUGIN_VERSION, '0.7.10');
+  const verLineEnd = rawSource.indexOf('//@version 0.7.10') + '//@version 0.7.10'.length;
   const updMatch = rawSource.match(/\/\/@update-url [^\r\n]+/);
   assert.ok(updMatch);
   const updLineEnd = updMatch.index + updMatch[0].length;
@@ -16378,6 +16378,626 @@ await asyncTest('T180: v0.7.9 classifies non-json unrecognized shapes with zero 
     assert.ok(streamHtml.includes('비스트리밍'), 'Opaque stream banner must guide non-streaming 2~3 turn test');
   } finally {
     await hStream.triggerUnload();
+  }
+});
+
+// =========================================================================
+// v0.7.10 공식 RisuAI Tauri pipeFetchLog 밀림 복구(축 A) & 프리픽스 감시 모드(축 B) 회귀 테스트 (T181 ~ T185)
+// =========================================================================
+
+// T181. 축 A 정상 경로: Tauri pipeFetchLog 단일/다중 밀림(k=1, k=3, hasRealLogTs true/false), 지연 Wave 업그레이드, 멱등 재스캔, 윈도우 축출 불변, Export 표기
+test('T181: v0.7.10 rescues shifted Tauri pipeFetchLog orphan responses safely (single/multi-shift, no-ts fallback, delayed wave, idempotent rescan, window eviction)', () => {
+  const longPromptText = 'Long roleplay context block with stable lorebook rules and character sheet. '.repeat(120); // ~2,200 estTokens
+  const gemBody = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: true,
+    contents: [
+      { role: 'user', parts: [{ text: longPromptText }] },
+      { role: 'model', parts: [{ text: 'Understood, continuing the scene naturally.' }] },
+      { role: 'user', parts: [{ text: 'Proceed to the castle courtyard.' }] },
+    ],
+  });
+  const gemSseOrphan = [
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'You step into the misty courtyard.' }] } }], modelVersion: 'gemini-4-carbon' })}`,
+    `data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 2400, cachedContentTokenCount: 1920, candidatesTokenCount: 120 }, modelVersion: 'gemini-4-carbon' })}`,
+    '',
+  ].join('\n');
+
+  const t0 = Date.now() - 20000;
+  // 1) Multi-shift (k=3) + delayed Wave 1 -> Wave 2 upgrade + idempotent Wave 3 rescan + orphan eviction
+  const store = core.createSessionStore();
+  // Wave 1: LLM 아직 스트리밍 중(orphan 미도착)
+  core.ingestFetchLogs(
+    store,
+    [
+      { url: 'https://example.com/ping-a', status: 200, body: '', response: 'ok', date: new Date(t0 + 2000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: gemBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'rescue-room-181'
+  );
+  assert.equal(store.mainHistory.length, 1);
+  assert.equal(store.mainHistory[0].usage.found, false);
+  assert.equal(store.mainHistory[0].usage.mode, 'stream_opaque');
+  assert.equal(store.diagnostics.pipeFetchLogRescuedCount, 0);
+
+  // Wave 2: 2개 부가 요청이 더 unshift된 뒤 pipeFetchLog(0)이 fetchLog[0](빈 바디)에 LLM SSE를 덮어씀 (dist=3)
+  const wave2Logs = [
+    { url: 'https://example.com/ping-c', status: 200, body: '', response: gemSseOrphan, date: new Date(t0 + 8000).toISOString() },
+    { url: 'https://example.com/ping-b', status: 200, body: '', response: 'ok', date: new Date(t0 + 5000).toISOString() },
+    { url: 'https://example.com/ping-a', status: 200, body: '', response: 'ok', date: new Date(t0 + 2000).toISOString() },
+    { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: gemBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+  ];
+  const r2 = core.ingestFetchLogs(store, wave2Logs, 'rescue-room-181');
+  assert.equal(r2.updated, 1, 'Delayed wave must upgrade existing stream_opaque entry in-place');
+  assert.equal(store.mainHistory.length, 1, 'Must not duplicate entry on rescue');
+  assert.equal(store.mainHistory[0].usage.found, true, 'Rescued turn must have usage.found === true');
+  assert.equal(store.mainHistory[0].usage.cachedTokens, 1920);
+  assert.equal(store.mainHistory[0].usage.promptTokens, 2400);
+  assert.equal(store.mainHistory[0].usage.hitPct, 80);
+  assert.equal(store.mainHistory[0].usageRescued, true, 'Rescued turn must be tagged usageRescued=true');
+  assert.equal(store.mainHistory[0].usageSuspicious, false, 'Rescued turn within scale band must not be suspicious');
+  assert.equal(store.diagnostics.pipeFetchLogRescuedCount, 1, 'pipeFetchLogRescuedCount must be 1');
+  assert.equal(store.diagnostics.pipeFetchLogShiftSuspectCount, 0, 'Rescued orphan must not remain in unresolved suspect count');
+
+  // Wave 3: 동일 로그 반복 스캔 -> 완전 멱등(중복 집계 0, 카운터 1->1 유지)
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, ttlMode: 'auto', chibiTone: false };
+  const stBefore = core.evaluateGuardStatus(store.history, cfg, 'rescue-room-181');
+  const r3 = core.ingestFetchLogs(store, wave2Logs, 'rescue-room-181');
+  assert.equal(r3.added, 0);
+  assert.equal(r3.updated, 0);
+  assert.equal(store.diagnostics.pipeFetchLogRescuedCount, 1, 'Idempotent rescan must keep pipeFetchLogRescuedCount=1');
+  assert.equal(store.diagnostics.pipeFetchLogShiftSuspectCount, 0);
+  const stAfter = core.evaluateGuardStatus(store.history, cfg, 'rescue-room-181');
+  assert.equal(stAfter.chatSavedTokens, stBefore.chatSavedTokens, 'Savings must never double-count across rescans');
+  assert.equal(stAfter.hasOpaqueStream, false, 'Rescued turn must clear hasOpaqueStream');
+
+  // Export & Safe Diagnostic Report에 [밀림 복구] 및 카운터 표기 확인
+  const safeRep = core.buildSafeDiagnosticReport(store.history, stAfter, cfg, 'rescue-room-181', store.diagnostics, { scope: 'main', store });
+  assert.ok(safeRep.includes('[밀림 복구]'), `Safe report must tag [밀림 복구]: ${safeRep}`);
+  assert.ok(safeRep.includes('pipeFetchLog 밀림 복구=1건'), `Safe report must include rescue count: ${safeRep}`);
+  const consultRep = core.buildAiConsultExport(store.history, stAfter, cfg, 'rescue-room-181', store.diagnostics, { scope: 'main', store });
+  assert.ok(consultRep.includes('[밀림 복구]'), 'AI consult export must tag [밀림 복구]');
+  assert.ok(consultRep.includes('pipeFetchLog 밀림 복구=1건'), 'AI consult export must include rescue count');
+
+  // Wave 4: 고아 슬롯이 fetchLog 윈도우 밖으로 밀려나도 이미 복구된 턴의 실측치는 영구 보존
+  core.ingestFetchLogs(
+    store,
+    [{ url: 'https://example.com/other', status: 200, body: '', response: 'ok', date: new Date(t0 + 25000).toISOString() }],
+    'rescue-room-181'
+  );
+  assert.equal(store.mainHistory[0].usage.found, true, 'Rescued usage must persist after orphan leaves window');
+  assert.equal(store.mainHistory[0].usageRescued, true);
+
+  // 2) RisuAI toLocaleTimeString() (hasRealLogTs === false) 환경에서도 dist <= 3 & 단일 미해결이면 정상 복구
+  const storeNoTs = core.createSessionStore();
+  core.ingestFetchLogs(
+    storeNoTs,
+    [
+      { url: 'https://image.novelai.net/ai/generate-image', status: 200, body: JSON.stringify({ action: 'generate', input: 'knight' }), response: gemSseOrphan, date: '5:30:12 PM' },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: gemBody, response: 'Streamed Fetch', date: '5:30:05 PM' },
+    ],
+    'rescue-nots-181'
+  );
+  assert.equal(storeNoTs.mainHistory.length, 1);
+  assert.equal(storeNoTs.mainHistory[0].usage.found, true, 'Must rescue when hasRealLogTs===false and dist<=3 single unresolved');
+  assert.equal(storeNoTs.mainHistory[0].usageRescued, true);
+  assert.equal(storeNoTs.diagnostics.pipeFetchLogRescuedCount, 1);
+});
+
+// T182. 축 A 반례 1 & 2: 동시 다중 opaque ABORT, 완료 비스트리밍 보조 비차단, 다중 고아 ABORT, 방향성 역전, 토큰 규모 불일치, 포맷/모델 tier 불일치, 비스트리밍+SSE, 멀티모달, 백필 경계
+test('T182: v0.7.10 blocks unsafe orphan rescues across concurrency ambiguity, direction inversion, token/format/model/stream mismatches, multimodal, and backfill boundary', () => {
+  const mkMainBody = (model, repeatN, extra = {}) =>
+    JSON.stringify({
+      model,
+      stream: extra.stream !== undefined ? extra.stream : true,
+      messages: extra.oneshot
+        ? [
+            { role: 'system', content: 'Summarize the following text concisely.' },
+            { role: 'user', content: extra.userText || 'Summarize.' },
+          ]
+        : [
+            { role: 'system', content: 'Stable system prompt for roleplay worldbuilding. '.repeat(repeatN) },
+            { role: 'user', content: 'Enter the gate.' },
+            { role: 'assistant', content: 'The heavy iron gate creaks open.' },
+            { role: 'user', content: extra.userText || 'Continue the adventure in the citadel.' },
+          ],
+    });
+  const mkOpenAiSse = (model, promptTokens, cachedTokens) =>
+    [
+      `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model, choices: [{ delta: { content: 'Reply' } }] })}`,
+      `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model, choices: [], usage: { prompt_tokens: promptTokens, prompt_tokens_details: { cached_tokens: cachedTokens }, completion_tokens: 90 } })}`,
+      'data: [DONE]',
+    ].join('\n');
+  const t0 = Date.now() - 30000;
+
+  // CE 1A: 동시 다중 stream_opaque LLM (메인 + 번역 스트리밍 플러그인 겹침) -> 100% ABORT
+  const sConcurrent = core.createSessionStore();
+  const mainBody = mkMainBody('gpt-4o', 120); // ~1,600 estTokens
+  const auxStreamBody = mkMainBody('gpt-4o', 110, { userText: 'Translate the passage above into Korean.' });
+  core.ingestFetchLogs(
+    sConcurrent,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1700, 1200), date: new Date(t0 + 4000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: auxStreamBody, response: 'Streamed Fetch', date: new Date(t0 + 1500).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-concurrent-182'
+  );
+  assert.equal(sConcurrent.diagnostics.pipeFetchLogRescuedCount, 0, 'Concurrent multiple stream_opaque LLMs must abort rescue');
+  assert.equal(sConcurrent.diagnostics.pipeFetchLogShiftSuspectCount, 1, 'Unrescued orphan must remain counted as suspect');
+  assert.ok(sConcurrent.history.every((h) => !h.usage?.found), 'Neither concurrent LLM may receive the orphan usage');
+
+  // CE 1B: 이미 완료된 비스트리밍 보조 LLM이 L과 O 사이에 끼어 있어도 L 구출을 차단하지 않음
+  const sSettledBetween = core.createSessionStore();
+  const settledAuxResp = JSON.stringify({
+    id: 'chatcmpl-aux',
+    model: 'gpt-4o-mini',
+    choices: [{ message: { role: 'assistant', content: 'Done' } }],
+    usage: { prompt_tokens: 180, completion_tokens: 10 },
+  });
+  core.ingestFetchLogs(
+    sSettledBetween,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1700, 1360), date: new Date(t0 + 5000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mkMainBody('gpt-4o-mini', 8, { stream: false, oneshot: true, userText: 'Summarize.' }), response: settledAuxResp, date: new Date(t0 + 2000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-settled-between-182'
+  );
+  assert.equal(sSettledBetween.diagnostics.pipeFetchLogRescuedCount, 1, 'Settled non-streaming aux LLM between L and O must not block rescue');
+  assert.equal(sSettledBetween.mainHistory[0].usageRescued, true);
+
+  // CE 1C: L과 다음 LLM 사이에 구조 가능한 고아가 2건 이상이면 ABORT
+  const sTwoOrphans = core.createSessionStore();
+  core.ingestFetchLogs(
+    sTwoOrphans,
+    [
+      { url: 'https://example.com/ping2', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1750, 1200), date: new Date(t0 + 5000).toISOString() },
+      { url: 'https://example.com/ping1', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1700, 1200), date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-two-orphans-182'
+  );
+  assert.equal(sTwoOrphans.diagnostics.pipeFetchLogRescuedCount, 0, '>=2 orphans in single LLM gap must abort rescue');
+
+  // CE 2A: 극단적 토큰 규모 불일치 (60k 메인에 600토큰 보조 응답, 또는 <500 하한) 거부
+  const sTokenMismatch = core.createSessionStore();
+  const hugeMainBody = mkMainBody('gpt-4o', 2200); // ~30k+ estTokens
+  core.ingestFetchLogs(
+    sTokenMismatch,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 600, 300), date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: hugeMainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-tok-mismatch-182'
+  );
+  assert.equal(sTokenMismatch.diagnostics.pipeFetchLogRescuedCount, 0, 'Extreme token-scale mismatch must reject rescue');
+  assert.equal(sTokenMismatch.mainHistory[0].usage.found, false);
+
+  // CE 2B: 모델 tier 불일치 (gpt-4o 요청 vs gpt-4o-mini 응답, claude-opus vs claude-haiku, gemini-pro vs gemini-flash) 거부
+  assert.equal(core.isRescueModelCompatible('gpt-4o', 'gpt-4o-mini'), false);
+  assert.equal(core.isRescueModelCompatible('claude-opus-4-6', 'claude-haiku-4-5'), false);
+  assert.equal(core.isRescueModelCompatible('gemini-2.5-pro', 'gemini-2.5-flash'), false);
+  assert.equal(core.isRescueModelCompatible('openai/gpt-4o', 'anthropic/claude-sonnet-4-5'), false);
+  assert.equal(core.isRescueModelCompatible('openrouter/google/gemini-2.5-pro', 'gemini-2.5-pro-001'), true);
+
+  const sTierMismatch = core.createSessionStore();
+  core.ingestFetchLogs(
+    sTierMismatch,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: mkOpenAiSse('gpt-4o-mini', 1700, 1200), date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-tier-mismatch-182'
+  );
+  assert.equal(sTierMismatch.diagnostics.pipeFetchLogRescuedCount, 0, 'Model tier mismatch (gpt-4o vs gpt-4o-mini) must reject rescue');
+
+  // CE 2C: 포맷 불일치 (OpenAI 요청에 Gemini usageMetadata) 거부
+  const sFmtMismatch = core.createSessionStore();
+  const gemJson = JSON.stringify({
+    candidates: [{ finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 1700, cachedContentTokenCount: 1200, candidatesTokenCount: 80 },
+  });
+  core.ingestFetchLogs(
+    sFmtMismatch,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: gemJson, date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-fmt-mismatch-182'
+  );
+  assert.equal(sFmtMismatch.diagnostics.pipeFetchLogRescuedCount, 0, 'Format mismatch (openai vs gemini) must reject rescue');
+
+  // CE 2D: 비스트리밍 요청(stream: false)에 SSE 응답 거부
+  const sNonStreamSse = core.createSessionStore();
+  core.ingestFetchLogs(
+    sNonStreamSse,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1700, 1200), date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mkMainBody('gpt-4o', 120, { stream: false }), response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-nonstream-sse-182'
+  );
+  assert.equal(sNonStreamSse.diagnostics.pipeFetchLogRescuedCount, 0, 'Non-streaming request must reject SSE orphan');
+
+  // CE 2E: 멀티모달 요청 스킵
+  const sMultimodal = core.createSessionStore();
+  const mmBody = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: true,
+    contents: [
+      { role: 'user', parts: [{ text: 'Describe this scene. '.repeat(180) }, { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] },
+    ],
+  });
+  core.ingestFetchLogs(
+    sMultimodal,
+    [
+      { url: 'https://example.com/ping', status: 200, body: '', response: gemJson, date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: mmBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'ce-mm-182'
+  );
+  assert.equal(sMultimodal.diagnostics.pipeFetchLogRescuedCount, 0, 'Multimodal request must skip rescue');
+
+  // CE 5A: 방향성 역전 (rawLogs[0]=LLM, rawLogs[1]=orphan -> orphan이 더 오래됨) 거부
+  const sInverted = core.createSessionStore();
+  core.ingestFetchLogs(
+    sInverted,
+    [
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://example.com/ping', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1700, 1200), date: new Date(t0).toISOString() },
+    ],
+    'ce-inverted-182'
+  );
+  assert.equal(sInverted.diagnostics.pipeFetchLogRescuedCount, 0, 'Inverted rawLogs direction (orphan older than LLM) must reject rescue');
+
+  // CE 5B: 20건 이상 꽉 찬 백필 배치의 rawOrderIdx===0 경계 스킵
+  const sBoundary = core.createSessionStore();
+  const boundaryLogs = [];
+  for (let i = 0; i < 18; i++) {
+    boundaryLogs.push({ url: `https://example.com/idle-${i}`, status: 200, body: '', response: 'ok', date: new Date(t0 + 20000 - i * 500).toISOString() });
+  }
+  boundaryLogs.push({ url: 'https://example.com/ping-near', status: 200, body: '', response: mkOpenAiSse('gpt-4o', 1700, 1200), date: new Date(t0 + 2000).toISOString() });
+  boundaryLogs.push({ url: 'https://api.openai.com/v1/chat/completions', status: 200, body: mainBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() });
+  core.ingestFetchLogs(sBoundary, boundaryLogs, 'ce-boundary-182');
+  assert.equal(sBoundary.diagnostics.pipeFetchLogRescuedCount, 0, 'Backfill boundary slot rawOrderIdx===0 on >=20 logs must skip rescue');
+});
+
+// T183. 축 A 반례 3 & Clear 워터마크: 비채팅 정상 JSON(embedding, audio transcribe, gpt-image-1, moderation) 0% 간섭 + 완료 LLM 무간섭 + Clear 후 과거 고아 재부착 차단
+test('T183: v0.7.10 maintains 0% interference on legitimate non-chat JSON (embeddings/audio/image/moderation) and blocks cleared orphans from attaching post-Clear', () => {
+  const nonChatPayloads = [
+    JSON.stringify({ object: 'list', data: [{ embedding: [0.1, 0.2, 0.3] }], usage: { prompt_tokens: 1800, total_tokens: 1800 } }),
+    JSON.stringify({ text: 'Hello transcribed audio', usage: { type: 'tokens', input_tokens: 1800, output_tokens: 120, total_tokens: 1920 } }),
+    JSON.stringify({ data: [{ b64_json: 'AAAA' }], usage: { input_tokens: 1800, output_tokens: 100, input_tokens_details: { text_tokens: 500, image_tokens: 1300 } } }),
+    JSON.stringify({ id: 'modr-1', results: [{ flagged: false }], usage: { prompt_tokens: 1800, total_tokens: 1800 } }),
+  ];
+  for (const payload of nonChatPayloads) {
+    assert.equal(core.isNonLlmSlotUsageShiftSuspect(payload, null), false, `Must not flag non-chat JSON as shift suspect: ${payload}`);
+    assert.equal(core.isRescuableOrphanLlmResponse(payload, null), false, `Must not mark non-chat JSON as rescuable: ${payload}`);
+  }
+
+  // Clear 워터마크 이후 기존 고아 응답이 새 stream_opaque 턴에 절대 부착되지 않음
+  const t0 = Date.now() - 20000;
+  const oldBody = JSON.stringify({
+    model: 'gpt-4o',
+    stream: true,
+    messages: [{ role: 'system', content: 'Old session system prompt. '.repeat(180) }, { role: 'user', content: 'Old turn' }],
+  });
+  const newBody = JSON.stringify({
+    model: 'gpt-4o',
+    stream: true,
+    messages: [{ role: 'system', content: 'Fresh session system prompt after clear. '.repeat(180) }, { role: 'user', content: 'New turn' }],
+  });
+  const orphanSse = [
+    `data: ${JSON.stringify({ id: 'chatcmpl-old', object: 'chat.completion.chunk', model: 'gpt-4o', choices: [{ delta: { content: 'Old' } }] })}`,
+    `data: ${JSON.stringify({ id: 'chatcmpl-old', object: 'chat.completion.chunk', model: 'gpt-4o', choices: [], usage: { prompt_tokens: 1600, prompt_tokens_details: { cached_tokens: 1200 }, completion_tokens: 50 } })}`,
+    'data: [DONE]',
+  ].join('\n');
+
+  const store = core.createSessionStore();
+  const preClearLogs = [
+    { url: 'https://example.com/old-orphan', status: 200, body: '', response: orphanSse, date: new Date(t0 + 4000).toISOString() },
+    { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: oldBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+  ];
+  core.ingestFetchLogs(store, preClearLogs, 'clear-room-183');
+  assert.equal(store.mainHistory[0].usageRescued, true);
+
+  core.markClearWatermark(store, preClearLogs);
+  // Clear 후 새 턴이 들어왔으나 이전 고아가 아직 rawLogs에 남아 있는 경우(심지어 타임스탬프가 비슷해도)
+  core.ingestFetchLogs(
+    store,
+    [
+      { url: 'https://example.com/old-orphan', status: 200, body: '', response: orphanSse, date: new Date(t0 + 4000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: newBody, response: 'Streamed Fetch', date: new Date(t0 + 3000).toISOString() },
+      { url: 'https://api.openai.com/v1/chat/completions', status: 200, body: oldBody, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'clear-room-183'
+  );
+  assert.equal(store.mainHistory.length, 1, 'Only post-clear turn should be ingested');
+  assert.equal(store.mainHistory[0].usage.found, false, 'Pre-clear orphan must NEVER attach to post-clear turn');
+  assert.equal(store.diagnostics.pipeFetchLogRescuedCount, 0);
+});
+
+// T184. 축 B 프리픽스 감시 모드 VM E2E: 공식 RisuAI 웹/Node 로컬리스 nativeFetch 0-실측 환경에서 4 KPI 격상 + 비실측 분리 + 배너/shortTitle 교정 검증
+await asyncTest('T184: v0.7.10 elevates Prefix Watch Mode KPIs cleanly in 0-measured opaque stream environments with unambiguous non-measured labels and refined banner copy', async () => {
+  const sysText = 'Stable world lore and roleplay instructions for An-chan prefix watch mode test. '.repeat(80);
+  const turn1Body = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: false,
+    contents: [
+      { role: 'user', parts: [{ text: sysText }] },
+      { role: 'model', parts: [{ text: 'First response.' }] },
+      { role: 'user', parts: [{ text: 'Turn 1 prompt.' }] },
+    ],
+  });
+  const turn2Body = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: false,
+    contents: [
+      { role: 'user', parts: [{ text: sysText }] },
+      { role: 'model', parts: [{ text: 'First response.' }] },
+      { role: 'user', parts: [{ text: 'Turn 1 prompt.' }] },
+      { role: 'model', parts: [{ text: 'Second response.' }] },
+      { role: 'user', parts: [{ text: 'Turn 2 prompt.' }] },
+    ],
+  });
+  const t0 = Date.now() - 10000;
+  const hWatch = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off', chibi_tone: 'on' },
+    fetchLogs: [
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent', status: 200, body: turn2Body, response: 'Streamed Fetch', date: new Date(t0 + 4000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent', status: 200, body: turn1Body, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+  });
+  try {
+    await hWatch.bootSettle();
+    await hWatch.openDashboard();
+    await hWatch.triggerScanViaOutputHook();
+    await hWatch.advanceTime(200);
+    const html = hWatch.mockDocument.body.innerHTML;
+    assert.ok(html.includes('ag-prefix-watch-bar'), 'Prefix Watch Mode bar must render in 0-measured opaque environment');
+    assert.ok(html.includes('프리픽스 감시 모드 · 서버 실측 미기록'), 'Mode header must unambiguously distinguish non-measured mode');
+    assert.ok(html.includes('프리픽스 일치율 (로컬 비교)'), 'Card 1 must show local prefix match rate label');
+    assert.ok(html.includes('유지 프리픽스 (추정)'), 'Card 2 must show estimated preserved prefix label');
+    assert.ok(html.includes('최근 분기 지점'), 'Card 3 must show recent divergence point label');
+    assert.ok(html.includes('파손 없음'), 'Card 3 must show 파손 없음 on 100% intact append');
+    assert.ok(html.includes('캐시 보정 상태'), 'Card 4 must show cache assist status');
+    assert.ok(html.includes('최근 2턴 추이 (프리픽스 일치율)'), 'Sparkline must specify prefix match rate in Prefix Watch Mode');
+    assert.equal(html.includes('최근 실측 캐시 적중률'), false, 'Prefix Watch Mode must not show empty server-measured hit rate KPI card');
+    assert.ok(html.includes('스트리밍을 꺼도'), 'Refined banner must clarify official RisuAI nativeFetch leaves Streamed Fetch even when streaming is OFF');
+    assert.ok(html.includes('PocketRisu 또는 RisuAI 내장 프로바이더 비스트리밍 경로'), 'Refined banner must replace misleading 2~3 turn non-streaming guidance');
+    assert.ok(html.includes('실측 미기록 · 프리픽스 감시 중'), 'Chibi shortTitle must reflect prefix watch mode instead of misleading non-streaming test hint');
+  } finally {
+    await hWatch.triggerUnload();
+  }
+});
+
+// T185. 축 B 반례 1 & 2 VM E2E: (1) 밀림 복구 성공 환경에서 정상 실측 KPI + 밀림 복구 배지 유지, (2) 혼합 세션(실측 턴>=1 + 최신 opaque)에서 프리픽스 감시 모드 미활성화 및 실측 KPI 보호
+await asyncTest('T185: v0.7.10 keeps measured KPIs intact on rescued Tauri sessions (with 밀림 복구 badge) and never hides measured savings in mixed opaque sessions', async () => {
+  const sysText = 'Stable world lore and roleplay instructions for mixed and rescued UI check. '.repeat(90);
+  const mkBody = (extraTurns) =>
+    JSON.stringify({
+      model: 'gemini-4-carbon',
+      stream: true,
+      contents: [
+        { role: 'user', parts: [{ text: sysText }] },
+        ...extraTurns,
+      ],
+    });
+  const t1Body = mkBody([{ role: 'model', parts: [{ text: 'A1' }] }, { role: 'user', parts: [{ text: 'U1' }] }]);
+  const t2Body = mkBody([
+    { role: 'model', parts: [{ text: 'A1' }] },
+    { role: 'user', parts: [{ text: 'U1' }] },
+    { role: 'model', parts: [{ text: 'A2' }] },
+    { role: 'user', parts: [{ text: 'U2' }] },
+  ]);
+  const measuredResp = JSON.stringify({
+    candidates: [{ finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 1900, cachedContentTokenCount: 1520, candidatesTokenCount: 110 },
+    modelVersion: 'gemini-4-carbon',
+  });
+  const t0 = Date.now() - 15000;
+
+  // 1) 밀림 복구 성공 환경 -> 정상 실측 KPI 유지 + 로그 행에 '밀림 복구' 배지 표시 + Prefix Watch Mode OFF
+  const hRescued = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [
+      { url: 'https://example.com/ping', status: 200, body: '', response: measuredResp, date: new Date(t0 + 4000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: t1Body, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+  });
+  try {
+    await hRescued.bootSettle();
+    await hRescued.openDashboard();
+    await hRescued.triggerScanViaOutputHook();
+    await hRescued.advanceTime(200);
+    const rescuedHtml = hRescued.mockDocument.body.innerHTML;
+    assert.equal(rescuedHtml.includes('ag-prefix-watch-bar'), false, 'Rescued measured session must NOT activate Prefix Watch Mode');
+    assert.ok(rescuedHtml.includes('최근 실측 캐시 적중률'), 'Rescued session must keep normal measured KPI cards');
+    assert.ok(rescuedHtml.includes('80.0%'), 'Rescued session must display rescued 80.0% hit rate');
+    assert.ok(rescuedHtml.includes('밀림 복구'), 'Rescued turn row must display 밀림 복구 badge');
+  } finally {
+    await hRescued.triggerUnload();
+  }
+
+  // 2) 혼합 세션 (턴 1 실측 + 턴 2 stream_opaque, chatMeasuredCount >= 1) -> Prefix Watch Mode 비활성화 + 실측 절감액 보호 + 경고 배너 공존
+  const hMixed = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: t2Body, response: 'Streamed Fetch', date: new Date(t0 + 5000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: t1Body, response: measuredResp, date: new Date(t0).toISOString() },
+    ],
+  });
+  try {
+    await hMixed.bootSettle();
+    await hMixed.openDashboard();
+    await hMixed.triggerScanViaOutputHook();
+    await hMixed.advanceTime(200);
+    const mixedHtml = hMixed.mockDocument.body.innerHTML;
+    assert.equal(mixedHtml.includes('ag-prefix-watch-bar'), false, 'Mixed session with prior measured turn must NOT activate Prefix Watch Mode');
+    assert.ok(mixedHtml.includes('최근 실측 캐시 적중률'), 'Mixed session must preserve real measured KPI cards');
+    assert.ok(mixedHtml.includes('이번 챗 캐시 히트'), 'Mixed session must preserve real chat savings card');
+    assert.ok(mixedHtml.includes('1,520'), 'Mixed session must keep 1,520 measured cached tokens visible');
+    assert.ok(mixedHtml.includes('일부 턴 스트리밍 응답 미기록 감지:'), 'Mixed session must show warn banner coexisting cleanly');
+  } finally {
+    await hMixed.triggerUnload();
+  }
+});
+
+// T186. 사후 Skeptic 검수 5건 마감: 순차 2턴 밀림 단일 스캔 결정론([M1,A1,M2,A2] vs 동시 [M1,M2,A1,A2]), Gemini Interactions/wrapped Responses JSON 고아, argon/hydrogen·o3-mini tier 분리, cross-room prefixOnly 스파크라인, benign rewind 색상
+await asyncTest('T186: v0.7.10 closes post-review defects (sequential 2-turn single-pass rescue, Interactions/wrapped JSON orphans, argon/hydrogen/o3-mini tiers, cross-room prefixOnly sparkline, benign watch colors)', async () => {
+  // 1) 순차 2턴 밀림 [M1, A1, M2, A2] 단일 스캔에서 둘 다 결정론적으로 복구 vs 동시 중첩 [M1, M2, A1, A2]는 둘 다 ABORT
+  const t0 = Date.now() - 60000;
+  const baseSys = 'Stable world lore for sequential shift determinism check. '.repeat(110);
+  const m1Body = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: true,
+    contents: [
+      { role: 'user', parts: [{ text: baseSys }] },
+      { role: 'model', parts: [{ text: 'R1' }] },
+      { role: 'user', parts: [{ text: 'Turn 1' }] },
+    ],
+  });
+  const m2Body = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: true,
+    contents: [
+      { role: 'user', parts: [{ text: baseSys }] },
+      { role: 'model', parts: [{ text: 'R1' }] },
+      { role: 'user', parts: [{ text: 'Turn 1' }] },
+      { role: 'model', parts: [{ text: 'R2' }] },
+      { role: 'user', parts: [{ text: 'Turn 2' }] },
+    ],
+  });
+  const mkGemOrphan = (promptTok, cachedTok) =>
+    JSON.stringify({
+      candidates: [{ finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: promptTok, cachedContentTokenCount: cachedTok, candidatesTokenCount: 100 },
+      modelVersion: 'gemini-4-carbon',
+    });
+
+  const sSeq = core.createSessionStore();
+  core.ingestFetchLogs(
+    sSeq,
+    [
+      // newest-first: A2(idx=3), M2(idx=2), A1(idx=1), M1(idx=0)
+      { url: 'https://example.com/ping-2', status: 200, body: '', response: mkGemOrphan(2250, 1800), date: new Date(t0 + 25000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: m2Body, response: 'Streamed Fetch', date: new Date(t0 + 20000).toISOString() },
+      { url: 'https://example.com/ping-1', status: 200, body: '', response: mkGemOrphan(2100, 1680), date: new Date(t0 + 5000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: m1Body, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'seq-two-turn-186'
+  );
+  assert.equal(sSeq.diagnostics.pipeFetchLogRescuedCount, 2, 'Sequential 2-turn shift [M1,A1,M2,A2] must deterministically rescue BOTH turns in a single pass');
+  assert.equal(sSeq.mainHistory.length, 2);
+  assert.equal(sSeq.mainHistory[0].usageRescued, true);
+  assert.equal(sSeq.mainHistory[1].usageRescued, true);
+
+  // 진짜 동시 중첩 [M1, M2, A1, A2] -> 둘 다 ABORT 유지
+  const sOverlap = core.createSessionStore();
+  core.ingestFetchLogs(
+    sOverlap,
+    [
+      { url: 'https://example.com/ping-2', status: 200, body: '', response: mkGemOrphan(2250, 1800), date: new Date(t0 + 8000).toISOString() },
+      { url: 'https://example.com/ping-1', status: 200, body: '', response: mkGemOrphan(2100, 1680), date: new Date(t0 + 6000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: m2Body, response: 'Streamed Fetch', date: new Date(t0 + 2000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: m1Body, response: 'Streamed Fetch', date: new Date(t0).toISOString() },
+    ],
+    'overlap-two-turn-186'
+  );
+  assert.equal(sOverlap.diagnostics.pipeFetchLogRescuedCount, 0, 'True concurrent overlap [M1,M2,A1,A2] must remain 100% blocked');
+
+  // 2) Gemini Interactions & wrapped OpenAI Responses JSON 고아 허용
+  const interactionsJson = JSON.stringify({
+    object: 'interaction',
+    model: 'gemini-4-carbon',
+    outputs: [{ type: 'text', text: 'Hello' }],
+    usage: { total_input_tokens: 2100, total_cached_tokens: 1600, total_output_tokens: 80 },
+  });
+  const wrappedRespJson = JSON.stringify({
+    response: {
+      object: 'response',
+      model: 'gpt-4o',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'Hi' }] }],
+      usage: { input_tokens: 1900, input_tokens_details: { cached_tokens: 1200 }, output_tokens: 60 },
+    },
+  });
+  assert.equal(core.isRescuableOrphanLlmResponse(interactionsJson, null), true, 'Gemini Interactions JSON orphan must be rescuable');
+  assert.equal(core.isRescuableOrphanLlmResponse(wrappedRespJson, null), true, 'Wrapped OpenAI Responses JSON orphan must be rescuable');
+
+  // 3) Model tier 분리: argon/hydrogen 및 o3-mini vs gpt-4o-mini
+  assert.equal(core.isRescueModelCompatible('gemini-4-carbon', 'gemini-4-argon'), false);
+  assert.equal(core.isRescueModelCompatible('gemini-4-carbon', 'gemini-4-hydrogen'), false);
+  assert.equal(core.isRescueModelCompatible('gpt-4o-mini', 'o3-mini'), false);
+  assert.equal(core.isRescueModelCompatible('o3-mini', 'o4-mini'), false);
+  assert.equal(core.isRescueModelCompatible('o3-mini', 'o3-mini-2025-01-31'), true);
+
+  // 4) Cross-room prefixOnly sparkline (다른 방 실측 턴이 mainHistory에 있어도 프리픽스 감시 모드 스파크라인에 '실측' 툴팁 혼입 0%) + benign rewind_or_reroll 비적색 확인
+  const longP = 'Consistent roleplay lorebook and world setting context. '.repeat(90);
+  const roomA_t1 = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: false,
+    contents: [
+      { role: 'user', parts: [{ text: longP }] },
+      { role: 'model', parts: [{ text: 'Room A reply' }] },
+      { role: 'user', parts: [{ text: 'Room A next' }] },
+    ],
+  });
+  const roomB_t1 = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: false,
+    contents: [
+      { role: 'user', parts: [{ text: 'Room B base. '.repeat(80) }] },
+      { role: 'model', parts: [{ text: 'B1 long response text '.repeat(80) }] },
+      { role: 'user', parts: [{ text: 'B2 long user message '.repeat(80) }] },
+      { role: 'model', parts: [{ text: 'B3 reply' }] },
+      { role: 'user', parts: [{ text: 'B4 prompt' }] },
+    ],
+  });
+  const roomB_rewind = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: false,
+    contents: [
+      { role: 'user', parts: [{ text: 'Room B base. '.repeat(80) }] },
+      { role: 'model', parts: [{ text: 'B1 rewound' }] },
+    ],
+  });
+  const hCross = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent', status: 200, body: roomA_t1, response: mkGemOrphan(2100, 1700), date: new Date(t0).toISOString() },
+    ],
+  });
+  try {
+    await hCross.bootSettle();
+    await hCross.triggerScanViaOutputHook();
+    await hCross.advanceTime(150);
+    // 방 B로 전환 (0-실측 opaque 2턴, 그중 2번째는 rewind_or_reroll으로 prefix < 70%)
+    hCross.setChatObj({ id: 'room-b-186', note: '', message: [] });
+    hCross.setFetchLogs([
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent', status: 200, body: roomB_rewind, response: 'Streamed Fetch', date: new Date(t0 + 10000).toISOString() },
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent', status: 200, body: roomB_t1, response: 'Streamed Fetch', date: new Date(t0 + 5000).toISOString() },
+    ]);
+    await hCross.openDashboard();
+    await hCross.triggerScanViaOutputHook();
+    await hCross.advanceTime(200);
+    const html = hCross.mockDocument.body.innerHTML;
+    assert.ok(html.includes('ag-prefix-watch-bar'), 'Room B with 0 measured turns must activate Prefix Watch Mode');
+    assert.ok(html.includes('최근 3턴 추이 (프리픽스 일치율)'), 'Sparkline must show prefix-only label');
+    const sparkCols = html.match(/class="ag-spark-col" title="[^"]*"/g) || [];
+    assert.ok(sparkCols.length >= 2, 'Sparkline bars must render');
+    assert.ok(
+      sparkCols.every((c) => !c.includes('실측')),
+      `prefixOnly sparkline must never mix measured tooltips from other rooms: ${sparkCols.join(' | ')}`
+    );
+    // rewind_or_reroll은 benign 원인이므로 Card 1/Card 3 값이 위험 빨강(#fca5a5)이 아니어야 함
+    const cardVals = html.match(/<div class="ag-card-val"[^>]*>[\s\S]*?<\/div>/g) || [];
+    assert.ok(
+      cardVals.every((v) => !v.includes('#fca5a5')),
+      `Benign rewind_or_reroll in Prefix Watch Mode must not paint KPI cards red: ${cardVals.join(' | ')}`
+    );
+  } finally {
+    await hCross.triggerUnload();
   }
 });
 

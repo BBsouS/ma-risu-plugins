@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.7.9
+//@version 0.7.10
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.9
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.10
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,7 +40,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.7.9';
+  const PLUGIN_VERSION = '0.7.10';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
@@ -3732,7 +3732,7 @@
               ? `캐시 핀 앞쪽 100% 보호됨! (뒤쪽만 변경)`
               : latest.diff?.causeCode === 'plugin_payload_changed'
                 ? `플러그인 입력 갱신 (시스템 캐시 유지)`
-                : `프리픽스 ${lastPrefixPct}% 탄탄함니다! (실측은 비스트리밍 확인)`
+                : `프리픽스 ${lastPrefixPct}% 탄탄함니다! (실측 미기록 · 프리픽스 감시 중)`
             : latest.diff?.causeCode === 'truncated_log_measured_only'
               ? 'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)'
               : '기준 턴 기록 완료! 다음 턴부터 감시함니다!'
@@ -3885,6 +3885,9 @@
       pluginLanes: new Map(), // LRU Map<laneId, PluginLaneState> (최대 MAX_PLUGIN_LANES = 16)
       ignoredAuxHistory: [], // config.ignoredModels 전용 링버퍼 (최대 MAX_IGNORED_AUX_HISTORY = 24)
       seenSlotIds: new Set(), // 이미 수집 완료된 slotId LRU 집합 (최대 MAX_SEEN_SLOT_IDS = 250, LRU 축출 시 재수집 스래싱 방지)
+      rescuedOrphanKeys: new Set(), // pipeFetchLog 밀림 복구에 이미 소비된 고아 응답 키 LRU 집합
+      rescuedSlotIds: new Set(), // pipeFetchLog 밀림 복구가 완료된 LLM slotId LRU 집합
+      clearedOrphanKeys: new Set(), // Clear 워터마크 시점에 이미 존재하던 고아 응답 키 집합 (초기화 후 새 턴 부착 차단)
       lastMainByChat: new Map(), // LRU Map<chatKey, Array<LaneSignature>>
       mainTurnSeq: 0,
       _entrySeq: 0,
@@ -3911,6 +3914,7 @@
         collapsedCount: 0,
         emptyBodySkippedCount: 0,
         pipeFetchLogShiftSuspectCount: 0,
+        pipeFetchLogRescuedCount: 0,
         recognizedCount: 0,
         ignoredMediaCount: 0,
         ignoredMediaByType: {},
@@ -3936,15 +3940,20 @@
     }
   }
 
+  function addBoundedSet(setObj, key, limit) {
+    if (!(setObj instanceof Set) || !key) return;
+    if (setObj.has(key)) setObj.delete(key);
+    setObj.add(key);
+    while (setObj.size > limit) {
+      const oldest = setObj.values().next().value;
+      setObj.delete(oldest);
+    }
+  }
+
   function markSeenSlotId(store, slotId) {
     if (!slotId) return;
     if (!(store.seenSlotIds instanceof Set)) store.seenSlotIds = new Set();
-    if (store.seenSlotIds.has(slotId)) store.seenSlotIds.delete(slotId);
-    store.seenSlotIds.add(slotId);
-    while (store.seenSlotIds.size > MAX_SEEN_SLOT_IDS) {
-      const oldest = store.seenSlotIds.values().next().value;
-      store.seenSlotIds.delete(oldest);
-    }
+    addBoundedSet(store.seenSlotIds, slotId, MAX_SEEN_SLOT_IDS);
   }
 
   function rebuildSyncedHistory(store) {
@@ -3993,17 +4002,20 @@
     if (statsOut && typeof statsOut === 'object') {
       statsOut.emptyBodySkippedCount = 0;
       statsOut.emptyBodyUsageShiftCount = 0;
+      statsOut.emptyBodyOrphans = [];
     }
     const ordered = rawLogs.slice(0, 60).reverse(); // 오래된 것 -> 최신 순
     const merged = [];
-    for (const raw of ordered) {
+    for (let rawOrderIdx = 0; rawOrderIdx < ordered.length; rawOrderIdx++) {
+      const raw = ordered[rawOrderIdx];
       if (!raw) continue;
       const bodyStr = normalizeLogBodyString(raw.body);
       if (!bodyStr || !bodyStr.trim()) {
         if (statsOut && typeof statsOut === 'object') {
           statsOut.emptyBodySkippedCount++;
-          if (raw.response && parseResponseUsage(raw.response).found) {
+          if (raw.response && isNonLlmSlotUsageShiftSuspect(raw.response, null)) {
             statsOut.emptyBodyUsageShiftCount++;
+            statsOut.emptyBodyOrphans.push({ rawOrderIdx, raw, bodyStr: '', mediaType: null });
           }
         }
         continue;
@@ -4023,17 +4035,20 @@
             status: log.status ?? prev.log.status,
             response: !currOpaque ? log.response : log.response || prev.log.response,
           };
+          prev.rawOrderIdx = rawOrderIdx;
           prev.mergedPair = true;
           continue;
         }
       }
-      merged.push({ fp, log, mergedPair: false });
+      merged.push({ fp, log, mergedPair: false, rawOrderIdx });
     }
     return merged;
   }
 
   function markClearWatermark(store, rawLogs) {
-    const collapsed = collapseAdjacentDuplicateLogs(Array.isArray(rawLogs) ? rawLogs : []);
+    const safeRaw = Array.isArray(rawLogs) ? rawLogs : [];
+    const clearStats = { emptyBodySkippedCount: 0, emptyBodyUsageShiftCount: 0, emptyBodyOrphans: [] };
+    const collapsed = collapseAdjacentDuplicateLogs(safeRaw, clearStats);
     const counts = {};
     for (const item of collapsed) {
       counts[item.fp] = (counts[item.fp] || 0) + 1;
@@ -4044,6 +4059,26 @@
     if (store.pluginLanes instanceof Map) store.pluginLanes.clear();
     store.ignoredAuxHistory = [];
     if (store.seenSlotIds instanceof Set) store.seenSlotIds.clear();
+    if (store.rescuedOrphanKeys instanceof Set) store.rescuedOrphanKeys.clear();
+    else store.rescuedOrphanKeys = new Set();
+    if (store.rescuedSlotIds instanceof Set) store.rescuedSlotIds.clear();
+    else store.rescuedSlotIds = new Set();
+    if (store.clearedOrphanKeys instanceof Set) store.clearedOrphanKeys.clear();
+    else store.clearedOrphanKeys = new Set();
+    // Clear 시점에 이미 fetchLog에 남아 있던 고아 응답 키를 워터마킹해 Clear 이후 새 턴에 부착되는 오매칭 차단
+    for (const eo of clearStats.emptyBodyOrphans || []) {
+      const ts = parseLogTimestampMs(eo.raw?.timestamp ?? eo.raw?.date);
+      addBoundedSet(store.clearedOrphanKeys, makeOrphanResponseKey(eo.raw?.url, '', eo.raw?.response, ts), MAX_SEEN_SLOT_IDS);
+    }
+    for (const item of collapsed) {
+      const log = item?.log;
+      if (!log || !log.response) continue;
+      const cls = classifyFetchLogEntry(log.body, log.url, [], {});
+      if (cls.kind !== 'llm' && isNonLlmSlotUsageShiftSuspect(log.response, cls.mediaType || null)) {
+        const ts = parseLogTimestampMs(log.timestamp ?? log.date);
+        addBoundedSet(store.clearedOrphanKeys, makeOrphanResponseKey(log.url, log.body, log.response, ts), MAX_SEEN_SLOT_IDS);
+      }
+    }
     store.lastMainByChat.clear();
     store.mainTurnSeq = 0;
     store.slotFingerprints = collapsed.map((c) => c.fp);
@@ -5402,10 +5437,90 @@
     rebuildSyncedHistory(store);
   }
 
+  function isNegativeNonChatUsageObject(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    if (obj.object === 'list') return true;
+    if (Array.isArray(obj.data) && obj.data.some((d) => d && (d.embedding != null || d.b64_json != null))) {
+      return true;
+    }
+    if (obj.embedding != null || obj.embeddings != null) return true;
+    if (
+      Array.isArray(obj.results) &&
+      obj.results.some((r) => r && (r.flagged !== undefined || r.relevance_score !== undefined))
+    ) {
+      return true;
+    }
+    if (obj.usage && typeof obj.usage === 'object') {
+      if (obj.usage.type === 'tokens' || obj.usage.type === 'duration') return true;
+      if (obj.usage.input_tokens_details && obj.usage.input_tokens_details.image_tokens !== undefined) return true;
+    }
+    return false;
+  }
+
+  function isPositiveLlmJsonPayload(obj) {
+    if (!obj || typeof obj !== 'object' || isNegativeNonChatUsageObject(obj)) return false;
+    if (Array.isArray(obj.choices)) return true;
+    if (obj.type === 'message' || (obj.role === 'assistant' && Array.isArray(obj.content))) return true;
+    if (obj.object === 'response' || Array.isArray(obj.output)) return true;
+    if (
+      obj.object === 'interaction' ||
+      Array.isArray(obj.outputs) ||
+      (obj.interaction && typeof obj.interaction === 'object' && (Array.isArray(obj.interaction.outputs) || Boolean(obj.interaction.usage)))
+    ) {
+      return true;
+    }
+    if (obj.response && typeof obj.response === 'object' && isPositiveLlmJsonPayload(obj.response)) return true;
+    const um = obj.usageMetadata || obj.usage_metadata;
+    if (um && typeof um === 'object') {
+      const candTok = Number(um.candidatesTokenCount ?? um.candidates_token_count ?? 0);
+      if (Array.isArray(obj.candidates) || Boolean(obj.modelVersion || obj.responseId) || candTok > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isPositiveLlmSsePayload(text) {
+    const str = String(text || '');
+    if (!str.includes('data:')) return false;
+    const lines = str.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      const obj = safeJsonParse(payload);
+      if (!obj || typeof obj !== 'object') continue;
+      if (isNegativeNonChatUsageObject(obj)) return false;
+      if (
+        Array.isArray(obj.candidates) ||
+        Array.isArray(obj.choices) ||
+        Boolean(obj.usageMetadata || obj.usage_metadata) ||
+        Boolean(obj.message?.usage) ||
+        obj.object === 'chat.completion.chunk' ||
+        obj.object === 'response' ||
+        Array.isArray(obj.output) ||
+        obj.type === 'message_start' ||
+        obj.type === 'message_delta' ||
+        obj.type === 'response.completed' ||
+        obj.type === 'interaction.completed'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType) {
     if (!rawResponse) return false;
-    const u = parseResponseUsage(rawResponse);
+    const text = typeof rawResponse === 'string' ? rawResponse.trim() : JSON.stringify(rawResponse);
+    if (!text) return false;
+    const u = parseResponseUsage(text);
     if (!u.found) return false;
+    if (u.mode === 'measured_json') {
+      const direct = safeJsonParse(text);
+      if (direct && isNegativeNonChatUsageObject(direct)) return false;
+    }
     // OpenAI /v1/embeddings 정상 응답(JSON, output/cached/thought 모두 0)은 정상 임베딩 usage이므로 밀림 오탐 제외
     if (
       mediaType === 'embedding' &&
@@ -5421,13 +5536,244 @@
     return true;
   }
 
+  function isRescuableOrphanLlmResponse(rawResponse, mediaType) {
+    if (!isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType)) return false;
+    const text = typeof rawResponse === 'string' ? rawResponse.trim() : JSON.stringify(rawResponse);
+    if (!text) return false;
+    const u = parseResponseUsage(text);
+    if (!u.found) return false;
+    if (u.mode === 'measured_sse') {
+      return isPositiveLlmSsePayload(text);
+    }
+    if (u.mode === 'measured_json') {
+      const direct = safeJsonParse(text);
+      return Boolean(direct && isPositiveLlmJsonPayload(direct));
+    }
+    return false;
+  }
+
+  function makeOrphanResponseKey(url, bodyStr, rawResponse, rawTs) {
+    const respStr = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse || '');
+    const tsPart = rawTs != null && rawTs > 0 ? String(rawTs) : 'nots';
+    return `${makeFastBodyKey(url, bodyStr || '')}|${respStr.length}:${fnv1aHex(respStr)}|${tsPart}`;
+  }
+
+  function extractModelFamilyAndTier(modelName) {
+    const raw = normalizeResponseModelName(modelName || '').toLowerCase();
+    if (!raw || raw === 'unknown') return { vendor: '', tier: '' };
+    const tail = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+    if (/gemini/.test(tail)) {
+      let tier = '';
+      if (/flash[-_.\s]?lite/.test(tail)) tier = 'flash-lite';
+      else if (/flash/.test(tail)) tier = 'flash';
+      else if (/ultra/.test(tail)) tier = 'ultra';
+      else if (/carbon/.test(tail)) tier = 'carbon';
+      else if (/neon/.test(tail)) tier = 'neon';
+      else if (/argon/.test(tail)) tier = 'argon';
+      else if (/hydrogen/.test(tail)) tier = 'hydrogen';
+      else if (/(?:^|[-_.\s])pro(?=$|[-_.\s0-9])/.test(tail)) tier = 'pro';
+      return { vendor: 'gemini', tier };
+    }
+    if (/claude|opus|sonnet|haiku/.test(tail)) {
+      let tier = '';
+      if (/haiku/.test(tail)) tier = 'haiku';
+      else if (/sonnet/.test(tail)) tier = 'sonnet';
+      else if (/opus/.test(tail)) tier = 'opus';
+      return { vendor: 'claude', tier };
+    }
+    if (/(?:^|[-_.\s])(?:gpt|chatgpt|o[134](?=$|[-_.\s]))/.test(tail)) {
+      let tier = 'base';
+      if (/(?:^|[-_.\s])o1(?=$|[-_.\s])/.test(tail)) tier = /mini/.test(tail) ? 'o1-mini' : 'o1';
+      else if (/(?:^|[-_.\s])o3(?=$|[-_.\s])/.test(tail)) tier = /mini/.test(tail) ? 'o3-mini' : 'o3';
+      else if (/(?:^|[-_.\s])o4(?=$|[-_.\s])/.test(tail)) tier = /mini/.test(tail) ? 'o4-mini' : 'o4';
+      else if (/nano/.test(tail)) tier = 'nano';
+      else if (/mini/.test(tail)) tier = 'mini';
+      return { vendor: 'openai', tier };
+    }
+    if (/deepseek/.test(tail)) {
+      let tier = '';
+      if (/reasoner|r1/.test(tail)) tier = 'reasoner';
+      else if (/chat|v3/.test(tail)) tier = 'chat';
+      return { vendor: 'deepseek', tier };
+    }
+    if (/grok/.test(tail)) return { vendor: 'grok', tier: /mini/.test(tail) ? 'mini' : '' };
+    if (/qwen/.test(tail)) return { vendor: 'qwen', tier: '' };
+    if (/llama/.test(tail)) return { vendor: 'llama', tier: '' };
+    if (/mistral/.test(tail)) return { vendor: 'mistral', tier: '' };
+    if (/glm/.test(tail)) return { vendor: 'glm', tier: '' };
+    if (/kimi|moonshot/.test(tail)) return { vendor: 'kimi', tier: '' };
+    return { vendor: '', tier: '' };
+  }
+
+  function isRescueFormatCompatible(reqFormat, usageProviderType, logUrl, reqModel) {
+    const f = String(reqFormat || '').toLowerCase();
+    const p = String(usageProviderType || '').toLowerCase();
+    if (!p || p === 'unknown') return false;
+    if (f === 'gemini' || f === 'gemini_interactions') return p === 'gemini';
+    if (f === 'anthropic') return p === 'anthropic';
+    if (f === 'openai' || f === 'openai_responses') {
+      return p === 'openai' || (p === 'anthropic' && shouldUpgradeToAnthropicFormat(f, logUrl, reqModel, p));
+    }
+    return false;
+  }
+
+  function isRescueModelCompatible(reqModel, responseModel) {
+    const aNorm = normalizeResponseModelName(reqModel || '').toLowerCase();
+    const bNorm = normalizeResponseModelName(responseModel || '').toLowerCase();
+    if (!aNorm || aNorm === 'unknown' || !bNorm || bNorm === 'unknown') return true;
+    const a = extractModelFamilyAndTier(aNorm);
+    const b = extractModelFamilyAndTier(bNorm);
+    if (a.vendor && b.vendor) {
+      if (a.vendor !== b.vendor) return false;
+      if (a.tier && b.tier && a.tier !== b.tier) return false;
+      return true;
+    }
+    if (a.vendor || b.vendor) {
+      const aTail = aNorm.includes('/') ? aNorm.slice(aNorm.lastIndexOf('/') + 1) : aNorm;
+      const bTail = bNorm.includes('/') ? bNorm.slice(bNorm.lastIndexOf('/') + 1) : bNorm;
+      return aTail.includes(bTail) || bTail.includes(aTail);
+    }
+    return true;
+  }
+
+  function matchPipeFetchLogOrphans(timeline, opts) {
+    // 순수 함수: RisuAI Tauri pipeFetchLog(0) 밀림으로 뒤쪽(최신) 비채팅/빈바디 슬롯에 덮어쓰인 고아 LLM 응답을
+    // 앞쪽(과거) 미해결 stream_opaque LLM 턴으로 1:1 안전 복구 매칭.
+    // timeline은 rawOrderIdx(오래된 것 -> 최신 순) 오름차순으로 정렬된 배열.
+    const matchesBySlotId = new Map();
+    if (!Array.isArray(timeline) || timeline.length === 0) return matchesBySlotId;
+
+    const rescuedOrphanKeys = opts?.rescuedOrphanKeys instanceof Set ? opts.rescuedOrphanKeys : new Set();
+    const clearedOrphanKeys = opts?.clearedOrphanKeys instanceof Set ? opts.clearedOrphanKeys : new Set();
+    const isBackfill = Boolean(opts?.isBackfill);
+    const rawLogCount = Number(opts?.rawLogCount) || timeline.length;
+
+    const sorted = [...timeline].sort((a, b) => (a.rawOrderIdx || 0) - (b.rawOrderIdx || 0));
+    const llmNodes = sorted.filter((n) => n && n.role === 'llm');
+    const unresolvedLlms = llmNodes.filter((n) => n.isUnresolvedOpaque);
+    const totalUnresolvedOpaqueInBatch = unresolvedLlms.length;
+    if (totalUnresolvedOpaqueInBatch === 0) return matchesBySlotId;
+
+    const eligibleOrphans = sorted.filter(
+      (n) =>
+        n &&
+        n.role === 'orphan_candidate' &&
+        n.rescuable &&
+        n.usage?.found &&
+        n.orphanKey &&
+        !rescuedOrphanKeys.has(n.orphanKey) &&
+        !clearedOrphanKeys.has(n.orphanKey)
+    );
+    if (eligibleOrphans.length === 0) return matchesBySlotId;
+
+    const usedLlmOrphanIdx = new Map();
+
+    for (const o of eligibleOrphans) {
+      // 1) 방향성 가드: rawOrderIdx(오래된->최신) 기준으로 LLM L이 반드시 고아 O보다 엄격히 먼저 시작해야 함 (L < O)
+      let nearestL = null;
+      for (const l of unresolvedLlms) {
+        if (l.rawOrderIdx < o.rawOrderIdx && !usedLlmOrphanIdx.has(l.slotId)) {
+          if (!nearestL || l.rawOrderIdx > nearestL.rawOrderIdx) {
+            nearestL = l;
+          }
+        }
+      }
+      if (!nearestL) continue;
+
+      // 2) 백필 경계 보호: 20건 이상 꽉 찬 백필 배치의 맨 앞(rawOrderIdx===0)은 잘린 직전 턴 가능성으로 스킵
+      if (rawLogCount >= 20 && nearestL.rawOrderIdx === 0 && isBackfill) continue;
+
+      // 3) 거리·시간 창 가드 (RisuAI toLocaleTimeString으로 hasRealLogTs===false인 환경도 안전 지원)
+      const dist = o.rawOrderIdx - nearestL.rawOrderIdx;
+      if (nearestL.hasRealLogTs && o.hasRealLogTs) {
+        if (dist < 1 || dist > 6) continue;
+        const dt = o.rawTs - nearestL.rawTs;
+        if (dt < -2000 || dt > 180000) continue;
+      } else {
+        if (dist < 1 || dist > 3) continue;
+        if (isBackfill && totalUnresolvedOpaqueInBatch !== 1) continue;
+      }
+
+      // 4) Fail-closed 1:1 동시성 모호성 차단:
+      //    [L.rawOrderIdx - 6, O.rawOrderIdx) 또는 L 이전 180초 이내에 다른 미해결 LLM이 있으면 교차 오매칭 방지를 위해 즉시 ABORT
+      //    단, 같은 스캔 내 이미 nearestL 시작 이전에 완료(복구)된 순차 선행 턴(usedLlmOrphanIdx < nearestL.rawOrderIdx)은 제외해 단일 스캔 결정론 보장!
+      let hasCompetingUnresolvedLlm = false;
+      for (const l2 of unresolvedLlms) {
+        if (l2.slotId === nearestL.slotId) continue;
+        if (usedLlmOrphanIdx.has(l2.slotId) && usedLlmOrphanIdx.get(l2.slotId) < nearestL.rawOrderIdx) {
+          continue;
+        }
+        if (l2.rawOrderIdx >= nearestL.rawOrderIdx - 6 && l2.rawOrderIdx < o.rawOrderIdx) {
+          hasCompetingUnresolvedLlm = true;
+          break;
+        }
+        if (
+          nearestL.hasRealLogTs &&
+          l2.hasRealLogTs &&
+          l2.rawOrderIdx < o.rawOrderIdx &&
+          l2.rawTs <= nearestL.rawTs &&
+          nearestL.rawTs - l2.rawTs <= 180000
+        ) {
+          hasCompetingUnresolvedLlm = true;
+          break;
+        }
+      }
+      if (hasCompetingUnresolvedLlm) continue;
+
+      // L과 다음 LLM(또는 타임라인 끝) 사이에 구조 가능한 고아가 2건 이상이면 단일 pipeFetchLog 가설 위반 -> ABORT
+      let nextLlmOrderIdx = Infinity;
+      for (const lAny of llmNodes) {
+        if (lAny.rawOrderIdx > nearestL.rawOrderIdx && lAny.rawOrderIdx < nextLlmOrderIdx) {
+          nextLlmOrderIdx = lAny.rawOrderIdx;
+        }
+      }
+      let orphansInGap = 0;
+      for (const o2 of eligibleOrphans) {
+        if (
+          o2.rawOrderIdx > nearestL.rawOrderIdx &&
+          o2.rawOrderIdx < nextLlmOrderIdx &&
+          o2.rawOrderIdx - nearestL.rawOrderIdx <= 6
+        ) {
+          orphansInGap++;
+        }
+      }
+      if (orphansInGap >= 2) continue;
+
+      // 5) 멀티모달/절단/스트림/토큰 규모/포맷/모델 정합성 가드
+      if (nearestL.hasMultimodal || nearestL.truncatedRawOnly) continue;
+      const promptTok = Number(o.usage.promptTokens);
+      if (!Number.isFinite(promptTok) || promptTok <= 0) continue;
+      if (!nearestL.streamRequested && o.usage.mode === 'measured_sse') continue;
+      const estTok = Number(nearestL.estTokens) || 0;
+      if (estTok < 500 || promptTok < 500) continue;
+      const minBand = Math.max(1, Math.floor(estTok * 0.35) - 250);
+      const maxBand = Math.ceil(estTok * 2.8) + 600;
+      if (promptTok < minBand || promptTok > maxBand) continue;
+      if (!isRescueFormatCompatible(nearestL.format, o.usage.providerType, nearestL.url, nearestL.model)) continue;
+      if (!isRescueModelCompatible(nearestL.model, o.usage.responseModel)) continue;
+
+      usedLlmOrphanIdx.set(nearestL.slotId, o.rawOrderIdx);
+      matchesBySlotId.set(nearestL.slotId, {
+        orphanKey: o.orphanKey,
+        usage: o.usage,
+        rawOrderIdx: o.rawOrderIdx,
+      });
+    }
+
+    return matchesBySlotId;
+  }
+
   function ingestFetchLogs(store, logs, chatKey, opts) {
     const diag = store.diagnostics || (store.diagnostics = {});
+    if (!(store.rescuedOrphanKeys instanceof Set)) store.rescuedOrphanKeys = new Set();
+    if (!(store.rescuedSlotIds instanceof Set)) store.rescuedSlotIds = new Set();
+    if (!(store.clearedOrphanKeys instanceof Set)) store.clearedOrphanKeys = new Set();
     if (!Array.isArray(logs) || logs.length === 0) {
       diag.rawLogCount = 0;
       diag.collapsedCount = 0;
       diag.emptyBodySkippedCount = 0;
       diag.pipeFetchLogShiftSuspectCount = 0;
+      diag.pipeFetchLogRescuedCount = 0;
       diag.recognizedCount = 0;
       diag.ignoredMediaCount = 0;
       diag.ignoredMediaByType = {};
@@ -5452,9 +5798,8 @@
     let unrecognizedCount = 0;
     const unrecognizedSamples = [];
 
-    const collapseStats = { emptyBodySkippedCount: 0, emptyBodyUsageShiftCount: 0 };
+    const collapseStats = { emptyBodySkippedCount: 0, emptyBodyUsageShiftCount: 0, emptyBodyOrphans: [] };
     const collapsed = collapseAdjacentDuplicateLogs(logs, collapseStats);
-    let pipeFetchLogShiftSuspectCount = collapseStats.emptyBodyUsageShiftCount || 0;
     const nowMs = Number.isFinite(Number(opts?.nowMs)) ? Number(opts.nowMs) : Date.now();
     const chatDialogueSig =
       opts?.chatDialogueSig && typeof opts.chatDialogueSig === 'object'
@@ -5556,6 +5901,147 @@
       if (h.slotId) existingBySlotId.set(h.slotId, { entry: h, container: 'ignored_aux', lane: null });
     }
 
+    // Pass 1: 전체 슬롯 타임라인 구축 + 공식 RisuAI Tauri pipeFetchLog 밀림 고아 응답 1:1 안전 회수 매칭
+    const rescueTimeline = [];
+    const batchSuspectOrphans = [];
+    for (const eo of collapseStats.emptyBodyOrphans || []) {
+      const eoTs = parseLogTimestampMs(eo.raw?.timestamp ?? eo.raw?.date);
+      const eoHasRealTs = eoTs != null && eoTs > 0;
+      const orphanKey = makeOrphanResponseKey(eo.raw?.url, '', eo.raw?.response, eoTs);
+      if (store.clearedOrphanKeys.has(orphanKey)) continue;
+      batchSuspectOrphans.push(orphanKey);
+      const eoUsage = parseResponseUsage(eo.raw?.response);
+      rescueTimeline.push({
+        role: 'orphan_candidate',
+        rawOrderIdx: eo.rawOrderIdx,
+        rawTs: eoHasRealTs ? eoTs : null,
+        hasRealLogTs: eoHasRealTs,
+        orphanKey,
+        rescuable: isRescuableOrphanLlmResponse(eo.raw?.response, null),
+        usage: eoUsage,
+      });
+    }
+
+    const preSeenOrdinal = {};
+    for (let preIdx = 0; preIdx < collapsed.length; preIdx++) {
+      const { fp, log, rawOrderIdx } = collapsed[preIdx];
+      const ord = (preSeenOrdinal[fp] = (preSeenOrdinal[fp] || 0) + 1);
+      if ((store.clearWatermarkCounts[fp] || 0) >= ord) continue;
+      const slotId = `${fp}#${ord}`;
+      const existingRef = existingBySlotId.get(slotId);
+      const logTs = parseLogTimestampMs(log.timestamp ?? log.date);
+      const logHasRealTs = logTs != null && logTs > 0;
+
+      if (existingRef) {
+        const ex = existingRef.entry;
+        const directU = ex.usage?.found || ex.isError ? ex.usage : parseResponseUsage(log.response);
+        const isDirectHttpErr = typeof log.status === 'number' && log.status >= 400;
+        const isResolved = Boolean(ex.usage?.found || ex.isError || directU?.found || directU?.mode === 'api_error' || isDirectHttpErr);
+        const curMode = directU?.mode || ex.usage?.mode || 'empty';
+        rescueTimeline.push({
+          role: 'llm',
+          slotId,
+          rawOrderIdx,
+          rawTs: ex.hasRealLogTs ? ex.rawTs : logHasRealTs ? logTs : null,
+          hasRealLogTs: Boolean(ex.hasRealLogTs || logHasRealTs),
+          isResolved,
+          isUnresolvedOpaque: !isResolved && (curMode === 'stream_opaque' || curMode === 'empty' || curMode === 'unparsed'),
+          estTokens: ex.estTokens || 0,
+          hasMultimodal: Boolean(ex.hasMultimodal),
+          truncatedRawOnly: Boolean(ex.truncatedRawOnly),
+          format: ex.format,
+          model: ex.model,
+          streamRequested: Boolean(ex.streamRequested),
+          url: log.url,
+        });
+        continue;
+      }
+      if (store.seenSlotIds instanceof Set && store.seenSlotIds.has(slotId)) {
+        rescueTimeline.push({
+          role: 'llm',
+          slotId,
+          rawOrderIdx,
+          rawTs: logHasRealTs ? logTs : null,
+          hasRealLogTs: logHasRealTs,
+          isResolved: true,
+          isUnresolvedOpaque: false,
+          estTokens: 0,
+          hasMultimodal: false,
+          truncatedRawOnly: false,
+          format: 'unknown',
+          model: 'unknown',
+          streamRequested: false,
+          url: log.url,
+        });
+        continue;
+      }
+
+      let cePre = store.fastParseCache.get(fp);
+      if (!cePre) {
+        const resPre = classifyFetchLogEntry(log.body, log.url, ignoredModels, laneOverrides);
+        if (resPre.kind === 'ignored_media') {
+          cePre = { kind: 'ignored_media', mediaType: resPre.mediaType };
+          setLru(store.fastParseCache, fp, cePre, MAX_FAST_CACHE);
+        } else if (resPre.kind === 'llm') {
+          cePre = { kind: 'llm', req: resPre.req };
+          setLru(store.fastParseCache, fp, cePre, MAX_FAST_CACHE);
+        } else {
+          cePre = { kind: 'unrecognized' };
+        }
+      }
+
+      if (cePre.kind === 'llm' && cePre.req) {
+        const directU = parseResponseUsage(log.response);
+        const isDirectHttpErr = typeof log.status === 'number' && log.status >= 400;
+        const isResolved = Boolean(directU.found || directU.mode === 'api_error' || isDirectHttpErr);
+        const isTrunc = Boolean(cePre.req.truncatedRawOnly);
+        const hasMm =
+          isTrunc ||
+          cePre.req.segments.some((s) => s.role === 'explicit_cache' || /\[(?:inlineData|image_url|image|document):/.test(s.text));
+        rescueTimeline.push({
+          role: 'llm',
+          slotId,
+          rawOrderIdx,
+          rawTs: logHasRealTs ? logTs : null,
+          hasRealLogTs: logHasRealTs,
+          isResolved,
+          isUnresolvedOpaque:
+            !isResolved && (directU.mode === 'stream_opaque' || directU.mode === 'empty' || directU.mode === 'unparsed'),
+          estTokens: cePre.req.estTokens || 0,
+          hasMultimodal: hasMm,
+          truncatedRawOnly: isTrunc,
+          format: cePre.req.format,
+          model: cePre.req.model,
+          streamRequested: Boolean(cePre.req.streamRequested),
+          url: log.url,
+        });
+      } else {
+        const mt = cePre.kind === 'ignored_media' ? cePre.mediaType || 'other' : null;
+        if (isNonLlmSlotUsageShiftSuspect(log.response, mt)) {
+          const orphanKey = makeOrphanResponseKey(log.url, log.body, log.response, logTs);
+          if (!store.clearedOrphanKeys.has(orphanKey)) {
+            batchSuspectOrphans.push(orphanKey);
+            rescueTimeline.push({
+              role: 'orphan_candidate',
+              rawOrderIdx,
+              rawTs: logHasRealTs ? logTs : null,
+              hasRealLogTs: logHasRealTs,
+              orphanKey,
+              rescuable: isRescuableOrphanLlmResponse(log.response, mt),
+              usage: parseResponseUsage(log.response),
+            });
+          }
+        }
+      }
+    }
+
+    const rescueMatchesBySlotId = matchPipeFetchLogOrphans(rescueTimeline, {
+      rescuedOrphanKeys: store.rescuedOrphanKeys,
+      clearedOrphanKeys: store.clearedOrphanKeys,
+      isBackfill,
+      rawLogCount: logs.length,
+    });
+
     let needsHistoryRebuild = false;
 
     for (let itemIdx = 0; itemIdx < collapsed.length; itemIdx++) {
@@ -5571,7 +6057,17 @@
         recognizedCount++;
         // 이미 usage.found === true 또는 에러로 종결된 엔트리는 JSON/SSE 재파싱 0ms 스킵!
         if (existing.usage?.found || existing.isError) continue;
-        const usage = parseResponseUsage(log.response);
+        let usage = parseResponseUsage(log.response);
+        let rescuedHitForExisting = null;
+        if (
+          !usage.found &&
+          usage.mode !== 'api_error' &&
+          !(typeof log.status === 'number' && log.status >= 400) &&
+          rescueMatchesBySlotId.has(slotId)
+        ) {
+          rescuedHitForExisting = rescueMatchesBySlotId.get(slotId);
+          usage = rescuedHitForExisting.usage;
+        }
         const prevIsLikelyMain = existing.isLikelyMain;
         const prevLaneKind = existing.laneKind;
         let changed = false;
@@ -5738,6 +6234,11 @@
 
         if (usage.found) {
           existing.usage = usage;
+          if (rescuedHitForExisting) {
+            existing.usageRescued = true;
+            addBoundedSet(store.rescuedOrphanKeys, rescuedHitForExisting.orphanKey, MAX_SEEN_SLOT_IDS);
+            addBoundedSet(store.rescuedSlotIds, slotId, MAX_SEEN_SLOT_IDS);
+          }
           existing.usageSuspicious = checkUsageSuspicious(usage, existing.estTokens, existing.hasMultimodal);
           delete existing._displacedPluginBaseline;
           applyBelowMinCacheTokenDiag(existing);
@@ -5786,16 +6287,10 @@
         ignoredMediaCount++;
         const mt = cachedEntry.mediaType || 'other';
         ignoredMediaByType[mt] = (ignoredMediaByType[mt] || 0) + 1;
-        if (isNonLlmSlotUsageShiftSuspect(log.response, mt)) {
-          pipeFetchLogShiftSuspectCount++;
-        }
         continue;
       }
       if (cachedEntry.kind !== 'llm' || !cachedEntry.req) {
         unrecognizedCount++;
-        if (isNonLlmSlotUsageShiftSuspect(log.response, null)) {
-          pipeFetchLogShiftSuspectCount++;
-        }
         if (unrecognizedSamples.length < 3) {
           unrecognizedSamples.push(summarizeUnrecognizedLog(log));
         }
@@ -5808,7 +6303,18 @@
       };
       recognizedCount++;
 
-      const usage = parseResponseUsage(log.response);
+      let usage = parseResponseUsage(log.response);
+      let rescuedHitForNew = null;
+      if (
+        !usage.found &&
+        usage.mode !== 'api_error' &&
+        !(typeof log.status === 'number' && log.status >= 400) &&
+        rescueMatchesBySlotId.has(slotId)
+      ) {
+        rescuedHitForNew = rescueMatchesBySlotId.get(slotId);
+        usage = rescuedHitForNew.usage;
+      }
+      const usageRescued = Boolean(rescuedHitForNew && usage.found);
       const shouldUpgradeReqModel =
         Boolean(usage.responseModel) &&
         (!req.model ||
@@ -6269,6 +6775,7 @@
         isReroll,
         hasMultimodal,
         usageSuspicious,
+        usageRescued,
         format: req.format,
         model: req.model,
         observedModelHint: resolvedObservedModelHint,
@@ -6375,6 +6882,10 @@
         }
       }
 
+      if (usageRescued && rescuedHitForNew) {
+        addBoundedSet(store.rescuedOrphanKeys, rescuedHitForNew.orphanKey, MAX_SEEN_SLOT_IDS);
+        addBoundedSet(store.rescuedSlotIds, slotId, MAX_SEEN_SLOT_IDS);
+      }
       markSeenSlotId(store, slotId);
       needsHistoryRebuild = true;
       added++;
@@ -6382,6 +6893,17 @@
 
     if (needsHistoryRebuild) {
       rebuildSyncedHistory(store);
+    }
+
+    // 배치 내 pipeFetchLog 밀림 의심 vs 복구 건수 멱등 집계 (복구된 고아는 미해결 의심 건수에서 제외)
+    let pipeFetchLogShiftSuspectCount = 0;
+    let pipeFetchLogRescuedCount = 0;
+    for (const ok of batchSuspectOrphans) {
+      if (store.rescuedOrphanKeys.has(ok)) {
+        pipeFetchLogRescuedCount++;
+      } else {
+        pipeFetchLogShiftSuspectCount++;
+      }
     }
 
     // Clear 워터마크 자동 감쇠: 20로그 윈도우 밖으로 밀려난 과거 지문은 정리해 나중 동일 프롬프트 영구 무시 방지
@@ -6399,6 +6921,7 @@
     diag.collapsedCount = collapsed.length;
     diag.emptyBodySkippedCount = collapseStats.emptyBodySkippedCount || 0;
     diag.pipeFetchLogShiftSuspectCount = pipeFetchLogShiftSuspectCount;
+    diag.pipeFetchLogRescuedCount = pipeFetchLogRescuedCount;
     diag.recognizedCount = recognizedCount;
     diag.ignoredMediaCount = ignoredMediaCount;
     diag.ignoredMediaByType = ignoredMediaByType;
@@ -6490,9 +7013,12 @@
       ];
       if (diagnostics) {
         const shiftTxt =
-          (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+          ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
             ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-            : '';
+            : '') +
+          ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
+            ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
+            : '');
         lines.push(
           `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}`
         );
@@ -6536,9 +7062,12 @@
     ];
     if (diagnostics) {
       const shiftTxt =
-        (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+        ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
           ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-          : '';
+          : '') +
+        ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
+          ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
+          : '');
       lines.push(
         `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, 발동 ${diagnostics.hookFireCount ?? 0}회)`
       );
@@ -6569,7 +7098,7 @@
       const uTxt = t.isError
         ? `오류(HTTP ${t.status ?? '?'})`
         : t.usage?.found
-          ? `실측 ${formatPct(t.usage.hitPct)} (${formatNumber(t.usage.cachedTokens)}/${formatNumber(t.usage.promptTokens)})`
+          ? `실측 ${formatPct(t.usage.hitPct)} (${formatNumber(t.usage.cachedTokens)}/${formatNumber(t.usage.promptTokens)})${t.usageRescued ? ' [밀림 복구]' : ''}`
           : t.usage?.mode === 'stream_opaque'
             ? '스트리밍(응답 미기록)'
             : '실측 없음';
@@ -6737,9 +7266,12 @@
       ];
       if (diagnostics) {
         const shiftTxt =
-          (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+          ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
             ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-            : '';
+            : '') +
+          ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
+            ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
+            : '');
         lines.push(
           `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}`
         );
@@ -6834,9 +7366,12 @@
 
     if (diagnostics) {
       const shiftTxt =
-        (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+        ((diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
           ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
-          : '';
+          : '') +
+        ((diagnostics.pipeFetchLogRescuedCount || 0) > 0
+          ? `, pipeFetchLog 밀림 복구=${diagnostics.pipeFetchLogRescuedCount}건`
+          : '');
       lines.push(
         `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, ${diagnostics.hookFireCount ?? 0}회)`
       );
@@ -6888,7 +7423,7 @@
         ? Math.max(0, (u.promptTokens || 0) - (u.cachedTokens || 0) - (u.cacheCreationTokens || 0))
         : 0;
       const usageLine = u.found
-        ? `실측 ${formatPct(u.hitPct)} (cached ${formatNumber(u.cachedTokens)} / uncached ${formatNumber(uncachedTok)} / creation ${formatNumber(u.cacheCreationTokens || 0)} / prompt ${formatNumber(u.promptTokens)}, output ${formatNumber(u.outputTokens || 0)}${u.thoughtTokens ? `, thought ${formatNumber(u.thoughtTokens)}` : ''} · provider=${u.providerType || 'unknown'} · 최소캐시토큰=${formatNumber(minTok)})${t.usageSuspicious ? ' [의심 usage]' : ''}`
+        ? `실측 ${formatPct(u.hitPct)} (cached ${formatNumber(u.cachedTokens)} / uncached ${formatNumber(uncachedTok)} / creation ${formatNumber(u.cacheCreationTokens || 0)} / prompt ${formatNumber(u.promptTokens)}, output ${formatNumber(u.outputTokens || 0)}${u.thoughtTokens ? `, thought ${formatNumber(u.thoughtTokens)}` : ''} · provider=${u.providerType || 'unknown'} · 최소캐시토큰=${formatNumber(minTok)})${t.usageRescued ? ' [밀림 복구]' : ''}${t.usageSuspicious ? ' [의심 usage]' : ''}`
         : `미측정 (${u.mode || 'empty'} · 최소캐시토큰=${formatNumber(minTok)})`;
       const prefixLine =
         t.diff?.causeCode === 'truncated_log_measured_only'
@@ -13489,6 +14024,12 @@
     STATIC_PROMOTE_TO_SYS_MIN_TOKENS,
     computeGemini4DeadzoneDiag,
     formatStaticAnchorMessage,
+    // v0.7.10 공식 RisuAI Tauri pipeFetchLog 밀림 고아 응답 안전 복구 Pure API
+    isNonLlmSlotUsageShiftSuspect,
+    isRescuableOrphanLlmResponse,
+    isRescueFormatCompatible,
+    isRescueModelCompatible,
+    matchPipeFetchLogOrphans,
   };
   CoreAPI.__TEST_EXPORTS__ = CoreAPI;
   if (typeof module !== 'undefined' && module.exports) {
@@ -16125,6 +16666,13 @@
         .ag-banner-warn { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.1); color: #fde68a; }
         .ag-banner-danger { border-color: rgba(239,68,68,0.55); background: rgba(239,68,68,0.12); color: #fecaca; }
         .ag-banner-safe { border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.08); color: #bbf7d0; }
+        .ag-watch-bar {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+          padding: 7px 11px; border-radius: 9px;
+          background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.32);
+          font-size: 11.5px; color: #bae6fd;
+        }
+        .ag-watch-bar-note { font-size: 11px; color: #94a3b8; }
         .ag-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
         @media (max-width: 640px) { .ag-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
         .ag-card {
@@ -16275,7 +16823,8 @@
       document.head.appendChild(style);
     }
 
-    function renderSparklineHtml(turns) {
+    function renderSparklineHtml(turns, opts) {
+      const prefixOnly = Boolean(opts?.prefixOnly);
       const recent = (turns || [])
         .filter((t) => !t.isError)
         .slice(0, 10)
@@ -16283,16 +16832,18 @@
       if (recent.length < 2) return '';
       const bars = recent
         .map((t) => {
-          const val = t.usage?.found ? t.usage.hitPct ?? 0 : t.diff?.comparable ? t.diff.prefixMatchPct ?? 100 : 100;
+          const useMeasured = !prefixOnly && Boolean(t.usage?.found);
+          const val = useMeasured ? t.usage.hitPct ?? 0 : t.diff?.comparable ? t.diff.prefixMatchPct ?? 100 : 100;
           const h = Math.max(12, Math.min(100, Math.round(val)));
           const color = val >= 70 ? '#22c55e' : val >= 30 ? '#f59e0b' : '#ef4444';
-          const tip = `${formatTimeLocal(t.ts)} · ${t.usage?.found ? '실측' : '프리픽스'} ${formatPct(val)}`;
+          const tip = `${formatTimeLocal(t.ts)} · ${useMeasured ? '실측' : '프리픽스'} ${formatPct(val)}`;
           return `<div class="ag-spark-col" title="${escapeHtml(tip)}"><div class="ag-spark-bar" style="height:${h}%;background:${color};"></div></div>`;
         })
         .join('');
+      const sparkLabel = prefixOnly ? `최근 ${recent.length}턴 추이 (프리픽스 일치율)` : `최근 ${recent.length}턴 추이`;
       return `
         <div style="display:flex;align-items:center;gap:10px;">
-          <span style="font-size:11px;color:#94a3b8;white-space:nowrap;">최근 ${recent.length}턴 추이</span>
+          <span style="font-size:11px;color:#94a3b8;white-space:nowrap;">${escapeHtml(sparkLabel)}</span>
           <div class="ag-spark-wrap" style="flex:1;">${bars}</div>
         </div>`;
     }
@@ -16496,17 +17047,31 @@
             ${escapeHtml(st.deadzoneDiag.summary)}
           </div>`;
       }
+      const isPrefixWatchMode =
+        activeLaneId === 'main' &&
+        Boolean(st.hasOpaqueStream) &&
+        st.measuredHitPct == null &&
+        (st.chatMeasuredCount || 0) === 0;
       if (st.hasOpaqueStream) {
         const shiftSuspectCount = Number(store.diagnostics?.pipeFetchLogShiftSuspectCount) || 0;
-        const shiftNote =
-          shiftSuspectCount > 0
-            ? ` (비채팅·빈 바디 슬롯으로 응답이 밀린 흔적 ${shiftSuspectCount}건 감지)`
-            : '';
+        const shiftRescuedCount = Number(store.diagnostics?.pipeFetchLogRescuedCount) || 0;
+        const shiftNotes = [];
+        if (shiftSuspectCount > 0) {
+          shiftNotes.push(`비채팅·빈 바디 슬롯으로 응답이 밀린 흔적 ${shiftSuspectCount}건 감지`);
+        }
+        if (shiftRescuedCount > 0) {
+          shiftNotes.push(`밀림 응답 ${shiftRescuedCount}건 자동 복구`);
+        }
+        const shiftNote = shiftNotes.length > 0 ? ` (${shiftNotes.join(' · ')})` : '';
+        const opaqueBannerCls = isPrefixWatchMode ? '' : ' ag-banner-warn';
+        const opaqueBannerTitle = isPrefixWatchMode
+          ? '프리픽스 감시 모드 (서버 응답 미기록 환경):'
+          : '일부 턴 스트리밍 응답 미기록 감지:';
         bannersHtml += `
-          <div class="ag-banner ag-banner-warn">
-            <strong>스트리밍 응답 미기록 환경 감지:</strong>
-            공식 RisuAI Node 로컬리스·웹리스에서 서드파티 프로바이더(<code>nativeFetch</code>)를 쓰거나, Tauri 스트리밍 중 부가 요청으로 <code>pipeFetchLog</code> 인덱스가 밀리면 응답이 <code>Streamed Fetch</code>로 남아 실측 수치가 비어 보일 수 있습니다${escapeHtml(shiftNote)} (<b>프리픽스 파손 추적</b>은 정상 동작).
-            서버 실측 <code>cached_tokens</code> 확인이 필요하면 비스트리밍 경로로 2~3턴만 테스트해 주세요.
+          <div class="ag-banner${opaqueBannerCls}">
+            <strong>${opaqueBannerTitle}</strong>
+            공식 RisuAI Node 로컬리스·웹리스에서 서드파티 프로바이더(<code>nativeFetch</code>)를 쓰면 스트리밍을 꺼도 본체가 응답을 <code>Streamed Fetch</code>로 남겨 서버 실측 <code>cached_tokens</code>가 비어 있으며, Tauri에서는 부가 요청으로 <code>pipeFetchLog</code> 인덱스가 밀릴 수 있습니다${escapeHtml(shiftNote)}.
+            현재 환경에서도 <b>프리픽스 파손 추적</b>과 <b>캐시 보정</b>은 정상 동작하며, 서버 실측 확인이 필요하면 PocketRisu 또는 RisuAI 내장 프로바이더 비스트리밍 경로에서 확인해 주세요.
           </div>`;
       }
       const latestActivePluginTurn = isPluginSubLaneView
@@ -16583,6 +17148,115 @@
             ? Math.round((cardNetSavedUsd / cardUncachedUsd) * 100)
             : 0;
 
+        let prefixWatchCardsHtml = '';
+        if (isPrefixWatchMode) {
+          const mainPool = (store.mainHistory || []).filter((h) => h && !h.isError && h.isLikelyMain);
+          const hasScopedKey = Boolean(lastKnownChatKey && lastKnownChatKey !== 'default');
+          const scopedMainPool = hasScopedKey ? mainPool.filter((h) => h.chatKey === lastKnownChatKey) : mainPool;
+          const latestWatchTurn = (scopedMainPool.length > 0 ? scopedMainPool : mainPool)[0] || null;
+          const ld = latestWatchTurn?.diff || null;
+
+          const isBenignWatch = BENIGN_PREFIX_CODES.has(ld?.causeCode);
+          const pfValText = st.lastPrefixPct != null ? formatPct(st.lastPrefixPct) : '기준 턴';
+          const pfValColor =
+            st.lastPrefixPct != null
+              ? st.lastPrefixPct >= 95 || ld?.afterBreakpoint
+                ? '#86efac'
+                : st.lastPrefixPct < config.prefixWarnPct && !isBenignWatch
+                  ? '#fca5a5'
+                  : '#7dd3fc'
+              : '#cbd5e1';
+
+          let keptValText = '-';
+          let keptSubText = '로컬 프롬프트 추정치 · 서버 실측 아님';
+          if (ld?.comparable && typeof ld.samePrefixEstTokens === 'number') {
+            keptValText = `~${formatNumber(ld.samePrefixEstTokens)} tok`;
+            keptSubText = `전체 ~${formatNumber(latestWatchTurn?.estTokens || 0)} tok 중 일치 · 추정치`;
+          } else if (ld?.causeCode === 'baseline') {
+            keptValText = `기준 ~${formatNumber(latestWatchTurn?.estTokens || 0)} tok`;
+            keptSubText = '첫 기준 턴 · 다음 턴부터 비교';
+          } else if (ld?.causeCode === 'stateful_chain') {
+            keptValText = '상태 체인';
+            keptSubText = '서버 상태 체인 유지 · 추정치';
+          } else if (ld?.causeCode === 'truncated_log_measured_only') {
+            keptValText = '비교 불가';
+            keptSubText = '2MB 로그 절단 · 비교 생략';
+          } else if (latestWatchTurn) {
+            keptValText = `~${formatNumber(latestWatchTurn.estTokens || 0)} tok`;
+            keptSubText = '로컬 프롬프트 기준 · 추정치';
+          }
+
+          let breakValText = '대기 (기준 턴)';
+          let breakValColor = '#cbd5e1';
+          let breakSubText = '다음 턴부터 파손 지점 추적';
+          if (ld?.comparable) {
+            if (ld.afterBreakpoint) {
+              breakValText = 'BP 뒤 변경';
+              breakValColor = '#86efac';
+              breakSubText = `캐시 핀(#${(latestWatchTurn?.lastBpIdx ?? 0) + 1}) 앞 100% 보호`;
+            } else if (!ld.firstDiff) {
+              breakValText = '파손 없음';
+              breakValColor = '#86efac';
+              breakSubText = '직전 턴 앞부분 100% 유지';
+            } else {
+              const fd = ld.firstDiff;
+              breakValText = `#${fd.segIndex + 1} (${fd.role})`;
+              breakValColor = (ld.prefixMatchPct ?? 100) < config.prefixWarnPct && !isBenignWatch ? '#fca5a5' : '#fde68a';
+              breakSubText = ld.culpritLorebook
+                ? `로어북: ${ld.culpritLorebook}`
+                : sanitizeCauseLabelForSafeReport(ld);
+            }
+            if (st.deadzoneDiag?.detected) {
+              breakSubText = `${breakSubText} · 데드존 주의`;
+            }
+          }
+
+          const watchModelCtx = resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints);
+          const watchElig = evaluateAssistEligibility(assistConfig, lastKnownChatKey, watchModelCtx);
+          const watchTel = getScopedAssistTelemetry(lastKnownChatKey);
+          let assistValText = '보정 OFF';
+          let assistValColor = '#94a3b8';
+          let assistSubText = '[캐시 보정] 탭에서 Gemini 보정 가능';
+          if (assistConfig.enabled && watchElig.active) {
+            assistValText = '보정 활성';
+            assistValColor = '#86efac';
+            assistSubText =
+              watchTel?.status === 'applied' ? '최근 턴 보정 적용됨 · 프리픽스 보호' : '현재 방 보정 적용 대기';
+          } else if (assistConfig.enabled) {
+            assistValText = '대기';
+            assistValColor = '#fde68a';
+            assistSubText = watchElig.label || '현재 방 적용 대상 외';
+          }
+
+          prefixWatchCardsHtml = `
+            <div class="ag-watch-bar" id="ag-prefix-watch-bar">
+              <span><strong>프리픽스 감시 모드 · 서버 실측 미기록</strong></span>
+              <span class="ag-watch-bar-note">로컬 프롬프트 비교 기준 (서버 cached_tokens 실측과 별도)</span>
+            </div>
+            <div class="ag-cards">
+              <div class="ag-card">
+                <div class="ag-card-label">프리픽스 일치율 (로컬 비교)</div>
+                <div class="ag-card-val" style="color:${pfValColor};">${escapeHtml(pfValText)}</div>
+                <div class="ag-card-sub">기준 ${config.prefixWarnPct}% 미만 경보 · 서버 실측 아님</div>
+              </div>
+              <div class="ag-card">
+                <div class="ag-card-label">유지 프리픽스 (추정)</div>
+                <div class="ag-card-val">${escapeHtml(keptValText)}</div>
+                <div class="ag-card-sub">${escapeHtml(keptSubText)}</div>
+              </div>
+              <div class="ag-card">
+                <div class="ag-card-label">최근 분기 지점</div>
+                <div class="ag-card-val" style="color:${breakValColor};">${escapeHtml(breakValText)}</div>
+                <div class="ag-card-sub">${escapeHtml(breakSubText)}</div>
+              </div>
+              <div class="ag-card">
+                <div class="ag-card-label">캐시 보정 상태</div>
+                <div class="ag-card-val" style="color:${assistValColor};">${escapeHtml(assistValText)}</div>
+                <div class="ag-card-sub">${escapeHtml(assistSubText)}</div>
+              </div>
+            </div>`;
+        }
+
         const cardsHtml = isPluginSummaryView
           ? `
             <div class="ag-cards">
@@ -16608,7 +17282,9 @@
                 ${pHasWriteExtra ? `<div class="ag-card-sub">${pShowNet ? `총할인 ${formatUsd(pSavedUsd)} · 쓰기 +${formatUsd(pWriteExtraUsd)}` : `순절감 ${formatUsd(pNetSavedUsd)} · 쓰기 +${formatUsd(pWriteExtraUsd)}`}</div>` : ''}
               </div>
             </div>`
-          : `
+          : isPrefixWatchMode
+            ? prefixWatchCardsHtml
+            : `
             <div class="ag-cards">
               <div class="ag-card">
                 <div class="ag-card-label">최근 실측 캐시 적중률</div>
@@ -16682,7 +17358,7 @@
             </div>`;
           tabBodyHtml = `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${hintBanners}${minTokBanner}${summaryTableHtml}`;
         } else {
-          const sparkHtml = renderSparklineHtml(visibleLogs);
+          const sparkHtml = renderSparklineHtml(visibleLogs, { prefixOnly: isPrefixWatchMode });
           const diag = store.diagnostics || {};
           const mediaNote =
             (diag.ignoredMediaCount || 0) > 0 ? ` · 비채팅 제외: ${diag.ignoredMediaCount}건` : '';
@@ -16728,6 +17404,9 @@
               `미인식: ${diag.unrecognizedCount ?? 0}건`,
               ...((diag.pipeFetchLogShiftSuspectCount || 0) > 0
                 ? [`pipeFetchLog 밀림 의심: ${diag.pipeFetchLogShiftSuspectCount}건`]
+                : []),
+              ...((diag.pipeFetchLogRescuedCount || 0) > 0
+                ? [`pipeFetchLog 밀림 복구: ${diag.pipeFetchLogRescuedCount}건`]
                 : []),
               `훅: ${diag.hookStatus || '-'}${diag.hookMode ? `(${diag.hookMode})` : ''} ${diag.hookFireCount ?? 0}회`,
             ];
@@ -16828,6 +17507,9 @@
                 const rerollTag = item.isReroll ? `<span class="ag-badge ag-badge-info">리롤</span>` : '';
                 const repairedTag =
                   item.bodyTruncated === 'repaired' ? `<span class="ag-badge ag-badge-dim">2MB 복구</span>` : '';
+                const rescuedTag = item.usageRescued
+                  ? `<span class="ag-badge ag-badge-info" title="RisuAI Tauri pipeFetchLog 인덱스 밀림으로 비채팅·빈 바디 슬롯에 기록된 서버 실측 usage를 안전 가드 검증 후 복구했습니다.">밀림 복구</span>`
+                  : '';
                 const isIgnored = config.ignoredModels.includes(item.model);
                 const modelInMainWarn = !isIgnored && activeMainModels.has(item.model);
                 const targetRole = item.laneKind === 'main' ? 'plugin' : 'main';
@@ -16960,6 +17642,7 @@
                       </div>
                       <div class="ag-badges">
                         ${usageBadge}
+                        ${rescuedTag}
                         ${pfBadge}
                         <span style="color:#64748b;font-size:11px;">${isExpanded ? '▲' : '▼'}</span>
                       </div>
