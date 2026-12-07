@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.7.8` | 오프라인 KV 캐시 감시관 + 화이트리스트 2중 메인 채팅 판별(보정 ON `beforeRequest` 경량 지문 + 보정 OFF 무권한 `chatObj.message` 교차 대조)·Gemini 4 2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·외부 LTM(AC2 등) 대량 요약 컷 이중 절삭/상한 오염 방지·보정 전환 첫 턴 빨간 오경보 억제(비-Gemini 포함)·Anthropic 쓰기 추가금 순절감/할인율 회계 일치·브래킷 IPv6 정식 문법 검증·Safari/Firefox `getFetchLogs` URL 오류 배너 감지 및 PocketRisu `v1.18.0+` 안내 정정·`xcustom`/장시간 비스트리밍 안정화·미등록 멀티턴 OOC 보조 모델 자동 분리·Vercel AI Gateway 등 OpenAI 호환 하이브리드 Usage 파싱·프라이버시 전 경로 강화 및 범용 장기기억(LTM) 호환 엔진 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.7.9` | 오프라인 KV 캐시 감시관 + 화이트리스트 2중 메인 채팅 판별(후행 프롬프트 세그먼트 최대 160개 역순 탐색·CoT/HTML 선행 제거)·PocketRisu 2MB 로그 절단 2단계 자동 복구(PDF `inlineData` 안정 해시 및 구조 절단 실측 전용 폴백)·Gemini 4 2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망(연속 프리픽스 순서 보존·진동 자동 롤백)·외부 LTM(AC2 등) 대량 요약 컷 이중 절삭/상한 오염 방지·Anthropic 쓰기 추가금 순절감/할인율 회계 일치·`non-json` 7종 및 `pipeFetchLog` 밀림 진단·OpenAI Responses API/Vercel AI Gateway 하이브리드 Usage 파싱·프라이버시 전 경로 마스킹(4,096자 시크릿·정식 RFC IPv6) 및 범용 장기기억(LTM) 호환 엔진 |
 
 ---
 
@@ -23,11 +23,12 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 - **100% 로컬 오프라인 분석**: 외부 네트워크 통신(`fetch` / `nativeFetch` / `risuFetch`) `0`회, `db` 권한(`getDatabase`) `0`회.
 - **최소 권한 설계**:
   - `fetchLogs` (1회): 호스트가 API 키·헤더·쿼리를 제거한 요청/응답 로그만 열람.
-  - `mainDom` (선택, 1회): 플로팅 안쨩 위젯을 켠 경우에만 메인 화면에 위젯 마운트.
+  - `mainDom` (선택, 1회): 플로팅 안쨩 위젯(`show_floating` 기본 `on`)을 켠 경우에만 메인 화면에 위젯 마운트. 권한을 거부하면 자동으로 `show_floating = off`로 영구 저장해 반복 팝업을 막습니다(대시보드 `[설정]`에서 다시 켤 수 있음).
   - `replacer` (선택, 기본 OFF): `[캐시 보정]` 탭에서 Gemini 암시적 캐싱 보조를 켠 경우에만 `beforeRequest` 훅 동적 등록.
 - **메인 채팅 vs 플러그인 레인 분리 감시 (화이트리스트 2중 판별)**:
-  - 보정 ON 시 `beforeRequest(type='model')` 경량 해시 지문 대조, 보정 OFF 순수 감시 모드에서도 무권한 `chatObj.message`의 최근 실제 대사 조각을 스트리밍 역순 교차 대조해 Squash·프리셋 전면 교체·진짜 메인 모델 전환 오탐 0%를 유지하면서 미등록 멀티턴 OOC 보조 챗 및 백그라운드 에이전트를 자동으로 플러그인 레인에 분리합니다.
-  - Gemini, Anthropic, OpenAI, DeepSeek, OpenRouter의 JSON 및 SSE 실측 캐시 적중률과 프리픽스 Diff, 범인 로어북 자동 특정, 모델 단가 기반 절감액 추정.
+  - 보정 ON 시 `beforeRequest(type='model')` 경량 해시 지문 대조, 보정 OFF 순수 감시 모드에서도 무권한 `chatObj.message`의 최근 실제 대사 조각을 뒤에서부터 최대 `160`세그먼트 역순 교차 대조(`<Thoughts>`·`<thinking>`·`<style>`·HTML 주석 선행 제거)해 후행 프롬프트 세그먼트가 `30~60`개 붙는 프리셋(리제·사람인가 등)·Squash·프리셋 전면 교체·진짜 메인 모델 전환 오탐 0%를 유지하면서 미등록 멀티턴 OOC 보조 챗 및 백그라운드 에이전트를 자동으로 플러그인 레인에 분리합니다.
+  - Gemini, Anthropic, OpenAI(Chat Completions & Responses API), DeepSeek, OpenRouter, Vercel AI Gateway의 JSON 및 SSE 실측 캐시 적중률과 프리픽스 Diff, 범인 로어북 자동 특정, 이번 챗 실측/비캐시 지출 비교 및 Anthropic 쓰기 추가금 순절감·할인율 회계 산출.
+  - **PocketRisu 2MB 로그 절단 자동 복구 (`v0.7.9`)**: PDF 변환(`inlineData`) 등으로 요청 본문이 2MB를 넘어 PocketRisu 본체에서 `...[N KB omitted]...`로 잘린 로그도 1단계 JSON 복구 + 앞·뒤 256자 불변 해시로 정상 감시하며, 복수 PDF·중간 구조 절단 케이스에서도 `response` 기반 서버 실측 적중률·절감액·TTL을 거짓 파손 경보 없이 정상 수집합니다.
 - **옵트인 Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
   - 동적 로어북 턴-앵커 승격(M1), Depth·장기기억 꼬리 재배치 및 대형 LTM 스마트 프리픽스+델타 분할(M2), 시스템 선두 미세변동 동결(M3, 실험), 올인원 청크 단위 슬라이딩 윈도우(M4 · `15~30%` · 자동 감지 및 수동 상한 `8,000~2,000,000 tok` · `assistant` 고아 정렬 · `cachePoint` 승계 · LTM 요약 컷 이중 절삭 자동 회피).
   - M1/M2 정적 꼬리·Depth 카드 1회 앞단 고정 앵커링으로 Gemini 4 `2,049` 토큰 데드존 자동 억제.
@@ -43,15 +44,18 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 - **프롬프트 캐싱 공통 전제 조건**: 단일 API 키·단일 프로젝트 기준, Gemini 4 암시적 캐시는 약 3~5분 TTL 내에 이어서 전송해야 유지되며, `2,049` 토큰 데드존 구조상 `15,000 tok` 이상 중장문 구간에서 80~96%대 절감 효과가 나타납니다.
 - **GitHub Copilot 경유 · 우회 프록시 주의**: GitHub Copilot을 통해 Gemini를 서빙받는 환경은 번역 계층·샤딩 구조 때문에 암시적 캐시 적중이 보장되지 않습니다. 또한 래퍼·스트리밍 응답에서 `cached_tokens` 필드가 생략되거나 `0`으로 반환되는 경우가 많아, 실제 첫 토큰 응답 속도(TTFT)가 빨라졌더라도 안쨩 대시보드에는 `0%`로 표기될 수 있습니다. 구독 과금 구조상 토큰 비용 절감보다는 TTFT·TPM 완화 목적에 가깝습니다.
 - **멀티키 라운드로빈 프록시 및 서버 변동성**: 여러 API 키·프로젝트를 턴마다 순환하는 프록시는 캐시가 계정·프로젝트 단위로 격리되어 적중이 어렵습니다. Vertex AI `global` 엔드포인트에서도 간헐적 샤드 분산으로 단발 `0%`가 발생할 수 있습니다.
-- **동적 꼬리 `role: 'user'` 배치**: 동적 LTM·Depth 블록은 Gemini `systemInstruction` 호이스팅을 막기 위해 마지막 `role: 'user'` 꼬리로 배치됩니다.
+- **타 프로바이더·프록시 자동 캐싱 기능 중복 OFF**: 사용 중인 다른 프로바이더나 프록시 플러그인에 내장된 '자동 캐싱 보조' 기능이 켜져 있으면 프롬프트가 이중 재배치되어 오히려 캐시가 깨질 수 있으므로 한쪽만 활성화하세요.
+- **동적 꼬리 `role: 'user'` 배치 트레이드오프**: 동적 LTM·Depth 블록은 Gemini `systemInstruction` 호이스팅을 막기 위해 마지막 `role: 'user'` 꼬리로 배치됩니다. 카드·프롬프트 원작자 배치 대비 미세한 뉘앙스 변화나 유저 발화 경계 혼동·래퍼 에코가 발생할 수 있습니다.
 - **`LTM 전략` 선택**: 기본값 `auto`는 기준선 앞부분을 고정하고 신규 항목만 꼬리로 보냅니다. 기존 항목을 제자리에서 덮어쓰는 LTM 플러그인을 쓰는 경우 `tail` 전략이 더 안정적입니다.
-- **보정 범위 외 영역**: `bodyIntercepter` 단계에서 프롬프트를 변형하는 플러그인이나 매 턴 PDF 파일을 교체 첨부하는 `ac2-pdf` 모드는 `beforeRequest` 이후 단계이므로 구조상 캐시 보정 범위 밖입니다.
+- **웹리스 · Node 로컬리스 `Streamed Fetch` 및 Tauri `pipeFetchLog` 주의**: 공식 RisuAI의 Node 로컬리스·웹리스에서 서드파티 프로바이더가 `nativeFetch`로 요청하면 본체 제약상 스트리밍 여부와 무관하게 응답이 `Streamed Fetch`로 고정되어 실측 수치가 비어 보일 수 있으며, Tauri 앱에서도 응답 대기 중 부가 요청이 끼어들면 `pipeFetchLog` 인덱스 밀림으로 미기록될 수 있습니다. 이 경우에도 프리픽스 파손 추적(일치율·Diff)은 정상 작동하며, 실측 확인 시 비스트리밍 경로로 2~3턴 테스트해 주세요.
+- **공식 RisuAI `getFetchLogs` 비표준 URL 버그 주의**: 이름에 대괄호나 공백이 들어간 플러그인 프로바이더 호출이 로그에 남으면 공식 RisuAI 본체의 `new URL(log.url)` 예외로 조회가 막힐 수 있습니다(페이지 1회 새로고침 또는 자체 프리셋으로 우회 가능, PocketRisu `v1.18.0+` 정상 동작).
+- **보정 범위 외 영역**: `bodyIntercepter` 단계에서 프롬프트를 변형하는 플러그인이나 매 턴 PDF 파일을 교체 첨부하는 PDF 변환·`ac2-pdf` 모드는 `beforeRequest` 이후 단계이므로 구조상 캐시 보정 범위 밖입니다(PDF 변환 사용 시 `[캐시 보정]`은 OFF로 두고 순수 캐시 감시 모드로 사용해 주세요).
 
 ---
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`165/165 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`180/180 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs

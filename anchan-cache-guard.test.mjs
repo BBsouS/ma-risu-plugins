@@ -1902,8 +1902,8 @@ test('T39: collectionMode main_only skips plugin lanes cleanly while counting sk
 
 // T40. v0.7.1 메타데이터·권한·다중 웨이브·UI 계약 정적 검증
 test('T40: v0.7.1 metadata, monitor_scope arg, opt-in replacer gate, input handler contract, multi-wave timers, and UI contracts', () => {
-  assert.ok(rawSource.includes('//@version 0.7.8'));
-  const verEnd = rawSource.indexOf('//@version 0.7.8') + '//@version 0.7.8'.length;
+  assert.ok(rawSource.includes('//@version 0.7.9'));
+  const verEnd = rawSource.indexOf('//@version 0.7.9') + '//@version 0.7.9'.length;
   assert.ok(Buffer.byteLength(rawSource.slice(0, verEnd), 'utf8') <= 500, '//@version header must stay within 500 UTF-8 bytes');
   const updateUrlLine = '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js';
   assert.ok(rawSource.includes(updateUrlLine), '//@update-url header must be present');
@@ -3331,7 +3331,7 @@ function createMockRuntimeHarness(opts = {}) {
     ...(opts.initialArgs || {}),
   };
   const setArgCalls = [];
-  const localMap = new Map();
+  const localMap = new Map(Object.entries(opts.initialLocalStorage || {}));
   let currentFetchLogs = opts.fetchLogs || [];
   let fetchLogsError = opts.fetchLogsError || null;
   let unloadCallback = null;
@@ -3362,6 +3362,9 @@ function createMockRuntimeHarness(opts = {}) {
         ipcLog.push({ node, method: 'setStyleAttribute', args: [s] });
       },
       async setStyle(k, v) {
+        if (/[A-Z]/.test(String(k || ''))) {
+          throw new Error(`SafeElement.setStyle requires kebab-case CSS property, got camelCase: ${k}`);
+        }
         ipcLog.push({ node, method: 'setStyle', args: [k, v] });
         if (failNextSetStyleKey && k === failNextSetStyleKey) {
           failNextSetStyleKey = null;
@@ -3427,6 +3430,8 @@ function createMockRuntimeHarness(opts = {}) {
   const rootBody = makeMockNode('body');
   const rootListeners = new Map();
   let rootListenerSeq = 1;
+  const rootAddListenerGates = [];
+  let delayNextRootAddListenerCalls = 0;
   const rootDoc = {
     async createElement(tag) {
       if (delayNextCreateElementCalls > 0) {
@@ -3443,6 +3448,10 @@ function createMockRuntimeHarness(opts = {}) {
       return null;
     },
     async addEventListener(type, fn) {
+      if (delayNextRootAddListenerCalls > 0) {
+        delayNextRootAddListenerCalls--;
+        await new Promise((resolve) => rootAddListenerGates.push(resolve));
+      }
       const id = `rl_${rootListenerSeq++}`;
       rootListeners.set(id, { type, fn });
       return id;
@@ -3565,6 +3574,8 @@ function createMockRuntimeHarness(opts = {}) {
   let returnUndefinedOnAddReplacerFlag = Boolean(opts.returnUndefinedOnAddReplacer);
   let denyReplacerPermissionFlag = Boolean(opts.denyReplacerPermission);
   let failPluginStorageSetReturnFalseFlag = Boolean(opts.failPluginStorageSetReturnFalse);
+  let failPluginStorageSetThrowFlag = Boolean(opts.failPluginStorageSetThrow);
+  let addRisuReplacerThrowCount = Number(opts.addRisuReplacerThrowCount || 0);
   let dbCalls = 0;
 
   const Risuai = {
@@ -3574,6 +3585,7 @@ function createMockRuntimeHarness(opts = {}) {
         return pluginStorageMap.has(k) ? pluginStorageMap.get(k) : null;
       },
       async setItem(k, v) {
+        if (failPluginStorageSetThrowFlag) throw new Error('pluginStorage write failed');
         if (failPluginStorageSetReturnFalseFlag) return false;
         pluginStorageMap.set(k, v);
       },
@@ -3664,6 +3676,10 @@ function createMockRuntimeHarness(opts = {}) {
     async addRisuReplacer(type, fn) {
       replacerEvents.push({ op: 'add', type });
       containerEvents.push(`addReplacer:${type}`);
+      if (addRisuReplacerThrowCount > 0) {
+        addRisuReplacerThrowCount--;
+        throw new Error('Injected addRisuReplacer failure');
+      }
       if (denyAddReplacerFlag) return false;
       if (returnUndefinedOnAddReplacerFlag) {
         if (denyReplacerPermissionFlag) return undefined;
@@ -3686,11 +3702,14 @@ function createMockRuntimeHarness(opts = {}) {
       if (type === 'beforeRequest') beforeRequestSet.delete(fn);
     },
     async getFetchLogs() {
+      if (opts.trackPermCalls) containerEvents.push('getFetchLogs');
       if (fetchLogsError) throw fetchLogsError;
       return currentFetchLogs;
     },
     async getRootDocument() {
+      if (opts.trackPermCalls) containerEvents.push('getRootDocument');
       if (opts.failGetRootDocument) throw new Error('mainDom permission denied');
+      if (opts.returnNullGetRootDocument) return null;
       return rootDoc;
     },
     async registerButton(meta, cb) {
@@ -3894,11 +3913,24 @@ function createMockRuntimeHarness(opts = {}) {
     },
     pluginStorageMap,
     safeLocalMap,
+    localMap,
     permRequests,
     permGates,
     removeReplacerGates,
+    rootAddListenerGates,
+    setDelayNextRootAddListenerCalls(n) {
+      delayNextRootAddListenerCalls = Number(n) || 0;
+    },
+    async triggerRootEvent(type, ev = {}) {
+      for (const l of [...rootListeners.values()]) {
+        if (l.type === type) await l.fn(ev);
+      }
+    },
     setDelayNextRemoveReplacerCalls(n) {
       delayNextRemoveReplacerCalls = Number(n) || 0;
+    },
+    setAddRisuReplacerThrowCount(n) {
+      addRisuReplacerThrowCount = Number(n) || 0;
     },
     setDenyAddReplacer(v) {
       denyAddReplacerFlag = Boolean(v);
@@ -3911,6 +3943,9 @@ function createMockRuntimeHarness(opts = {}) {
     },
     setFailPluginStorageSetReturnFalse(v) {
       failPluginStorageSetReturnFalseFlag = Boolean(v);
+    },
+    setFailPluginStorageSetThrow(v) {
+      failPluginStorageSetThrowFlag = Boolean(v);
     },
     replacerEvents,
     containerEvents,
@@ -4075,7 +4110,7 @@ await asyncTest('T59: Async single-flight serialization & mid-flight 2-beat puls
   const avatar = h.getNode(['x-anchan-avatar', '1']);
   const bubble = h.getNode(['x-anchan-bubble', '1']);
   assert.equal(bubble.styles.display, 'block', 'TTL alarm bubble must appear at 40s remaining');
-  assert.equal(avatar.styles.borderColor, '#fbbf24', 'Beat 1 amber pulse peak must be applied immediately');
+  assert.equal(avatar.styles['border-color'], '#fbbf24', 'Beat 1 amber pulse peak must be applied immediately');
 
   // Delay next setStyle calls to test single-flight serialization + mid-flight red warn cancellation of amber pulse
   h.setDelayNextStyleCalls(2);
@@ -4106,15 +4141,15 @@ await asyncTest('T59: Async single-flight serialization & mid-flight 2-beat puls
     await h.flushMicrotasks(12);
   }
   await h.advanceTime(1200);
-  assert.equal(avatar.styles.borderColor, '#ef4444', 'Red warn must preempt and keep red ring without stale amber overwrite');
-  assert.equal(bubble.styles.borderColor, 'rgba(248,113,113,0.62)', 'Red warn bubble border must preempt amber');
+  assert.equal(avatar.styles['border-color'], '#ef4444', 'Red warn must preempt and keep red ring without stale amber overwrite');
+  assert.equal(bubble.styles['border-color'], 'rgba(248,113,113,0.62)', 'Red warn bubble border must preempt amber');
 
   // Part 2: Mid-flight unload during active amber pulse -> 0 post-unload IPC calls
   const h2 = createMockRuntimeHarness({ startNow: t0 + 260000, fetchLogs: [healthyAnth] });
   await h2.bootSettle();
   await h2.triggerScanViaOutputHook();
   const av2 = h2.getNode(['x-anchan-avatar', '1']);
-  assert.equal(av2.styles.borderColor, '#fbbf24');
+  assert.equal(av2.styles['border-color'], '#fbbf24');
 
   h2.setDelayNextStyleCalls(1);
   await h2.advanceTime(350);
@@ -4134,21 +4169,21 @@ await asyncTest('T59: Async single-flight serialization & mid-flight 2-beat puls
   await h3.bootSettle();
   await h3.triggerScanViaOutputHook();
   const av3 = h3.getNode(['x-anchan-avatar', '1']);
-  assert.equal(av3.styles.borderColor, '#fbbf24');
-  // Advance past t1 (+350ms), then delay Beat 2's borderColor at +700ms
+  assert.equal(av3.styles['border-color'], '#fbbf24');
+  // Advance past t1 (+350ms), then delay Beat 2's border-color at +700ms
   await h3.advanceTime(400);
   h3.setDelayNextStyleCalls(1);
-  await h3.advanceTime(350); // t2 fires at +700ms and suspends on borderColor '#fbbf24'
-  assert.equal(h3.styleGates.length, 1, 'Beat 2 borderColor should be suspended');
+  await h3.advanceTime(350); // t2 fires at +700ms and suspends on border-color '#fbbf24'
+  assert.equal(h3.styleGates.length, 1, 'Beat 2 border-color should be suspended');
   await h3.advanceTime(400); // t3 fires at +1050ms, sets ttlPulseActive=false, increments ttlPulseEpoch, settles to '#f59e0b'
-  assert.equal(av3.styles.borderColor, '#f59e0b', 't3 must settle borderColor to steady #f59e0b');
-  // Now release stale Beat 2 -> must NOT apply Beat 2 glow boxShadow and must recover steady #f59e0b!
+  assert.equal(av3.styles['border-color'], '#f59e0b', 't3 must settle border-color to steady #f59e0b');
+  // Now release stale Beat 2 -> must NOT apply Beat 2 glow box-shadow and must recover steady #f59e0b!
   while (h3.styleGates.length > 0) {
     h3.styleGates.shift()();
     await h3.flushMicrotasks(40);
   }
-  assert.equal(av3.styles.borderColor, '#f59e0b', 'Stale Beat 2 must not leave ring at #fbbf24 after t3 settle');
-  assert.equal(av3.styles.boxShadow, '0 6px 18px rgba(0,0,0,0.45)', 'Stale Beat 2 must not overwrite settled shadow');
+  assert.equal(av3.styles['border-color'], '#f59e0b', 'Stale Beat 2 must not leave ring at #fbbf24 after t3 settle');
+  assert.equal(av3.styles['box-shadow'], '0 6px 18px rgba(0,0,0,0.45)', 'Stale Beat 2 must not overwrite settled shadow');
   await h3.triggerUnload();
 
   // Part 4: Fast OFF -> ON toggle while mountFloatingWidget is mid-flight -> recovers cleanly with 1 root, 0 leaked listeners, 0 false mainDomDeniedNotice
@@ -11085,7 +11120,7 @@ await asyncTest('T139: v0.7.2 custom proxy/plugin aliases, observedModelHint sta
 
 // T140. [v0.7.2] 초대형 Split-Chat 상시 로어북(>1,400 tok) + 후위 assistant 벽 + post system 정적 앵커 승격 & PLUGIN_VERSION/진단 요약 검증
 test('T140: v0.7.2 giant Split-Chat constant lorebook (>1,400 tok) + post wall promotes cleanly under 2,049 deadzone, and PLUGIN_VERSION/export diag match', () => {
-  assert.equal(core.PLUGIN_VERSION, '0.7.8', 'PLUGIN_VERSION must match //@version 0.7.8');
+  assert.equal(core.PLUGIN_VERSION, '0.7.9', 'PLUGIN_VERSION must match //@version 0.7.9');
 
   const summarySkipped = core.formatAssistExportSummary(
     { ...core.createDefaultAssistConfig(), enabled: true, modelScope: 'gemini' },
@@ -15063,6 +15098,1287 @@ await asyncTest('T165: v0.7.8 fixes Anthropic net-savings accounting (main + plu
   const stGemHighTail = core.evaluateGuardStatus([makeTransitionTurn('t165-gem', 'gemini', 'gemini-4-carbon')], cfg, 'c165:trans', { assistHistory: histHighTail });
   assert.equal(stGemHighTail.severity, 'warn', 'Gemini transition turn with trailingPostEstTokens>=2049 must still enforce GEMINI4_DEADZONE_TOKENS cap');
   assert.equal(stGemHighTail.pillText, 'PF45');
+});
+
+// ============================================================================
+// v0.7.9 13건 결함 수정 회귀 테스트 (T166 ~ T175)
+// ============================================================================
+
+// T166. [High #1 / Fable H1] Checkpoint #1 영구 경보 실명 해소(newlyPromoted/systemPromotionChanged) 및 정상 applied->applied 턴 promotedLoreCount 오억제 제거
+test('T166: v0.7.9 Checkpoint #1 emits systemPromotionChanged only on actual change and stops blinding steady applied->applied turns', () => {
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgCp1 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: false, tailRelocation: false, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: true },
+  };
+  const bigPreBlock = '# World Bible\n' + 'Immutable long lorebook paragraph for checkpoint #1 promotion.\n'.repeat(160);
+  const mkTurn = (t) => [
+    { role: 'system', content: 'Base static system policy.' },
+    { role: 'user', content: bigPreBlock },
+    { role: 'assistant', content: 'Greeting.' },
+    { role: 'user', removable: true, memo: `u${t}`, content: `Turn ${t} prompt` },
+  ];
+  const mkChat = (t) => ({
+    id: 'r166',
+    message: Array.from({ length: t }, (_, i) => ({ role: 'user', chatId: `u${i + 1}`, data: `Turn ${i + 1} prompt` })),
+  });
+
+  // Turn 1: initial promotion -> systemPromotionChanged === true
+  const r1 = core.applyImplicitCacheAssist(mkTurn(1), {
+    type: 'model', chatKey: 'c:166', assistConfig: cfgCp1, chatState: core.createEmptyChatAssistState(), modelCtx: gem, chatObj: mkChat(1),
+  });
+  assert.equal(r1.telemetry.systemPromotedCount, 1);
+  assert.equal(r1.telemetry.systemPromotionChanged, true, 'Initial CP#1 promotion must set systemPromotionChanged=true');
+  assert.equal(core.compactAssistTelemetryForHistory(r1.telemetry).systemPromotionChanged, true);
+
+  // Turn 2: unchanged steady CP#1 -> systemPromotedCount=1 BUT systemPromotionChanged === false!
+  const r2 = core.applyImplicitCacheAssist(mkTurn(2), {
+    type: 'model', chatKey: 'c:166', assistConfig: cfgCp1, chatState: r1.nextChatState, modelCtx: gem, chatObj: mkChat(2),
+  });
+  assert.equal(r2.telemetry.systemPromotedCount, 1);
+  assert.equal(r2.telemetry.systemPromotionChanged, false, 'Unchanged steady CP#1 turn must set systemPromotionChanged=false');
+  assert.equal(core.compactAssistTelemetryForHistory(r2.telemetry).systemPromotionChanged, false);
+
+  const guardCfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, chibiTone: false, ttlMode: 'auto' };
+  const tNow = 1765800000000;
+  const sysBreakEntry = {
+    id: 't166-sysbreak',
+    ts: tNow,
+    chatKey: 'c:166',
+    isLikelyMain: true,
+    isError: false,
+    laneKind: 'main',
+    format: 'gemini',
+    model: 'gemini-4-carbon',
+    urlHost: 'generativelanguage.googleapis.com',
+    usage: { found: true, promptTokens: 80000, cachedTokens: 0, cacheCreationTokens: 0, outputTokens: 500, hitPct: 0, providerType: 'gemini' },
+    diff: {
+      comparable: true,
+      causeCode: 'system_changed',
+      causeLabel: 'System Instruction 변동',
+      prefixMatchPct: 22,
+      firstDiff: { segIndex: 0, role: 'system', charOffset: 50 },
+    },
+    geminiDeadzoneDiag: null,
+  };
+  const seg1BreakEntry = {
+    ...sysBreakEntry,
+    id: 't166-seg1break',
+    diff: {
+      comparable: true,
+      causeCode: 'prefix_mutated',
+      causeLabel: 'user #1 앞부분 변동',
+      prefixMatchPct: 35,
+      firstDiff: { segIndex: 1, role: 'user', charOffset: 400 },
+    },
+  };
+
+  // Steady applied->applied with systemPromotedCount=1 & systemPromotionChanged=false MUST NOT hide segIndex=0 system break!
+  const histSteadyCp1 = [
+    { ...core.compactAssistTelemetryForHistory(r2.telemetry), ts: tNow - 2000, chatKey: 'c:166', trailingPostEstTokens: 80 },
+    { ...core.compactAssistTelemetryForHistory(r1.telemetry), ts: tNow - 60000, chatKey: 'c:166', trailingPostEstTokens: 80 },
+  ];
+  const stSteadySysBreak = core.evaluateGuardStatus([sysBreakEntry], guardCfg, 'c:166', { assistHistory: histSteadyCp1 });
+  assert.equal(stSteadySysBreak.severity, 'warn', 'Steady CP#1 turn (systemPromotionChanged=false) must NOT blind segIndex=0 system break!');
+  assert.equal(stSteadySysBreak.pillText, 'PF22');
+
+  // Legacy telemetry fallback (no systemPromotionChanged field): applied(sysPromo=1) -> applied(sysPromo=1) must ALSO NOT blind!
+  const histLegacySteady = [
+    { ts: tNow - 2000, chatKey: 'c:166', status: 'applied', trailingPostEstTokens: 80, systemPromotedCount: 1 },
+    { ts: tNow - 60000, chatKey: 'c:166', status: 'applied', trailingPostEstTokens: 80, systemPromotedCount: 1 },
+  ];
+  const stLegacySteady = core.evaluateGuardStatus([sysBreakEntry], guardCfg, 'c:166', { assistHistory: histLegacySteady });
+  assert.equal(stLegacySteady.severity, 'warn', 'Legacy steady applied->applied CP#1 must NOT blind segIndex=0 system break!');
+
+  // Normal applied->applied turn with promotedLoreCount > 0 MUST NOT blindly suppress genuine prefix breaks!
+  const histLoreNormal = [
+    { ts: tNow - 2000, chatKey: 'c:166', status: 'applied', trailingPostEstTokens: 80, promotedLoreCount: 2, staticAnchorPromotedCount: 0, systemPromotedCount: 0, systemPromotionChanged: false },
+    { ts: tNow - 60000, chatKey: 'c:166', status: 'applied', trailingPostEstTokens: 80, promotedLoreCount: 0, staticAnchorPromotedCount: 0, systemPromotedCount: 0, systemPromotionChanged: false },
+  ];
+  const stLoreBreak = core.evaluateGuardStatus([seg1BreakEntry], guardCfg, 'c:166', { assistHistory: histLoreNormal });
+  assert.equal(stLoreBreak.severity, 'warn', 'promotedLoreCount > 0 on normal applied->applied turn must NOT suppress real prefix break!');
+  assert.equal(stLoreBreak.pillText, 'PF35');
+});
+
+// T167. [High #2] 플로팅 위젯 · openDashboard · ackActiveWidgetBubble · evaluateTtlAlarmState의 assistHistory 통합 일치 검증
+await asyncTest('T167: v0.7.9 unifies assistHistory across floating widget, openDashboard, ackActiveWidgetBubble, and evaluateTtlAlarmState', async () => {
+  const cfg = { showFloating: true, alertBubble: true, cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, chibiTone: false, ttlMode: 'auto', ttlAlarmSec: 60 };
+  const tNow = 1765810000000;
+  const transitionTurn = {
+    id: 't167-trans',
+    ts: tNow - 260000, // 40s remaining on 5m Gemini TTL -> inside 60s alarm lead window!
+    chatKey: 'char1:room1',
+    isLikelyMain: true,
+    isError: false,
+    laneKind: 'main',
+    format: 'gemini',
+    model: 'gemini-4-carbon',
+    urlHost: 'generativelanguage.googleapis.com',
+    estTokens: 80000,
+    usage: { found: true, promptTokens: 80000, cachedTokens: 1000, cacheCreationTokens: 0, outputTokens: 500, hitPct: 1.3, providerType: 'gemini' },
+    diff: {
+      comparable: true,
+      causeCode: 'prefix_mutated',
+      causeLabel: 'user #1 앞부분 변동',
+      prefixMatchPct: 40,
+      firstDiff: { segIndex: 1, role: 'user', charOffset: 1000 },
+    },
+    geminiDeadzoneDiag: null,
+  };
+  const assistHist = [
+    { ts: transitionTurn.ts - 2000, chatKey: 'char1:room1', status: 'applied', trailingPostEstTokens: 80, staticAnchorPromotedCount: 0, systemPromotedCount: 0, systemPromotionChanged: false },
+    { ts: transitionTurn.ts - 65000, chatKey: 'char1:room1', status: 'skipped', reason: 'model_unknown_wait', trailingPostEstTokens: 0 },
+  ];
+
+  // 1) evaluateTtlAlarmState without explicit guardStatus passes opts.assistHistory -> does NOT preempt as guard_warn_active!
+  const store1 = core.createSessionStore();
+  const ttlWithoutHist = core.evaluateTtlAlarmState(store1, [transitionTurn], cfg, 'char1:room1', tNow, null, { dryRun: true });
+  assert.equal(ttlWithoutHist.reason, 'guard_warn_active', 'Without assistHistory, guard sees warn');
+  const ttlWithHist = core.evaluateTtlAlarmState(store1, [transitionTurn], cfg, 'char1:room1', tNow, null, {
+    dryRun: true,
+    assistHistory: assistHist,
+  });
+  assert.notEqual(ttlWithHist.reason, 'guard_warn_active', 'With assistHistory, transition turn must not be treated as guard_warn_active');
+
+  // 2) ackActiveWidgetBubble passes opts.assistHistory so suppressed transition does not write stale warn alertId
+  const storeAck = core.createSessionStore();
+  storeAck.activeBubbleKind = 'warn';
+  core.ackActiveWidgetBubble(storeAck, [transitionTurn], cfg, 'char1:room1', { assistHistory: assistHist });
+  assert.equal(storeAck.ackedAlertId, null, 'Transition turn with assistHistory has no red alertId to ack');
+
+  // 3) VM runtime E2E: floating widget shows transition pill ('전환') and NO false red warn bubble on first skipped->applied transition!
+  const h = createMockRuntimeHarness({
+    startNow: tNow,
+    chatObj: {
+      id: 'room1',
+      note: '',
+      message: [
+        { role: 'user', chatId: 'u1', data: 'Hello chapter 1', generationInfo: { model: 'gemini-4-carbon', maxContext: 100000 } },
+        { role: 'char', chatId: 'a1', data: 'Welcome traveler', generationInfo: { model: 'gemini-4-carbon', maxContext: 100000 } },
+        { role: 'user', chatId: 'u2', data: 'Next turn action', generationInfo: { model: 'gemini-4-carbon', maxContext: 100000 } },
+      ],
+    },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        schemaVersion: 1,
+        config: {
+          ...core.createDefaultAssistConfig(),
+          enabled: true,
+          modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false },
+        },
+        chatStates: {},
+      }),
+    },
+  });
+  try {
+    await h.bootSettle();
+    const t1Ts = h.getClock();
+    const bigBase = 'Immutable world lore paragraph text for room 1.\n'.repeat(160);
+    const prevLog = {
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      status: 200,
+      timestamp: t1Ts - 60000,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: 'Static System Prompt' }] },
+        contents: [
+          { role: 'user', parts: [{ text: bigBase + '\n\nHello chapter 1' }] },
+          { role: 'model', parts: [{ text: 'Welcome traveler' }] },
+        ],
+      }),
+      response: JSON.stringify({ usageMetadata: { promptTokenCount: 80000, cachedContentTokenCount: 0, candidatesTokenCount: 200 } }),
+    };
+    h.setFetchLogs([prevLog]);
+    await h.triggerScanViaOutputHook();
+
+    // Run beforeRequest (first applied turn!) -> populates assistTelemetryHistoryByChat
+    await h.runBeforeRequest([
+      { role: 'system', content: 'Static System Prompt' },
+      { role: 'system', memo: 'supaMemory', content: '<Past Events Summary>\nEarlier event summary.\n</Past Events Summary>' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hello chapter 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Welcome traveler' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Next turn action' },
+    ], 'model');
+
+    // Resulting fetchLog has segIndex=1 diff (prefix < 50%) right after beforeRequest applied!
+    const currLog = {
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      status: 200,
+      timestamp: h.getClock() + 1000,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: 'Static System Prompt' }] },
+        contents: [
+          { role: 'user', parts: [{ text: 'REORDERED_PREFIX_ON_TRANSITION\n\n' + bigBase }] },
+          { role: 'model', parts: [{ text: 'Welcome traveler' }] },
+          { role: 'user', parts: [{ text: 'Next turn action' }] },
+        ],
+      }),
+      response: JSON.stringify({ usageMetadata: { promptTokenCount: 80500, cachedContentTokenCount: 500, candidatesTokenCount: 200 } }),
+    };
+    h.setFetchLogs([currLog, prevLog]);
+    await h.triggerScanViaOutputHook();
+
+    const pill = h.getNode(['x-anchan-pill', '1']);
+    const bubble = h.getNode(['x-anchan-bubble', '1']);
+    assert.equal(pill.textContent, '전환', `Floating widget must share assistHistory and show '전환', got '${pill.textContent}'`);
+    assert.equal(bubble.styles.display, 'none', 'Floating widget must NOT show false red alarm bubble on transition turn');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T168. [High #3 / Fable M5 & M2] buildLoreMatcher 정밀 필터 · $ 치환 버그 · CP#1 연속 접두사 순서 보존 · CP#1 {A}/empty/{A} 진동 자동 롤백
+test('T168: v0.7.9 lorebook matcher filtering, $-safe replacement, alwaysActive cross-dedupe, CP#1 contiguous prefix order, and M2 oscillation rollback', () => {
+  // 1) buildLoreMatcher exclusions: enabled:false, leading @@dont_activate, empty key dynamic entry
+  assert.equal(
+    core.buildLoreMatcher({ key: 'guild', enabled: false, alwaysActive: false, content: 'Disabled dynamic lore entry that is long enough to match.' }, 'A', 'U'),
+    null,
+    'enabled:false lorebook must be excluded'
+  );
+  assert.equal(
+    core.buildLoreMatcher({ key: 'guild', alwaysActive: false, content: '@@dont_activate\nInactive decorated lore entry that is long enough.' }, 'A', 'U'),
+    null,
+    'Leading @@dont_activate dynamic lorebook must be excluded'
+  );
+  assert.equal(
+    core.buildLoreMatcher({ alwaysActive: true, content: '@@dont_activate\nInactive decorated constant lore entry that is long enough.' }, 'A', 'U', { onlyAlwaysActive: true }),
+    null,
+    'Leading @@dont_activate constant lorebook must be excluded'
+  );
+  assert.equal(
+    core.buildLoreMatcher({ key: '   ', alwaysActive: false, mode: 'normal', content: 'Empty-key dynamic lorebook entry that must not mis-extract.' }, 'A', 'U'),
+    null,
+    'Empty-key dynamic lorebook must be excluded'
+  );
+
+  // 2) $ replacement safety ($&, $$, $1, $') in charName / userName
+  const dollarMatcher = core.buildLoreMatcher(
+    { key: 'shop', alwaysActive: false, content: '[Market] {{char}} trades rare gems with {{user}} at midnight.' },
+    'A$&$$$1',
+    "B$'$$"
+  );
+  assert.ok(dollarMatcher && dollarMatcher.kind === 'exact');
+  assert.equal(
+    dollarMatcher.literal,
+    "[Market] A$&$$$1 trades rare gems with B$'$$ at midnight.",
+    'Function replacer must preserve literal $ sequences in charName/userName'
+  );
+
+  // 3) Cross-dedupe: dynamic matcher overlapping an active alwaysActive lorebook body must NOT extract the alwaysActive lorebook!
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const alwaysBody = 'The Silver Citadel stands atop the basalt ridge and enforces strict arcane neutrality across all wards.';
+  const subDynBody = 'strict arcane neutrality across all wards.';
+  const loreList = [
+    { comment: 'Always Citadel', alwaysActive: true, mode: 'constant', content: alwaysBody },
+    { comment: 'Duplicate Dyn', key: 'citadel', alwaysActive: false, mode: 'normal', content: subDynBody },
+  ];
+  const rCross = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Core Policy.\n\n${alwaysBody}` },
+      { role: 'user', memo: 'u1', removable: true, content: 'Tell me about the citadel.' },
+    ],
+    {
+      type: 'model',
+      chatKey: 'c:168cross',
+      assistConfig: { ...core.createDefaultAssistConfig(), enabled: true, modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false } },
+      chatState: core.createEmptyChatAssistState(),
+      modelCtx: gem,
+      lorebookEntries: loreList,
+    }
+  );
+  assert.equal(rCross.modified, false, 'Dynamic matcher overlapping active alwaysActive body must be cross-deduped and never mutilate system prompt');
+  assert.ok(rCross.messages[0].content.includes(alwaysBody));
+
+  // 4) Checkpoint #1 contiguous prefix preservation: [sys0, smallBlock, bigBlock] must NOT invert order to [sys0+bigBlock, smallBlock]!
+  const cfgCp1 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: false, tailRelocation: false, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: true },
+  };
+  const bigBlockA = '# Big Setting A\n' + 'Immutable setting paragraph alpha.\n'.repeat(170);
+  const bigBlockB = '# Big Setting B\n' + 'Immutable setting paragraph beta.\n'.repeat(170);
+  const rOrder = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys0.' },
+      { role: 'user', content: 'Small intervening pre block (must stay before Big Setting B).' },
+      { role: 'user', content: bigBlockB },
+      { role: 'assistant', content: 'Greeting.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi' },
+    ],
+    {
+      type: 'model', chatKey: 'c:168order', assistConfig: cfgCp1, chatState: core.createEmptyChatAssistState(), modelCtx: gem,
+      chatObj: { id: 'r168o', message: [{ role: 'user', chatId: 'u1', data: 'Hi' }] },
+    }
+  );
+  assert.equal(rOrder.telemetry.systemPromotedCount, 0, 'Must stop at first non-promoted surviving pre block to avoid order inversion');
+  assert.equal(rOrder.messages[0].content, 'Base Sys0.');
+  assert.ok(rOrder.messages[1].content.includes('Small intervening pre block'));
+  assert.equal(rOrder.messages[2].content, bigBlockB);
+
+  // Contiguous prefix [sys0, bigBlockA, smallBlock, bigBlockB] -> promotes ONLY bigBlockA, preserving order [sys0+bigBlockA, smallBlock, bigBlockB]
+  const rPrefix = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys0.' },
+      { role: 'user', content: bigBlockA },
+      { role: 'user', content: 'Small middle pre block.' },
+      { role: 'user', content: bigBlockB },
+      { role: 'assistant', content: 'Greeting.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi' },
+    ],
+    {
+      type: 'model', chatKey: 'c:168pref', assistConfig: cfgCp1, chatState: core.createEmptyChatAssistState(), modelCtx: gem,
+      chatObj: { id: 'r168p', message: [{ role: 'user', chatId: 'u1', data: 'Hi' }] },
+    }
+  );
+  assert.equal(rPrefix.telemetry.systemPromotedCount, 1, 'Contiguous prefix promotion must promote only leading bigBlockA');
+  assert.ok(rPrefix.messages[0].content.includes('Big Setting A') && !rPrefix.messages[0].content.includes('Big Setting B'));
+  assert.ok(rPrefix.messages[1].content.includes('Small middle pre block'));
+  assert.equal(rPrefix.messages[2].content, bigBlockB);
+
+  // 5) Fable M2: {A} / empty / {A} / empty oscillation triggers auto_rolled_back within 4 turns!
+  const mkOscMsgs = (withBig, t) => [
+    { role: 'system', content: 'Base Sys0.' },
+    ...(withBig ? [{ role: 'user', content: bigBlockA }] : []),
+    { role: 'assistant', content: 'Greeting.' },
+    { role: 'user', memo: `u${t}`, removable: true, content: `Turn ${t}` },
+  ];
+  const mkOscChat = (t) => ({
+    id: 'r168osc',
+    message: Array.from({ length: t }, (_, i) => ({ role: 'user', chatId: `u${i + 1}`, data: `Turn ${i + 1}` })),
+  });
+  const o1 = core.applyImplicitCacheAssist(mkOscMsgs(true, 1), {
+    type: 'model', chatKey: 'c:168osc', assistConfig: cfgCp1, chatState: core.createEmptyChatAssistState(), modelCtx: gem, chatObj: mkOscChat(1),
+  });
+  assert.equal(o1.telemetry.systemPromotionStatus, 'promoted');
+  const o2 = core.applyImplicitCacheAssist(mkOscMsgs(false, 2), {
+    type: 'model', chatKey: 'c:168osc', assistConfig: cfgCp1, chatState: o1.nextChatState, modelCtx: gem, chatObj: mkOscChat(2),
+  });
+  assert.equal(o2.telemetry.systemPromotionStatus, 'no_large_block');
+  assert.equal(o2.nextChatState.systemPromotionState?.mutCount, 1, 'Transition {A}->empty on new turn must increment mutCount to 1');
+  const o3 = core.applyImplicitCacheAssist(mkOscMsgs(true, 3), {
+    type: 'model', chatKey: 'c:168osc', assistConfig: cfgCp1, chatState: o2.nextChatState, modelCtx: gem, chatObj: mkOscChat(3),
+  });
+  assert.equal(o3.telemetry.systemPromotionStatus, 'auto_rolled_back', 'Oscillation {A}->empty->{A} must trigger auto_rolled_back within 3 turns (<= 4)');
+  assert.equal(o3.nextChatState.systemPromotionState?.autoRolledBack, true);
+});
+
+// T169. [High #4] mainDom 거부 시 show_floating='off' 영구 저장 + 풀스크린 대시보드 내 getRootDocument / getFetchLogs withSafePermissionPrompt 래핑
+await asyncTest('T169: v0.7.9 persists mainDom denial as show_floating=off and wraps modal getRootDocument/getFetchLogs with withSafePermissionPrompt', async () => {
+  // 1) Boot-time getRootDocument() returning null -> persists show_floating='off' & config.showFloating=false
+  const hNull = createMockRuntimeHarness({ returnNullGetRootDocument: true });
+  try {
+    await hNull.bootSettle();
+    assert.equal(hNull.argsStore.show_floating, 'off', 'null getRootDocument() must persist show_floating=off');
+    assert.ok(hNull.setArgCalls.some((c) => c.k === 'show_floating' && c.v === 'off'));
+  } finally {
+    await hNull.triggerUnload();
+  }
+
+  // 2) Boot-time getRootDocument() throwing -> persists show_floating='off'
+  const hThrow = createMockRuntimeHarness({ failGetRootDocument: true });
+  try {
+    await hThrow.bootSettle();
+    assert.equal(hThrow.argsStore.show_floating, 'off', 'Throwing getRootDocument() must persist show_floating=off');
+  } finally {
+    await hThrow.triggerUnload();
+  }
+
+  // 3) Fullscreen dashboard modal open: first getFetchLogs() and settings-tab getRootDocument() wrap with hide -> call -> show:fullscreen
+  const hModal = createMockRuntimeHarness({ initialArgs: { show_floating: 'off' }, trackPermCalls: true });
+  try {
+    await hModal.bootSettle();
+    hModal.containerEvents.length = 0;
+    await hModal.openDashboard();
+    await hModal.flushMicrotasks(60);
+    // openDashboard shows fullscreen, then scanFetchLogsNow (permissionState.fetchLogs==='unknown') wraps getFetchLogs in hide/show!
+    const flIdx = hModal.containerEvents.indexOf('getFetchLogs');
+    assert.ok(flIdx >= 1, `Expected getFetchLogs in containerEvents: ${JSON.stringify(hModal.containerEvents)}`);
+    assert.equal(hModal.containerEvents[flIdx - 1], 'hide', 'Initial getFetchLogs while modal open must hideContainer first');
+    assert.equal(hModal.containerEvents[flIdx + 1], 'show:fullscreen', 'Initial getFetchLogs while modal open must restore showContainer');
+
+    // Subsequent scan while modal open after fetchLogs==='granted' must NOT flicker hide/show!
+    hModal.containerEvents.length = 0;
+    await hModal.triggerScanViaOutputHook();
+    assert.equal(hModal.containerEvents.includes('hide'), false, 'Already-granted getFetchLogs must NOT flicker hideContainer while modal open');
+
+    // Toggling floating widget ON from settings tab while modal open -> getRootDocument wraps in hide/show!
+    const setTab = hModal.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
+    await setTab.dispatch('click');
+    await hModal.flushMicrotasks();
+    hModal.containerEvents.length = 0;
+    await hModal.mockDocument.getElementById('ag-set-floating').dispatch('change', { checked: true });
+    await hModal.flushMicrotasks();
+    const rdIdx = hModal.containerEvents.indexOf('getRootDocument');
+    assert.ok(rdIdx >= 1, `Expected getRootDocument in containerEvents: ${JSON.stringify(hModal.containerEvents)}`);
+    assert.equal(hModal.containerEvents[rdIdx - 1], 'hide', 'getRootDocument while modal open must hideContainer first');
+    assert.equal(hModal.containerEvents[rdIdx + 1], 'show:fullscreen', 'getRootDocument while modal open must restore showContainer');
+  } finally {
+    await hModal.triggerUnload();
+  }
+});
+
+// T170. [High #5 / Fable H4 & M4] promoteAssistReplacerToTail catch/recovery split-brain 차단 + handleBeforeRequest saveAssistStorage 실패 내성
+await asyncTest('T170: v0.7.9 closes promoteAssistReplacerToTail catch/recovery split-brain and handleBeforeRequest saveAssistStorage failure split-brain', async () => {
+  const gemChat = {
+    id: 'room170',
+    note: '',
+    message: [{ role: 'char', chatId: 'a1', data: 'hi', generationInfo: { model: 'gemini-4-carbon', maxContext: 64000 } }],
+  };
+  const initAssist = JSON.stringify({
+    schemaVersion: 1,
+    config: { ...core.createDefaultAssistConfig(), enabled: true, modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false } },
+    chatStates: {},
+  });
+
+  // 1) promoteAssistReplacerToTail catch: initial add throws AND recovery add returns undefined with replacer permission denied -> must cleanly disable enabled=false!
+  const h1 = createMockRuntimeHarness({
+    chatObj: gemChat,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: initAssist },
+  });
+  try {
+    await h1.bootSettle();
+    await h1.openDashboard();
+    const assistTab = h1.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+    await assistTab.dispatch('click');
+    await h1.flushMicrotasks();
+
+    // First add throws -> enters catch; recovery add returns undefined + requestPluginPermission('replacer') returns false -> isRegDenied catches it!
+    h1.setAddRisuReplacerThrowCount(1);
+    h1.setReturnUndefinedOnAddReplacer(true);
+    h1.setDenyReplacerPermission(true);
+    await h1.mockDocument.getElementById('ag-assist-promote-tail').dispatch('click');
+    await h1.flushMicrotasks();
+
+    assert.equal(h1.getActiveReplacerCount(), 0, 'Lost hook must not leave phantom replacer');
+    const savedAfter = JSON.parse(h1.pluginStorageMap.get('anchan_cache_guard_assist_v1') || '{}');
+    assert.equal(savedAfter.config.enabled, false, 'Recovery denial in catch must persist assistConfig.enabled=false (no split-brain)');
+    assert.equal(h1.mockDocument.getElementById('ag-assist-enabled').checked, false, 'Dashboard UI must reflect enabled=false immediately');
+  } finally {
+    await h1.triggerUnload();
+  }
+
+  // 2) handleBeforeRequest saveAssistStorage() throws -> warn only, STILL returns modified finalMessages (zero split-brain passthrough)!
+  const h2 = createMockRuntimeHarness({
+    chatObj: gemChat,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: initAssist },
+  });
+  try {
+    await h2.bootSettle();
+    h2.setFailPluginStorageSetThrow(true);
+    const out = await h2.runBeforeRequest([
+      { role: 'system', content: 'Static Base' },
+      { role: 'system', memo: 'supaMemory', content: 'Dynamic LTM payload to relocate.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hello!' },
+    ], 'model');
+    assert.equal(out.some((m) => m.memo === 'supaMemory'), false, 'saveAssistStorage throw must NOT revert already-modified finalMessages to raw passthrough!');
+    assert.equal(out[out.length - 1].memo, 'anchan_assist_tail');
+  } finally {
+    await h2.triggerUnload();
+  }
+});
+
+// T171. [Medium #9 / Fable M3] M4 핀 상대 좌표·핀 기준선 · last_user 인라인 LTM · 소규모(1~2턴) LTM 컷 inferredCeilingTokens 보호
+test('T171: v0.7.9 M4 pinned relative coordinates, last_user inline LTM detection, and 1-2 turn LTM cut ceiling protection', () => {
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM4 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    windowChunkPct: 20,
+    modules: { lorebookAnchor: false, tailRelocation: false, quantizedWindow: true, systemFreeze: false },
+  };
+  const turnText = 'Steady narrative dialogue line for window tracking. '.repeat(35); // ~450 tok/turn
+  const msgsAll = Array.from({ length: 34 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'char',
+    chatId: `p_${i}`,
+    data: `T${i}: ${turnText}`,
+  }));
+  const toPrompt = (slice) =>
+    slice.map((m) => ({
+      role: m.role === 'char' ? 'assistant' : 'user',
+      memo: m.chatId,
+      removable: true,
+      content: m.data,
+    }));
+
+  // 1) Pinned relative coords: pin at p_10 (prevIdxInHist=10), next turn native 1-turn overflow starts at p_11 (firstCurrInPrev=11, relJump=1)
+  // Even with AC2 non-stock LTM present and total tokens steady/higher, relJump=1 MUST be treated as genuine native overflow (NOT false jumpedAtLeast3 LTM cut)!
+  const pinnedState = {
+    ...core.createEmptyChatAssistState(),
+    windowStartChatId: 'p_10',
+    windowStartChatIndex: 10,
+    prevFirstChatId: 'p_0',
+    prevLastChatId: 'p_29',
+    prevChatCount: 30,
+    prevChatIds: Array.from({ length: 30 }, (_, i) => `p_${i}`),
+    prevTotalBeforeTokens: 9000,
+  };
+  const ac2Block = { role: 'system', content: '[Archive Center: records of earlier turns]\n- Summary line.' };
+  const rPinnedOverflow = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys' }, ac2Block, ...toPrompt(msgsAll.slice(11, 32))], // 21 msgs (> pinBaselineCount=20), ~9500 tok
+    {
+      type: 'model',
+      chatKey: 'c:171pin',
+      assistConfig: cfgM4,
+      chatState: pinnedState,
+      modelCtx: gem,
+      chatObj: { id: 'r171p', message: msgsAll.slice(0, 32) },
+    }
+  );
+  assert.equal(rPinnedOverflow.telemetry.windowSkippedLtmCut, false, '1-turn overflow past pin (relJump=1) must NOT be misclassified as >=3 jump LTM cut');
+  assert.equal(rPinnedOverflow.telemetry.windowChunkStepFired, true, '1-turn overflow past pin must fire reactive chunk trim');
+
+  // 2) Small (1-2 turn) LTM cut with last_user inline JevArchive LTM + >10% token drop -> skippedLtmCut=true, inferredCeilingTokens stays null!
+  const heavyTurn = 'Very long detailed scene narration spanning multiple paragraphs. '.repeat(140); // ~2200 tok
+  const smallCutChat = Array.from({ length: 12 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'char',
+    chatId: `sc_${i}`,
+    data: i < 2 ? `Heavy ${i}: ${heavyTurn}` : `Short ${i}: Normal dialogue exchange.`,
+  }));
+  const rBase = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys' }, ...toPrompt(smallCutChat.slice(0, 10))],
+    {
+      type: 'model', chatKey: 'c:171small', assistConfig: cfgM4, chatState: core.createEmptyChatAssistState(), modelCtx: gem,
+      chatObj: { id: 'r171s', message: smallCutChat.slice(0, 10) },
+    }
+  );
+  // Turn 2: JevArchive last_user mode summarizes & cuts just the 2 heavy front turns -> 2-turn jump, tokens drop > 40%!
+  const promptAfterSmallCut = toPrompt(smallCutChat.slice(2, 12));
+  const lastIdx = promptAfterSmallCut.length - 1;
+  promptAfterSmallCut[lastIdx] = {
+    ...promptAfterSmallCut[lastIdx],
+    role: 'user',
+    content: '[Memory]\nSummary of turns 0-1 in JevArchive last_user mode.\n[/Memory]\n\n' + promptAfterSmallCut[lastIdx].content,
+  };
+  const rSmallLtmCut = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys' }, ...promptAfterSmallCut],
+    {
+      type: 'model', chatKey: 'c:171small', assistConfig: cfgM4, chatState: rBase.nextChatState, modelCtx: gem,
+      chatObj: { id: 'r171s', message: smallCutChat.slice(0, 12) },
+    }
+  );
+  assert.equal(rSmallLtmCut.telemetry.windowSkippedLtmCut, true, '1-2 turn LTM cut with last_user inline LTM & >10% token drop must set skippedLtmCut=true');
+  assert.equal(rSmallLtmCut.telemetry.windowTrimmedCount, 0, 'Must NOT double-trim on 1-2 turn LTM cut');
+  assert.equal(rSmallLtmCut.nextChatState.inferredCeilingTokens, null, 'Must NOT pollute inferredCeilingTokens on 1-2 turn LTM cut');
+});
+
+// T172. [Medium #10] OpenAI Responses API usage Anthropic 오분류 차단 및 가짜 BP0 경보 제거
+test('T172: v0.7.9 prevents OpenAI Responses API usage from misclassifying as Anthropic or raising false BP0', () => {
+  // 1) Responses API usage omitting input_tokens_details (has total_tokens & output_tokens_details)
+  const respUsage = core.parseResponseUsage(
+    JSON.stringify({
+      usage: {
+        input_tokens: 18000,
+        output_tokens: 450,
+        total_tokens: 18450,
+        output_tokens_details: { reasoning_tokens: 120 },
+      },
+    }),
+    200
+  );
+  assert.equal(respUsage.found, true);
+  assert.equal(respUsage.providerType, 'openai', 'Responses API usage with total_tokens/output_tokens_details must route to OpenAI, not Anthropic');
+  assert.equal(respUsage.promptTokens, 18000);
+  assert.equal(respUsage.outputTokens, 450);
+  assert.equal(respUsage.thoughtTokens, 120);
+
+  // 2) Full ingestFetchLogs + evaluateGuardStatus on /v1/responses -> stays openai_responses and never triggers false BP0!
+  const store = core.createSessionStore();
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, chibiTone: false, ttlMode: 'auto' };
+  core.ingestFetchLogs(
+    store,
+    [
+      {
+        url: 'https://api.openai.com/v1/responses',
+        status: 200,
+        timestamp: 1765820000000,
+        body: JSON.stringify({
+          model: 'gpt-5',
+          instructions: 'Static system instructions for roleplay.',
+          input: [
+            { role: 'user', content: 'Hello there, let us start chapter one.' },
+            { role: 'assistant', content: 'Certainly, the gates open slowly.' },
+            { role: 'user', content: 'I step inside the hall.' },
+          ],
+        }),
+        response: JSON.stringify({
+          id: 'resp_172',
+          model: 'gpt-5',
+          usage: {
+            input_tokens: 24000,
+            output_tokens: 320,
+            total_tokens: 24320,
+            output_tokens_details: { reasoning_tokens: 80 },
+          },
+        }),
+      },
+    ],
+    cfg,
+    'c172:r1'
+  );
+  assert.equal(store.mainHistory.length, 1);
+  assert.equal(store.mainHistory[0].format, 'openai_responses', 'Format must remain openai_responses (never upgraded to anthropic)');
+  const st = core.evaluateGuardStatus(store.mainHistory, cfg, 'c172:r1');
+  assert.equal(st.noCacheControlWarn, false, 'OpenAI Responses API must NEVER trigger false Anthropic BP0 warning');
+});
+
+// T173. [Medium #11] redactSensitiveText 241~4096자 장문 따옴표 시크릿 마스킹 및 RFC IPv6(7그룹+::, %zone, /cidr) 누출 차단
+test('T173: v0.7.9 redactSensitiveText masks 241-4096 char quoted secrets and full RFC IPv6 variants while preserving T161/T165 non-IPv6 tokens', () => {
+  const longSecret = 'S'.repeat(600);
+  const longToken = 'T'.repeat(500);
+  const sample = [
+    `"api_key": "${longSecret}"`,
+    `"token": "${longToken}"`,
+    'b1=[1:2:3:4:5:6:7::]',
+    'b2=::1:2:3:4:5:6:7',
+    'b3=1:2:3:4:5:6:7::',
+    'b4=1::2:3:4:5:6:7',
+    'b5=fe80::1%eth0',
+    'b6=2001:db8::/32',
+    'b7=2001:db8::1/64',
+    'keep1=[88276]',
+    'keep2=[18:44:07]',
+    'keep3=[dead:beef:cafe]',
+  ].join(' | ');
+  const out = core.redactSensitiveText(sample);
+
+  assert.ok(out.includes('"api_key": "[REDACTED]"'), `600-char quoted api_key must be redacted: ${out}`);
+  assert.ok(out.includes('"token": "[REDACTED]"'), `500-char quoted token must be redacted: ${out}`);
+  assert.equal(out.includes(longSecret.slice(0, 30)), false);
+  assert.equal(out.includes(longToken.slice(0, 30)), false);
+
+  for (const tag of ['b1=[REDACTED_IPV6]', 'b2=[REDACTED_IPV6]', 'b3=[REDACTED_IPV6]', 'b4=[REDACTED_IPV6]', 'b5=[REDACTED_IPV6]', 'b6=[REDACTED_IPV6]', 'b7=[REDACTED_IPV6]']) {
+    assert.ok(out.includes(tag), `RFC IPv6 variant ${tag} must be redacted: ${out}`);
+  }
+  for (const leak of ['1:2:3:4:5:6:7', 'fe80::1', 'eth0', '2001:db8']) {
+    assert.equal(out.includes(leak), false, `IPv6 redaction leaked "${leak}": ${out}`);
+  }
+  for (const keep of ['keep1=[88276]', 'keep2=[18:44:07]', 'keep3=[dead:beef:cafe]']) {
+    assert.ok(out.includes(keep), `Non-IPv6 bracket token ${keep} must remain intact: ${out}`);
+  }
+});
+
+// T174. [Medium #12 & #14-Anchan] SafeElement.setStyle 0건 camelCase 검증 + 플로팅 위젯 드래그 dragSessionEpoch / isMountStale 레이스 방어
+await asyncTest('T174: v0.7.9 enforces kebab-case SafeElement.setStyle and hardens floating widget drag against unmount/stale-session races', async () => {
+  // 1) Static contract: zero camelCase property names passed to .setStyle(...)
+  const setStyleMatches = [...rawSource.matchAll(/\.setStyle\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.ok(setStyleMatches.length >= 15, 'Expected SafeElement.setStyle calls in source');
+  for (const prop of setStyleMatches) {
+    assert.equal(/[A-Z]/.test(prop), false, `SafeElement.setStyle must use kebab-case, found camelCase: ${prop}`);
+  }
+
+  // 2) Drag race E2E: unmountFloatingWidget while pointerdown is awaiting rootDoc.addEventListener -> 0 leaked root listeners, 0 zombie openDashboard!
+  const h = createMockRuntimeHarness({ startNow: 1765830000000 });
+  try {
+    await h.bootSettle();
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    assert.ok(avatar, 'Floating widget avatar should mount');
+
+    // Suspend the 2nd rootDoc.addEventListener ('pointercancel') mid-drag setup
+    h.setDelayNextRootAddListenerCalls(1);
+    const dragDownPromise = avatar.trigger('pointerdown', { clientX: 100, clientY: 100 });
+    await h.flushMicrotasks(20);
+    assert.equal(h.rootAddListenerGates.length, 1, 'pointerdown should suspend mid-registration');
+
+    // Unmount widget (via settings toggle or unload) while pointerdown is still suspended!
+    await h.triggerUnload();
+    // Release suspended addEventListener -> stale drag must clean up immediately and never leak listeners or open dashboard!
+    h.rootAddListenerGates.shift()();
+    await dragDownPromise;
+    await h.flushMicrotasks(20);
+    assert.equal(h.getRootListenerCount(), 0, 'Stale drag after unmount must leave 0 rootDoc listeners');
+    assert.equal(h.containerEvents.includes('show:fullscreen'), false, 'Stale drag after unmount must never trigger zombie openDashboard');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T175. [Medium #17 & Low] Lu-chan 리스 상수/15s TTL · plugin_summary totalWriteExtraUsd · STORAGE_KEY_DEVICE 손상 JSON 비파괴 가드 · dead code 정리 · 0.7.9 메타/500B 헤더 검증
+await asyncTest('T175: v0.7.9 aligns Lu-chan lease TTL=15s, fixes plugin_summary totalWriteExtraUsd, guards corrupted device storage, removes dead code, and meets 500B header invariants', async () => {
+  // 1) Lu-chan lease constants & 15,000ms boundary
+  assert.equal(core.LUCHAN_LEASE_KEY_PREFIX, 'luchan_gcm_tab_lease_v1::');
+  assert.equal(core.LUCHAN_LEASE_TTL_MS, 15000);
+
+  const gemChat = {
+    id: 'room175',
+    note: '',
+    message: [{ role: 'char', chatId: 'a1', data: 'hi', generationInfo: { model: 'gemini-4-carbon', maxContext: 64000 } }],
+  };
+  const hLease = createMockRuntimeHarness({
+    startNow: 1765840000000,
+    chatObj: gemChat,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        schemaVersion: 1,
+        config: { ...core.createDefaultAssistConfig(), enabled: true, modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false } },
+        chatStates: {},
+      }),
+    },
+  });
+  try {
+    await hLease.bootSettle();
+    const baseMsgs = [
+      { role: 'system', content: 'Static System' },
+      { role: 'system', memo: 'supaMemory', content: 'Dynamic LTM payload' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hello' },
+    ];
+    // 14s old lease (< 15s) -> conflict_luchan passthrough!
+    hLease.safeLocalMap.set(
+      `${core.LUCHAN_LEASE_KEY_PREFIX}room175`,
+      JSON.stringify({ tabId: 'tab_a', chatId: 'room175', ts: hLease.getClock() - 14000 })
+    );
+    const out14s = await hLease.runBeforeRequest(baseMsgs, 'model');
+    assert.equal(out14s.some((m) => m.memo === 'supaMemory'), true, '14s Lu-chan lease (<15s) must pause assist as conflict_luchan');
+
+    // 16s old lease (>= 15s) -> expired, assist runs normally!
+    hLease.safeLocalMap.set(
+      `${core.LUCHAN_LEASE_KEY_PREFIX}room175`,
+      JSON.stringify({ tabId: 'tab_a', chatId: 'room175', ts: hLease.getClock() - 16000 })
+    );
+    const out16s = await hLease.runBeforeRequest(baseMsgs, 'model');
+    assert.equal(out16s.some((m) => m.memo === 'supaMemory'), false, '16s Lu-chan lease (>=15s) must be treated as expired');
+  } finally {
+    await hLease.triggerUnload();
+  }
+
+  // 2) plugin_summary buildSafeDiagnosticReport includes writeExtra + netSaved when Anthropic plugin lane has writeExtraUsd > 0
+  const pStore = core.createSessionStore();
+  pStore.pluginLanes.set('lane:anth_p', {
+    laneId: 'lane:anth_p',
+    displayName: 'Anthropic Aux',
+    familyLabel: 'Aux',
+    model: 'claude-sonnet-4-6',
+    format: 'anthropic',
+    history: [
+      {
+        id: 'p175-1',
+        ts: 1765840000000,
+        _seq: 1,
+        isError: false,
+        format: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        usage: { found: true, promptTokens: 80000, cachedTokens: 50000, cacheCreationTokens: 15000, outputTokens: 500, hitPct: 62.5, providerType: 'anthropic' },
+        diff: { comparable: true, causeCode: 'plugin_payload_changed', prefixMatchPct: 90 },
+      },
+    ],
+  });
+  const safePlugReport = core.buildSafeDiagnosticReport([], {}, { cacheWarnStreak: 3 }, 'c175', null, {
+    scope: 'plugin_summary',
+    store: pStore,
+  });
+  assert.ok(safePlugReport.includes('쓰기 추가 $') && safePlugReport.includes('순절감 $'), `plugin_summary safe report must include writeExtra & netSaved: ${safePlugReport}`);
+
+  // 3) Corrupted STORAGE_KEY_DEVICE JSON guard: must NOT destructively overwrite corrupted raw string on saveDeviceState!
+  const corruptedRaw = '{corrupted_device_json:::not_valid';
+  const hCorrupt = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    initialLocalStorage: { anchan_cache_guard_device_v3: corruptedRaw },
+  });
+  try {
+    await hCorrupt.bootSettle();
+    await hCorrupt.openDashboard();
+    const setTab = hCorrupt.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
+    await setTab.dispatch('click');
+    await hCorrupt.flushMicrotasks();
+    // Changing monitor_scope calls saveDeviceState() -> must NOT overwrite corruptedRaw!
+    await hCorrupt.mockDocument.getElementById('ag-set-scope').dispatch('change', { value: 'main_only' });
+    await hCorrupt.flushMicrotasks();
+    assert.equal(
+      hCorrupt.localMap.get('anchan_cache_guard_device_v3'),
+      corruptedRaw,
+      'Corrupted STORAGE_KEY_DEVICE JSON must be preserved non-destructively (never overwritten)'
+    );
+  } finally {
+    await hCorrupt.triggerUnload();
+  }
+
+  // 4) Dead code & export contracts + header byte limits + offline/getDatabase purity
+  assert.equal(rawSource.includes('function bucketMatchesDialogueProbes'), false, 'Confirmed dead function bucketMatchesDialogueProbes must be removed');
+  assert.equal(typeof core.isSafeStructuralHeaderHint, 'function', 'Exported isSafeStructuralHeaderHint must remain intact');
+  assert.equal(core.PLUGIN_VERSION, '0.7.9');
+  const verLineEnd = rawSource.indexOf('//@version 0.7.9') + '//@version 0.7.9'.length;
+  const updMatch = rawSource.match(/\/\/@update-url [^\r\n]+/);
+  assert.ok(updMatch);
+  const updLineEnd = updMatch.index + updMatch[0].length;
+  const verEndBytes = Buffer.byteLength(rawSource.slice(0, verLineEnd), 'utf8');
+  const updEndBytes = Buffer.byteLength(rawSource.slice(0, updLineEnd), 'utf8');
+  assert.ok(verEndBytes <= 500, `verEndBytes must be <= 500, got ${verEndBytes}`);
+  assert.ok(updEndBytes <= 500, `updEndBytes must be <= 500, got ${updEndBytes}`);
+});
+
+// =========================================================================
+// v0.7.9 최종 실전 패치 회귀 테스트 (T176 ~ T180)
+// =========================================================================
+
+// T176. 후행 프롬프트 세그먼트(30~60개, 리제·사람인가 패턴) 메인 오분류 교정(최대 160세그먼트 역순 early-exit) + Export auxReason 표기(본문 0% 노출)
+test('T176: v0.7.9 scans up to 160 trailing segments with early-exit for chatObj/beforeRequest whitelists and prints safe auxReason in exports', () => {
+  const carbonUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const t0 = 1765850000000;
+  const okGem = JSON.stringify({
+    usageMetadata: { promptTokenCount: 52000, cachedContentTokenCount: 44000, candidatesTokenCount: 300 },
+  });
+
+  const dialogueTurns = [
+    { role: 'user', data: '안개 낀 항구의 오래된 시계탑 아래에서 낡은 열쇠 꾸러미를 주웠다. 자정이 다 되어 가고 있었다.' },
+    { role: 'char', data: '리제는 붉은 외투 깃을 여미며 시계탑 꼭대기를 올려다보았다. "열쇠 번호가 47번이면 지하 보관실로 이어집니다."' },
+    { role: 'user', data: '녹슨 철문을 밀고 내려가자 젖은 돌계단 끝에 희미한 가스등 불빛이 흔들리고 있었다.' },
+    { role: 'char', data: '그녀가 손전등을 비추자 벽면 가득 항해 일지와 암호 지도들이 가지런히 꽂혀 있는 모습이 드러났다.' },
+    { role: 'user', data: '가운데 책상 위의 가죽 노트를 펼치자 마지막 페이지에 오늘 날짜와 우리 이름이 적혀 있었다.' },
+    { role: 'char', data: '리제의 표정이 굳어졌다. "누군가 우리가 이곳에 올 것을 미리 알고 함정을 파 둔 모양입니다."' },
+  ];
+
+  // 대화 뒤에 52개 후행 프롬프트 세그먼트가 붙는 리제·사람인가 패턴
+  const contentsWithTrailing = [
+    ...dialogueTurns.map((m) => ({ role: m.role === 'char' ? 'model' : 'user', parts: [{ text: m.data }] })),
+  ];
+  for (let i = 1; i <= 52; i++) {
+    contentsWithTrailing.push({
+      role: i % 2 === 1 ? 'user' : 'model',
+      parts: [{ text: `[Trailing Preset Rule #${i}] Follow formatting guideline block ${i} strictly without repeating OOC notes.` }],
+    });
+  }
+
+  const chatObj = { id: 'rize-room-176', message: dialogueTurns };
+  const chatSig = core.buildChatObjDialogueFingerprint(chatObj);
+  const reqBody = JSON.stringify({
+    systemInstruction: { parts: [{ text: 'Main RP narrator system rules for harbor mystery story.' }] },
+    contents: contentsWithTrailing,
+  });
+  const req = core.classifyAndExtractRequest(reqBody, carbonUrl);
+
+  // 1) chatObj 2차 화이트리스트: 기존 24세그먼트 컷이라면 52개 후행 세그먼트 때문에 mismatch였으나 이제 100% matched!
+  const chatMatch = core.matchFetchReqAgainstChatObjSig(req, chatSig);
+  assert.equal(chatMatch.status, 'matched', `52 trailing segments must still match chatObj (got ${JSON.stringify(chatMatch)})`);
+  assert.ok(chatMatch.matchedCount >= 2, `Expected >=2 matched buckets, got ${chatMatch.matchedCount}`);
+
+  // 2) beforeRequest 1차 화이트리스트: 기존 16세그먼트 컷 제거 -> 52개 후행 세그먼트에도 100% matched!
+  const emitMessages = [
+    { role: 'system', content: 'Main RP narrator system rules for harbor mystery story.' },
+    ...dialogueTurns.map((m) => ({ role: m.role === 'char' ? 'assistant' : 'user', content: m.data })),
+  ];
+  const emitSig = core.buildBeforeRequestMainFingerprint(emitMessages);
+  const beforeMatch = core.matchFetchReqAgainstBeforeRequestSig(req, emitSig);
+  assert.equal(beforeMatch.status, 'matched', `52 trailing segments must match beforeRequest emitSig (got ${JSON.stringify(beforeMatch)})`);
+  assert.equal(beforeMatch.lastUserMatched, true, 'lastUserMatched must be found beyond trailing 3 segments');
+
+  // 3) ingestFetchLogs E2E: 리제/사람인가 요청은 메인 유지 + 미등록 OOC 보조 챗은 여전히 chat_context_mismatch 격리
+  const store = core.createSessionStore();
+  const alienOocBody = JSON.stringify({
+    systemInstruction: { parts: [{ text: 'Secret side character planner assistant for unrelated lore notes.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: 'Summarize market prices of wheat and timber across northern provinces for chapter outline.' }] },
+      { role: 'model', parts: [{ text: 'Northern timber rose by twelve percent while harbor grain tariffs remained flat.' }] },
+      { role: 'user', parts: [{ text: 'Now list three merchant guild rivals with conflicting trade routes and debts.' }] },
+    ],
+  });
+  core.ingestFetchLogs(
+    store,
+    [
+      { url: carbonUrl, status: 200, body: alienOocBody, response: okGem, timestamp: t0 + 2000 },
+      { url: carbonUrl, status: 200, body: reqBody, response: okGem, timestamp: t0 },
+    ],
+    'rize-room-176',
+    { chatObj, nowMs: t0 + 3000 }
+  );
+  assert.equal(store.mainHistory.length, 1, 'Main RP with 52 trailing segments must remain in mainHistory');
+  assert.equal(store.pluginLanes.size, 1, 'Unrelated multi-turn OOC call must still be isolated to pluginLanes');
+  const isolatedLane = [...store.pluginLanes.values()][0];
+  assert.equal(isolatedLane.history[0].auxReason, 'chat_context_mismatch');
+
+  // 4) Export (AI Consult: main / plugin_summary / sub-lane + Safe Diagnostic Report) auxReason 표기 & RP 본문 0% 유출 검증
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, ttlMode: 'auto', chibiTone: false };
+  const stMain = core.evaluateGuardStatus(store.history, cfg, 'rize-room-176');
+  const consultMain = core.buildAiConsultExport(store.history, stMain, cfg, 'rize-room-176', store.diagnostics, {
+    scope: 'main',
+    store,
+  });
+  const consultPluginSum = core.buildAiConsultExport(store.history, stMain, cfg, 'rize-room-176', store.diagnostics, {
+    scope: 'plugin_summary',
+    store,
+  });
+  const stLane = core.evaluateGuardStatus(isolatedLane.history, cfg, 'rize-room-176', { scope: isolatedLane.laneId, lane: isolatedLane });
+  const consultSubLane = core.buildAiConsultExport(isolatedLane.history, stLane, cfg, 'rize-room-176', store.diagnostics, {
+    scope: isolatedLane.laneId,
+    store,
+    lane: isolatedLane,
+  });
+  const safePlugSum = core.buildSafeDiagnosticReport(store.history, stMain, cfg, 'rize-room-176', store.diagnostics, {
+    scope: 'plugin_summary',
+    store,
+  });
+  const safeSubLane = core.buildSafeDiagnosticReport(isolatedLane.history, stLane, cfg, 'rize-room-176', store.diagnostics, {
+    scope: isolatedLane.laneId,
+    store,
+    lane: isolatedLane,
+  });
+
+  for (const [name, txt] of [
+    ['consultMain', consultMain],
+    ['consultPluginSum', consultPluginSum],
+    ['consultSubLane', consultSubLane],
+    ['safePlugSum', safePlugSum],
+    ['safeSubLane', safeSubLane],
+  ]) {
+    assert.ok(txt.includes('chat_context_mismatch'), `${name} must include auxReason chat_context_mismatch`);
+    assert.equal(txt.includes('지하 보관실'), false, `${name} must NOT leak main RP prose`);
+    assert.equal(txt.includes('wheat and timber'), false, `${name} must NOT leak aux prose`);
+  }
+});
+
+// T177. buildChatObjDialogueFingerprint CoT/style/HTML주석 선행 제거 + 선두 미닫힘/고아 닫는 태그 + 본문 중간 미닫힘 보존 + ReDoS 내성
+test('T177: v0.7.9 strips <Thoughts>/<thinking>/<style>/HTML comments before 1200-char slicing with O(n) ReDoS immunity and unclosed-tag edge safety', () => {
+  const carbonUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const longCot = `<Thoughts>\n${'Internal chain-of-thought reasoning step about character pacing and foreshadowing. '.repeat(60)}\n</Thoughts>`;
+  const longStyle = `<STYLE type="text/css">\n${'.status-panel-box { border: 1px solid #334155; padding: 8px; }\n'.repeat(55)}\n</STYLE>`;
+  const htmlComment = `<!-- hidden tracker metadata ${'x'.repeat(1800)} -->`;
+
+  const realLine1 = '나는 눈보라가 몰아치는 북쪽 관측소 지붕 위로 올라가 얼어붙은 안테나를 손으로 두드렸다.';
+  const realLine2 = '설희는 뜨거운 보온병을 건네며 무전기 주파수를 142.8 메가헤르츠로 천천히 맞추었다.';
+  const realLine3 = '잡음 너머로 남쪽 기지에서 보내는 모스 부호가 세 번 연속으로 또렷하게 울려 퍼졌다.';
+
+  const chatObjWithHeavyMarkup = {
+    id: 'cot-room-177',
+    message: [
+      { role: 'char', data: `${longCot}\n${realLine1}\n${longStyle}` },
+      { role: 'char', data: `<THINKING>\n${'Plan emotional beat carefully. '.repeat(90)}\n</THINKING>\n${htmlComment}\n${realLine2}\n${longStyle}` },
+      { role: 'char', data: `${longCot}\n${realLine3}` },
+      // 선두 미닫힘 CoT 태그 -> 대사 지문 오염 금지 (버킷 미생성)
+      { role: 'char', data: `<Thoughts>Unclosed interrupted stream reasoning only without any closing tag ${'alpha beta gamma '.repeat(40)}` },
+    ],
+  };
+
+  const chatSig = core.buildChatObjDialogueFingerprint(chatObjWithHeavyMarkup);
+  assert.equal(chatSig.usableCount, 3, 'All 3 real messages buried between >4KB CoT/style blocks must produce buckets, excluding unclosed leading CoT');
+
+  // API 요청에는 CoT/style 없이 실제 대사만 전송 -> 100% matched!
+  const apiReq = core.classifyAndExtractRequest(
+    JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Arctic outpost story narrator.' }] },
+      contents: [
+        { role: 'model', parts: [{ text: realLine1 }] },
+        { role: 'model', parts: [{ text: realLine2 }] },
+        { role: 'model', parts: [{ text: realLine3 }] },
+      ],
+    }),
+    carbonUrl
+  );
+  const m = core.matchFetchReqAgainstChatObjSig(apiReq, chatSig);
+  assert.equal(m.status, 'matched', `API request without CoT/style must match markup-heavy chatObj (got ${JSON.stringify(m)})`);
+  assert.equal(m.matchedCount, 3);
+
+  // 엣지케이스: 선두 고아 닫는 태그(앞 CoT 폐기 + 뒤 본문 보존) & 본문 중간 미닫힘 <think>(뒤 본문 보존)
+  const orphanCleaned = core.stripNonDialogueMarkupForProbe('leaked cot preamble</Thoughts>\n실제 대사가 여기부터 시작됩니다.');
+  assert.equal(orphanCleaned.includes('leaked cot preamble'), false, 'Leading orphan </Thoughts> preamble must be dropped');
+  assert.ok(orphanCleaned.includes('실제 대사가 여기부터 시작됩니다.'), 'Dialogue after orphan </Thoughts> must survive');
+
+  const midUnclosed = core.stripNonDialogueMarkupForProbe('그녀가 물었다. What do you <think> about this? 나는 고개를 끄덕였다.');
+  assert.ok(midUnclosed.includes('나는 고개를 끄덕였다.'), 'Unclosed <think> mid-prose must NOT wipe subsequent dialogue');
+
+  const unclosedLeading = core.stripNonDialogueMarkupForProbe('   <thinking>only internal thoughts forever');
+  assert.equal(unclosedLeading.trim(), '', 'Leading unclosed <thinking> must be stripped cleanly');
+
+  // ReDoS 내성: 10,000개 미닫힘 <Thoughts> 태그도 선형 시간(<150ms) 완료
+  const evilInput = '<Thoughts>'.repeat(10000) + 'tail_prose_marker';
+  const tStart = Date.now();
+  const evilOut = core.stripNonDialogueMarkupForProbe(evilInput);
+  const elapsedMs = Date.now() - tStart;
+  assert.equal(evilOut.trim(), '', 'Leading repeated unclosed <Thoughts> must strip in linear time');
+  assert.ok(elapsedMs < 150, `stripNonDialogueMarkupForProbe must be O(n) ReDoS-safe, took ${elapsedMs}ms`);
+});
+
+// T178. PocketRisu 2MB 로그 절단 1단계 복구(repaired) + 홀수 백슬래시 경계 보정 + inlineData 불변 구간 해시(거짓 프리픽스 파손 0건)
+test('T178: v0.7.9 repairs PocketRisu 2MB omitted-marker JSON (including odd-backslash boundary) and stabilizes inlineData hashes across turns', () => {
+  const carbonUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const t0 = 1765860000000;
+  const okGem = JSON.stringify({
+    usageMetadata: { promptTokenCount: 120000, cachedContentTokenCount: 108000, candidatesTokenCount: 350 },
+  });
+
+  // 1) 홀수 개 백슬래시 경계 이스케이프 보정 테스트
+  const oddBsRaw = '{"model":"gemini-4-carbon","contents":[{"role":"user","parts":[{"text":"prefix\\\\\\\n\n...[950 KB omitted]...\n\nsuffix"}]}]}';
+  const repairedOdd = core.repairPocketRisuTruncatedJson(oddBsRaw);
+  assert.ok(repairedOdd && repairedOdd.parsed && Array.isArray(repairedOdd.parsed.contents), 'Odd-backslash omitted marker must repair cleanly');
+
+  // 2) 대용량 inlineData (PDF) 절단 2턴 연속: 매 턴 omitted 바이트 수와 남은 길이가 변해도 프리픽스 100% 일치 (거짓 파손 경보 0건!)
+  const pdfHead = 'JVBERi0xLjcK' + 'A'.repeat(400);
+  const pdfTail = 'Z'.repeat(400) + 'JSVFT0YK';
+  const makeTruncatedPdfBody = (omittedKb, midJunkLen, extraTurns) => {
+    const dataWithMarker = `${pdfHead}${'M'.repeat(midJunkLen)}\n\n...[ ${omittedKb} KB omitted ]...\n\n${'N'.repeat(midJunkLen)}${pdfTail}`;
+    const contents = [
+      { role: 'user', parts: [{ inlineData: { mimeType: 'application/pdf', data: dataWithMarker } }, { text: '이 PDF 문서를 분석해 줘.' }] },
+      { role: 'model', parts: [{ text: '문서 핵심 요약을 정리해 드리겠습니다.' }] },
+      ...extraTurns,
+    ];
+    // raw JSON 문자열 안에 literal newline 마커가 그대로 들어간 PocketRisu 절단 상태 시뮬레이션
+    return JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Document analyst assistant.' }] },
+      contents,
+    }).replace(/\\n\\n\.\.\.\[ (\d+) KB omitted \]\.\.\.\\n\\n/g, '\n\n...[$1 KB omitted]...\n\n');
+  };
+
+  const turn1Body = makeTruncatedPdfBody(1240, 300, []);
+  const turn2Body = makeTruncatedPdfBody(1318, 120, [
+    { role: 'user', parts: [{ text: '3장 결론 부분만 더 자세히 설명해 줘.' }] },
+  ]);
+
+  // 원본 rawBody는 literal newline 때문에 일반 JSON.parse 실패 상태임을 확인
+  assert.throws(() => JSON.parse(turn1Body), 'Simulated PocketRisu truncated body must fail raw JSON.parse');
+
+  const cls1 = core.classifyFetchLogEntry(turn1Body, carbonUrl);
+  assert.equal(cls1.kind, 'llm');
+  assert.equal(cls1.req.bodyTruncated, 'repaired');
+  assert.equal(cls1.req.truncatedRawOnly, false);
+
+  const store = core.createSessionStore();
+  core.ingestFetchLogs(store, [{ url: carbonUrl, status: 200, body: turn1Body, response: okGem, timestamp: t0 }], 'pdf-room-178');
+  core.ingestFetchLogs(
+    store,
+    [
+      { url: carbonUrl, status: 200, body: turn2Body, response: okGem, timestamp: t0 + 15000 },
+      { url: carbonUrl, status: 200, body: turn1Body, response: okGem, timestamp: t0 },
+    ],
+    'pdf-room-178'
+  );
+
+  assert.equal(store.mainHistory.length, 2);
+  const latest = store.mainHistory[0];
+  assert.equal(latest.bodyTruncated, 'repaired');
+  assert.equal(latest.diff.comparable, true);
+  assert.equal(latest.diff.prefixMatchPct, 100, `Repaired inlineData must keep 100% prefix match across varying omitted sizes (got ${latest.diff.prefixMatchPct}%)`);
+  assert.equal(latest.rawMetaDiag, null, 'Repaired body must suppress false rawMetaDiag diffs');
+  const st = core.evaluateGuardStatus(store.history, { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'pdf-room-178');
+  assert.notEqual(st.severity, 'warn', 'Repaired 2MB inlineData turn must NOT trigger false prefix break warning');
+});
+
+// T179. PocketRisu 2MB 구조적 절단 2단계 폴백(structural · 실측 전용) + lastMainByChat/화이트리스트/Tier5B 보호 + 비채팅 배제
+test('T179: v0.7.9 handles structurally broken PocketRisu 2MB logs as measured-only without poisoning lastMainByChat or misclassifying as aux', () => {
+  const carbonUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const claudeUrl = 'https://api.anthropic.com/v1/messages';
+  const t0 = 1765870000000;
+  const okGem1 = JSON.stringify({
+    usageMetadata: { promptTokenCount: 100000, cachedContentTokenCount: 80000, candidatesTokenCount: 250 },
+  });
+  const okGem2 = JSON.stringify({
+    usageMetadata: { promptTokenCount: 140000, cachedContentTokenCount: 119000, candidatesTokenCount: 300 },
+  });
+  const okAnth = JSON.stringify({
+    usage: { input_tokens: 10000, cache_read_input_tokens: 90000, cache_creation_input_tokens: 0, output_tokens: 200 },
+  });
+
+  const chatObj = {
+    id: 'struct-room-179',
+    message: [
+      { role: 'user', data: '우리는 항구 창고에서 발견한 오래된 지도 두 장을 테이블에 나란히 펼쳐 놓았다.' },
+      { role: 'char', data: '그녀는 돋보기로 등대 좌표와 해류 표시를 대조하며 숨겨진 암초 위치를 짚어냈다.' },
+      { role: 'user', data: '이제 첨부한 항해 도면 PDF 두 권과 방금 찍은 사진까지 함께 대조해 보자.' },
+    ],
+  };
+
+  const turn1Normal = JSON.stringify({
+    systemInstruction: { parts: [{ text: 'Long harbor adventure narrator with full map lore.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: chatObj.message[0].data }] },
+      { role: 'model', parts: [{ text: chatObj.message[1].data }] },
+    ],
+  });
+
+  // 2턴: 복수 PDF로 JSON 구조 괄호 자체가 중간 절단되어 1단계 치환 후에도 JSON.parse 실패하는 극단 케이스
+  const turn2Structural =
+    '{"systemInstruction":{"parts":[{"text":"Long harbor adventure narrator with full map lore."}]},"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0xLjc' +
+    '\n\n...[2450 KB omitted]...\n\n' +
+    'broken_mid_object_without_closing_bracket"}]}';
+
+  const turn3Normal = JSON.stringify({
+    systemInstruction: { parts: [{ text: 'Long harbor adventure narrator with full map lore.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: chatObj.message[0].data }] },
+      { role: 'model', parts: [{ text: chatObj.message[1].data }] },
+      { role: 'user', parts: [{ text: chatObj.message[2].data }] },
+    ],
+  });
+
+  // 비채팅 구조적 절단(:embedContent)은 반드시 ignored_media로 배제!
+  const embedStructural = '{"content":{"parts":[{"text":"abc\n\n...[1800 KB omitted]...\n\nxyz"}]';
+  const embedRes = core.classifyFetchLogEntry(
+    embedStructural,
+    'https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent'
+  );
+  assert.equal(embedRes.kind, 'ignored_media');
+  assert.equal(embedRes.mediaType, 'embedding');
+
+  // 2단계 수용 검증
+  const cls2 = core.classifyFetchLogEntry(turn2Structural, carbonUrl);
+  assert.equal(cls2.kind, 'llm');
+  assert.equal(cls2.req.bodyTruncated, 'structural');
+  assert.equal(cls2.req.truncatedRawOnly, true);
+
+  const store = core.createSessionStore();
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, ttlMode: 'auto', chibiTone: false };
+  // Turn 1 (정상)
+  core.ingestFetchLogs(
+    store,
+    [{ url: carbonUrl, status: 200, body: turn1Normal, response: okGem1, timestamp: t0 }],
+    'struct-room-179',
+    { chatObj, nowMs: t0 + 1000 }
+  );
+  // Turn 2 (10초 뒤 구조적 절단 -> Tier 5B post_main_oneshot & 2차 chat_context_mismatch 오강등 0%, 실측 85% 수집, lastMainByChat 보존!)
+  core.ingestFetchLogs(
+    store,
+    [
+      { url: carbonUrl, status: 200, body: turn2Structural, response: okGem2, timestamp: t0 + 10000 },
+      { url: carbonUrl, status: 200, body: turn1Normal, response: okGem1, timestamp: t0 },
+    ],
+    'struct-room-179',
+    { chatObj, nowMs: t0 + 11000 }
+  );
+  assert.equal(store.mainHistory.length, 2, 'Structural truncated turn must stay in mainHistory (never demoted to plugin)');
+  assert.equal(store.pluginLanes.size, 0, 'Structural truncated turn must NOT create false plugin lane');
+  const t2Entry = store.mainHistory[0];
+  assert.equal(t2Entry.bodyTruncated, 'structural');
+  assert.equal(t2Entry.truncatedRawOnly, true);
+  assert.equal(t2Entry.usage.found, true);
+  assert.equal(t2Entry.usage.hitPct, 85);
+  assert.equal(t2Entry.diff.comparable, false);
+  assert.equal(t2Entry.diff.causeCode, 'truncated_log_measured_only');
+  assert.ok(t2Entry.diff.causeLabel.includes('PocketRisu 2MB 로그 절단'));
+
+  const st2 = core.evaluateGuardStatus(store.history, cfg, 'struct-room-179', { nowMs: t0 + 15000 });
+  assert.equal(st2.measuredHitPct, 85, 'Measured hit rate must aggregate on structural truncated turn');
+  assert.ok(st2.totalSavedUsd > 0, 'Cost savings must aggregate on structural truncated turn');
+  assert.ok(st2.ttlInfo !== null, 'TTL info must remain active on structural truncated turn');
+  assert.equal(st2.severity, 'ok', 'Structural truncated turn must NOT trigger red prefix break warning');
+
+  // Turn 3 (다시 정상 턴 -> 2턴이 lastMainByChat을 오염시키지 않아 1턴 대비 100% 정상 Diff 비교!)
+  core.ingestFetchLogs(
+    store,
+    [
+      { url: carbonUrl, status: 200, body: turn3Normal, response: okGem2, timestamp: t0 + 25000 },
+      { url: carbonUrl, status: 200, body: turn2Structural, response: okGem2, timestamp: t0 + 10000 },
+      { url: carbonUrl, status: 200, body: turn1Normal, response: okGem1, timestamp: t0 },
+    ],
+    'struct-room-179',
+    { chatObj, nowMs: t0 + 26000 }
+  );
+  assert.equal(store.mainHistory.length, 3);
+  assert.equal(store.mainHistory[0].diff.comparable, true, 'Turn 3 must compare against preserved Turn 1 baseline');
+  assert.equal(store.mainHistory[0].diff.prefixMatchPct, 100, 'Turn 3 must get 100% prefix match against Turn 1');
+
+  // Anthropic 구조적 절단 시 가짜 BP0 경보 차단
+  const anthStore = core.createSessionStore();
+  const anthStruct = '{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"document","source":{"data":"JVBERi0\n\n...[2200 KB omitted]...\n\nbroken"}]';
+  core.ingestFetchLogs(anthStore, [{ url: claudeUrl, status: 200, body: anthStruct, response: okAnth, timestamp: t0 }], 'anth-179');
+  const stAnth = core.evaluateGuardStatus(anthStore.history, cfg, 'anth-179', { nowMs: t0 + 5000 });
+  assert.equal(stAnth.noCacheControlWarn, false, 'Anthropic structural truncated log must NOT emit false BP0 warning');
+
+  // Export 안전 표기 확인
+  const consultTxt = core.buildAiConsultExport(store.history, st2, cfg, 'struct-room-179', store.diagnostics, { scope: 'main', store });
+  assert.ok(consultTxt.includes('truncated_log_measured_only'), 'AI consult export must include truncated_log_measured_only');
+  assert.ok(consultTxt.includes('로그절단=structural'), 'AI consult export must include 로그절단=structural');
+});
+
+// T180. summarizeUnrecognizedLog 7종 세분화(PRIVACY_HITS=0) + emptyBodySkippedCount/pipeFetchLogShiftSuspectCount + 빈 화면 진단/스트리밍 배너 VM E2E
+await asyncTest('T180: v0.7.9 classifies non-json unrecognized shapes with zero body leakage, tracks emptyBodySkipped & pipeFetchLog shifts, and renders updated UI banners', async () => {
+  const secretToken = 'SUPER_SECRET_RP_BODY_NEVER_EXPOSE_987654';
+  const cases = [
+    ['non-json:pocketrisu-truncated(', `not-json ${secretToken}\n\n...[1024 KB omitted]...\n\nend`],
+    ['non-json:binary(', `%PDF-1.7\x00\x01${secretToken}`],
+    ['non-json:truncated-json(', `{"broken":"${secretToken}`],
+    ['non-json:null', 'null'],
+    ['non-json:null', null],
+    ['non-json:quoted-str(', `"${secretToken}"`],
+    ['non-json:form(', `grant_type=token&secret=${secretToken}`],
+    ['non-json(len=', `plain unexpected text ${secretToken}`],
+  ];
+  for (const [expectedShape, body] of cases) {
+    const summary = core.summarizeUnrecognizedLog({ url: 'https://api.openai.com/v1/unknown', status: 200, body });
+    assert.ok(summary.includes(expectedShape), `Expected ${expectedShape} in: ${summary}`);
+    assert.equal(summary.includes(secretToken), false, `PRIVACY_HITS=0 violated in summarizeUnrecognizedLog: ${summary}`);
+  }
+
+  // emptyBodySkippedCount & pipeFetchLogShiftSuspectCount 감지 + 정상 OpenAI embedding 오탐 배제
+  const store = core.createSessionStore();
+  const gemUsage = JSON.stringify({
+    usageMetadata: { promptTokenCount: 40000, cachedContentTokenCount: 32000, candidatesTokenCount: 150 },
+  });
+  const sseUsage = `data: ${JSON.stringify({ usage: { prompt_tokens: 30000, prompt_tokens_details: { cached_tokens: 25000 }, completion_tokens: 120 } })}\n\n`;
+  const normalEmbedUsage = JSON.stringify({
+    object: 'list',
+    data: [{ embedding: [0.1, 0.2] }],
+    usage: { prompt_tokens: 12, total_tokens: 12 },
+  });
+  core.ingestFetchLogs(
+    store,
+    [
+      // 빈 바디 #1 (LLM usage 덮어쓰임 -> shift suspect +1)
+      { url: 'https://example.com/ping', status: 200, body: '', response: gemUsage },
+      // 빈 바디 #2 (일반 응답 -> emptyBodySkipped만 +1)
+      { url: 'https://example.com/favicon.ico', status: 200, body: '   ', response: 'OK' },
+      // 비채팅 image 슬롯에 LLM SSE usage 덮어쓰임 -> shift suspect +1
+      { url: 'https://image.novelai.net/ai/generate-image', status: 200, body: JSON.stringify({ action: 'generate', input: 'cat' }), response: sseUsage },
+      // 정상 OpenAI embedding 응답 -> 밀림 오탐 금지!
+      { url: 'https://api.openai.com/v1/embeddings', status: 200, body: JSON.stringify({ model: 'text-embedding-3-small', input: ['hello'] }), response: normalEmbedUsage },
+      // 미인식 non-json (일반 응답)
+      { url: 'https://api.openai.com/v1/other', status: 200, body: 'not-json-plain-text', response: 'ok' },
+    ],
+    'diag-room-180'
+  );
+  assert.equal(store.diagnostics.emptyBodySkippedCount, 2, 'Must count 2 empty-body skipped logs');
+  assert.equal(store.diagnostics.pipeFetchLogShiftSuspectCount, 2, 'Must detect 2 shifted LLM usages (1 empty + 1 image) without false-positiving normal OpenAI embeddings');
+
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, ttlMode: 'auto', chibiTone: false };
+  const stEmpty = core.evaluateGuardStatus(store.history, cfg, 'diag-room-180');
+  const consultEmpty = core.buildAiConsultExport(store.history, stEmpty, cfg, 'diag-room-180', store.diagnostics, { scope: 'main', store });
+  assert.ok(consultEmpty.includes('빈 바디 스킵=2건'), `Export must show emptyBodySkippedCount: ${consultEmpty}`);
+  assert.ok(consultEmpty.includes('pipeFetchLog 밀림 의심=2건'), `Export must show pipeFetchLogShiftSuspectCount: ${consultEmpty}`);
+
+  // VM E2E: 빈 화면 진단 박스 + 스트리밍 환경 감지 배너 문구 확인
+  const hEmpty = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [
+      { url: 'https://example.com/ping', status: 200, body: '', response: gemUsage },
+      { url: 'https://example.com/health', status: 200, body: '', response: 'ok' },
+    ],
+  });
+  try {
+    await hEmpty.bootSettle();
+    await hEmpty.openDashboard();
+    await hEmpty.triggerScanViaOutputHook();
+    await hEmpty.advanceTime(200);
+    const emptyHtml = hEmpty.mockDocument.body.innerHTML;
+    assert.ok(emptyHtml.includes('빈 바디 스킵: 2건'), 'Empty dashboard diagnostics box must show emptyBodySkippedCount');
+    assert.ok(emptyHtml.includes('pipeFetchLog 밀림 의심: 1건'), 'Empty dashboard diagnostics box must show pipeFetchLogShiftSuspectCount');
+  } finally {
+    await hEmpty.triggerUnload();
+  }
+
+  const streamBody = JSON.stringify({
+    model: 'gemini-4-carbon',
+    stream: true,
+    contents: [{ role: 'user', parts: [{ text: 'Streaming test message '.repeat(20) }] }],
+  });
+  const hStream = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [
+      { url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent', status: 200, body: streamBody, response: 'Streamed Fetch' },
+      { url: 'https://example.com/ping', status: 200, body: '', response: gemUsage },
+    ],
+  });
+  try {
+    await hStream.bootSettle();
+    await hStream.openDashboard();
+    await hStream.triggerScanViaOutputHook();
+    await hStream.advanceTime(200);
+    const streamHtml = hStream.mockDocument.body.innerHTML;
+    assert.ok(streamHtml.includes('Node 로컬리스'), 'Opaque stream banner must mention Node 로컬리스');
+    assert.ok(streamHtml.includes('nativeFetch'), 'Opaque stream banner must mention nativeFetch');
+    assert.ok(streamHtml.includes('pipeFetchLog'), 'Opaque stream banner must mention pipeFetchLog');
+    assert.ok(streamHtml.includes('Streamed Fetch'), 'Opaque stream banner must mention Streamed Fetch');
+    assert.ok(streamHtml.includes('비스트리밍'), 'Opaque stream banner must guide non-streaming 2~3 turn test');
+  } finally {
+    await hStream.triggerUnload();
+  }
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);

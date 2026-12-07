@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.7.8
+//@version 0.7.9
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.8
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.9
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,9 +40,11 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.7.8';
+  const PLUGIN_VERSION = '0.7.9';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
+  const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
+  const LUCHAN_LEASE_TTL_MS = 15000; // Lu-chan 12,000ms lease + 3,000ms grace
   const MAX_ASSIST_CHATS = 12;
   const MAX_ASSIST_TELEMETRY_HISTORY = 10;
   const MAX_LORE_ANCHORS = 60;
@@ -145,12 +147,53 @@
     return `${s.length}:${fnv1aHex(s)}`;
   }
 
+  const POCKETRISU_OMITTED_TOKEN = '__POCKETRISU_OMITTED__';
+  const POCKETRISU_OMITTED_TEST_RE = /\r?\n\r?\n\.\.\.\[[^\r\n\]]{1,64}\bomitted\b[^\r\n\]]{0,32}\]\.\.\.\r?\n\r?\n/i;
+  const POCKETRISU_OMITTED_REPLACE_RE = /\r?\n\r?\n\.\.\.\[[^\r\n\]]{1,64}\bomitted\b[^\r\n\]]{0,32}\]\.\.\.\r?\n\r?\n/gi;
+
+  function hasPocketRisuOmittedMarker(raw) {
+    return typeof raw === 'string' && POCKETRISU_OMITTED_TEST_RE.test(raw);
+  }
+
   function sampleHash(str) {
     const s = String(str || '');
     const len = s.length;
     if (len <= 768) return `${len}:${fnv1aHex(s)}`;
     const mid = Math.floor(len / 2) - 128;
     return `${len}:${fnv1aHex(s.slice(0, 256))}${fnv1aHex(s.slice(mid, mid + 256))}${fnv1aHex(s.slice(-256))}`;
+  }
+
+  function sampleInlinePayloadHash(str, mime) {
+    const s = String(str || '');
+    if (!s.includes(POCKETRISU_OMITTED_TOKEN)) return sampleHash(s);
+    const firstIdx = s.indexOf(POCKETRISU_OMITTED_TOKEN);
+    const lastIdx = s.lastIndexOf(POCKETRISU_OMITTED_TOKEN);
+    const headRaw = firstIdx >= 0 ? s.slice(0, Math.min(256, firstIdx)) : s.slice(0, 256);
+    const tailStart =
+      lastIdx >= 0 ? Math.max(lastIdx + POCKETRISU_OMITTED_TOKEN.length, s.length - 256) : Math.max(0, s.length - 256);
+    const tailRaw = s.slice(tailStart);
+    const mimeTag = String(mime || 'bin').trim() || 'bin';
+    return `omitted:${fnv1aHex(`${mimeTag}|${headRaw}`)}${fnv1aHex(tailRaw)}`;
+  }
+
+  function repairPocketRisuTruncatedJson(rawBody) {
+    if (!hasPocketRisuOmittedMarker(rawBody)) return null;
+    const replaced = rawBody.replace(POCKETRISU_OMITTED_REPLACE_RE, (match, offset, str) => {
+      let bs = 0;
+      for (let k = offset - 1; k >= 0 && str[k] === '\\'; k--) bs++;
+      return (bs % 2 === 1 ? '\\' : '') + POCKETRISU_OMITTED_TOKEN;
+    });
+    const parsed = safeJsonParse(replaced);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return { parsed, replaced };
+  }
+
+  function formatAuxReasonTag(reason) {
+    const safe = String(reason || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_.:-]/g, '')
+      .slice(0, 48);
+    return safe || '';
   }
 
   function safeJsonParse(raw) {
@@ -654,12 +697,12 @@
       '(?:\\bx-[a-z0-9_-]{0,24}(?:api[_-]?key|token|auth|secret|key)|\\brisu[_-]?auth|(?:anthropic|openai|proxy)[_-]?(?:api[_-]?key|key|token|secret|pass(?:word)?)|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|bearer[_-]?token|client[_-]?secret|client[_-]?email|project[_-]?id|private[_-]?key(?:[_-]?id)?|set-cookie|cookie|secret|password|authorization)';
     // 1) 따옴표(또는 1~4중 이스케이프 따옴표 \", \\\")로 감싼 값: 공백 포함·짧은 시크릿(>=4자)까지 닫는 따옴표 직전까지 마스킹
     s = s.replace(
-      new RegExp(`(${secretKeyAlt}(?:\\\\{0,4}["'])?\\s*[:=]\\s*(\\\\{0,4}["']))(?!\\[REDACTED)(?:(?!\\2)[^\\r\\n]){4,240}(\\2)`, 'gi'),
+      new RegExp(`(${secretKeyAlt}(?:\\\\{0,4}["'])?\\s*[:=]\\s*(\\\\{0,4}["']))(?!\\[REDACTED)(?:(?!\\2)[^\\r\\n]){4,4096}(\\2)`, 'gi'),
       '$1[REDACTED]$3'
     );
     // 1b) 따옴표 감싼 단독 "token" / "auth" 비숫자 시크릿 값 (숫자 카운터 "token": 1024 나 일반 문장 token budget 오탐 방지)
     s = s.replace(
-      /((?:\\{0,4}["'])(?:token|auth)(?:\\{0,4}["'])\s*:\s*(\\{0,4}["']))(?!\[REDACTED|\d+\2)(?:(?!\2)[^\r\n]){6,240}(\2)/gi,
+      /((?:\\{0,4}["'])(?:token|auth)(?:\\{0,4}["'])\s*:\s*(\\{0,4}["']))(?!\[REDACTED|\d+\2)(?:(?!\2)[^\r\n]){6,4096}(\2)/gi,
       '$1[REDACTED]$3'
     );
     // 2) 따옴표 없는 키-값 시크릿
@@ -693,7 +736,7 @@
     );
     // 브래킷 IPv6 정식 IPv6 문법 검증 후 마스킹 -> [1:2:3]/[dead:beef:cafe]/[aa:bb:cc]/[09:5:32]/[18:44:07]/[:::]/[88276] 오탐 차단 및 ::ffff:사설IPv4 선행 손상 방지
     s = s.replace(
-      /\[((?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}|::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?(?:\/[^\s"'<>]*)?/gi,
+      /\[((?:[0-9a-fA-F]{0,4}:){2,8}[0-9a-fA-F]{0,4}|::ffff:(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?(?:\/[^\s"'<>]*)?/gi,
       (whole, inner) => (isValidIpv6Address(inner) ? '[REDACTED_IPV6]' : whole)
     );
     // 베어 ::ffff:IPv4-mapped IPv6 (사설 IPv4 규칙보다 먼저 매칭해 ::ffff:[REDACTED_PRIVATE_IP] 찌꺼기 방지)
@@ -711,11 +754,8 @@
       '[REDACTED_IP]'
     );
     s = s.replace(
-      /(^|[\s"'(\[=])(?:(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4})(?=$|[\s"',;)\]}])/g,
-      (whole, lead) => {
-        const body = whole.slice(lead.length);
-        return isValidIpv6Address(body) ? `${lead}[REDACTED_IPV6]` : whole;
-      }
+      /(^|[\s"'(\[=])((?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{0,4}|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4})(?:%[A-Za-z0-9._-]+)?(?:\/\d{1,3})?(?=$|[\s"',;)\]}]|\/)/g,
+      (whole, lead, addr) => (isValidIpv6Address(addr) ? `${lead}[REDACTED_IPV6]` : whole)
     );
     s = s.replace(/\blocalhost:\d{1,5}(?:\/[^\s"'<>]*)?/gi, '[REDACTED_LOCALHOST]');
     // Vertex AI 등 GCP 프로젝트·엔드포인트·튜닝모델·명시적캐시 리소스 ID 경로 마스킹
@@ -784,13 +824,14 @@
             const idata = item.inlineData || item.inline_data;
             const mime = idata.mimeType || idata.mime_type || 'bin';
             const dataStr = typeof idata.data === 'string' ? idata.data : '';
-            parts.push(`[inlineData:${mime}:${sampleHash(dataStr)}]${cpSuffix}`);
+            parts.push(`[inlineData:${mime}:${sampleInlinePayloadHash(dataStr, mime)}]${cpSuffix}`);
           } else if (item.type === 'image_url' && item.image_url) {
             const u = typeof item.image_url === 'string' ? item.image_url : String(item.image_url.url || '');
-            parts.push(`[image_url:${sampleHash(u)}]${cpSuffix}`);
-          } else if (item.type === 'image' && item.source) {
+            parts.push(`[image_url:${sampleInlinePayloadHash(u, 'image_url')}]${cpSuffix}`);
+          } else if ((item.type === 'image' || item.type === 'document') && item.source) {
+            const media = item.source.media_type || 'bin';
             const d = String(item.source.data || item.source.url || '');
-            parts.push(`[image:${item.source.media_type || 'bin'}:${sampleHash(d)}]${cpSuffix}`);
+            parts.push(`[${item.type}:${media}:${sampleInlinePayloadHash(d, media)}]${cpSuffix}`);
           } else if (item.functionCall || item.function_call) {
             parts.push(`[tool_call:${JSON.stringify(item.functionCall || item.function_call)}]${cpSuffix}`);
           } else if (item.functionResponse || item.function_response) {
@@ -1497,9 +1538,161 @@
     return null;
   }
 
+  function classifyPocketRisuStructuralFallback(rawBody, urlStr, ignoredModels, laneOverrides) {
+    if (!hasPocketRisuOmittedMarker(rawBody)) return null;
+    const trimmedStart = rawBody.trimStart();
+    if (!trimmedStart.startsWith('{')) return null;
+
+    const head = rawBody.slice(0, 8192);
+    const tail = rawBody.length > 8192 ? rawBody.slice(-4096) : '';
+    const modelMatch =
+      head.match(/"model"\s*:\s*"([^"\r\n]{1,120})"/i) || tail.match(/"model"\s*:\s*"([^"\r\n]{1,120})"/i);
+    const modelHint = String((modelMatch ? modelMatch[1] : '') || extractModelFromUrl(urlStr) || '').trim();
+
+    const mediaType = detectNonChatMediaType(null, null, urlStr, modelHint);
+    if (mediaType) {
+      return { kind: 'ignored_media', mediaType };
+    }
+
+    const hasContentsKey = /"contents"\s*:\s*[\[{]/.test(head);
+    const hasSysInstKey = /"(?:systemInstruction|system_instruction)"\s*:\s*[\[{"']/.test(head);
+    const hasMessagesKey = /"messages"\s*:\s*\[/.test(head);
+    const hasInputKey = /"input"\s*:\s*[\["]/.test(head);
+    const hasAnthropicKey = /"anthropic_version"\s*:|"system"\s*:\s*[\["]/.test(head);
+
+    // 헤드 기반 비채팅 구조 배제 (프록시 경유 시 URL이 일반 릴레이여도 오수용 차단)
+    if (!hasContentsKey && !hasMessagesKey) {
+      if (/^plugin:\/\//i.test(urlStr) && /"prompt_chat"\s*:\s*\[/.test(head)) {
+        return { kind: 'ignored_media', mediaType: 'plugin_bridge' };
+      }
+      if (/"query"\s*:\s*"/.test(head) && /"documents"\s*:\s*\[/.test(head)) {
+        return { kind: 'ignored_media', mediaType: 'rerank' };
+      }
+      if (/"parameters"\s*:\s*\{/.test(head) && /"(?:sampler|steps|negative_prompt|width)"\s*:/.test(head)) {
+        return { kind: 'ignored_media', mediaType: 'image' };
+      }
+      if (
+        hasInputKey &&
+        !/"(?:instructions|system_instruction|previous_response_id|previous_interaction_id)"\s*:/.test(head) &&
+        /"(?:encoding_format|dimensions)"\s*:/.test(head)
+      ) {
+        return { kind: 'ignored_media', mediaType: 'embedding' };
+      }
+    }
+
+    const isStdLlmUrl =
+      /(?::(?:stream)?generateContent\b|\/v1(?:beta)?\/(?:chat\/completions|messages|responses|interactions)\b|\/models\/[^/?#]+:(?:stream)?generateContent\b)/i.test(
+        urlStr
+      );
+    const hasLlmModelHint = Boolean(
+      modelHint &&
+        /(?:gemini|claude|opus|sonnet|haiku|gpt-|o[134]-|deepseek|qwen|llama|mistral|grok|kimi|glm|minimax)/i.test(modelHint)
+    );
+
+    if (!hasContentsKey && !hasSysInstKey && !hasMessagesKey && !hasInputKey && !isStdLlmUrl && !hasLlmModelHint) {
+      return null;
+    }
+
+    let format = 'unknown';
+    if (hasContentsKey || hasSysInstKey || /generateContent/i.test(urlStr)) {
+      format = 'gemini';
+    } else if (hasMessagesKey || /\/chat\/completions\b|\/v1\/messages\b/i.test(urlStr)) {
+      const isOpenAIChatEndpoint = /\/chat\/completions\b/i.test(urlStr);
+      const isAnthropicEndpoint = /\/v1\/messages\b/i.test(urlStr);
+      const looksAnthropic =
+        !isOpenAIChatEndpoint &&
+        (hasAnthropicKey || isAnthropicEndpoint || (/claude|opus|sonnet|haiku/i.test(modelHint) && !modelHint.includes('/')));
+      format = looksAnthropic ? 'anthropic' : 'openai';
+    } else if (hasInputKey || /\/responses\b|\/interactions\b/i.test(urlStr)) {
+      const isGeminiInteractions =
+        /\/interactions\b/i.test(urlStr) ||
+        /"(?:system_instruction|previous_interaction_id|generation_config)"\s*:/.test(head);
+      format = isGeminiInteractions ? 'gemini_interactions' : 'openai_responses';
+    } else if (/gemini/i.test(modelHint)) {
+      format = 'gemini';
+    } else if (/claude|opus|sonnet|haiku/i.test(modelHint) && !modelHint.includes('/')) {
+      format = 'anthropic';
+    } else {
+      format = 'openai';
+    }
+
+    const modelName = modelHint || 'unknown';
+    const streamRequested =
+      /"stream"\s*:\s*true\b/i.test(head) || /"stream"\s*:\s*true\b/i.test(tail) || /streamGenerateContent/i.test(urlStr);
+    const hasExplicitCache = /"(?:cachedContent|cached_content)"\s*:/.test(head);
+    const ccMatches = `${head}\n${tail}`.match(/"(?:cache_control|cacheControl)"\s*:/g);
+    const cacheBreakpointCount = ccMatches ? ccMatches.length : 0;
+    const cacheControlCount = cacheBreakpointCount + (hasExplicitCache ? 1 : 0);
+    const hasPrevResp = /"(?:previous_response_id|previous_interaction_id)"\s*:/.test(head);
+    const bodyHash = fnv1aHex(
+      `${format}|${modelName}|truncated|${rawBody.length}|${fnv1aHex(head.slice(0, 1024))}|${fnv1aHex(tail.slice(-1024))}`
+    );
+    const systemHash = `truncated:${fnv1aHex(head.slice(0, 512))}`;
+    const emptyPluginSig = {
+      templateKey: '',
+      displayName: '',
+      familySlug: 'unknown',
+      familyLabel: '',
+      instText: '',
+      normInstFullHash: '',
+      hasDiscriminator: false,
+      userContextHash: '',
+      userContextEstTokens: 0,
+    };
+
+    const baseReq = {
+      format,
+      model: modelName,
+      streamRequested,
+      cacheControlCount,
+      cacheBreakpointCount,
+      hasExplicitCache,
+      cacheRetention: null,
+      cacheControlTtl: null,
+      lastBpIdx: -1,
+      segments: [],
+      segmentCount: 0,
+      totalChars: rawBody.length,
+      estTokens: Math.max(1, Math.round(rawBody.length / 4)),
+      systemHash,
+      bodyHash,
+      assistantTurns: 0,
+      hasPrevResp,
+      hasStructuredContract: false,
+      explicitPluginMatch: false,
+      explicitHeaderAtByte0: false,
+      explicitPluginReason: null,
+      templateKey: '',
+      pluginSig: emptyPluginSig,
+      rawMeta: null,
+      bodyTruncated: 'structural',
+      truncatedRawOnly: true,
+    };
+
+    const cls = resolveLaneClassification(baseReq, ignoredModels, laneOverrides);
+    return {
+      kind: 'llm',
+      req: {
+        ...baseReq,
+        ...cls,
+      },
+    };
+  }
+
   function classifyFetchLogEntry(rawBody, url, ignoredModels, laneOverrides) {
     const urlStr = String(url || '');
-    const parsed0 = safeJsonParse(rawBody);
+    let bodyTruncated = null;
+    let parsed0 = safeJsonParse(rawBody);
+    if (!parsed0 && hasPocketRisuOmittedMarker(rawBody)) {
+      const repaired = repairPocketRisuTruncatedJson(rawBody);
+      if (repaired) {
+        parsed0 = repaired.parsed;
+        bodyTruncated = 'repaired';
+      } else {
+        const structural = classifyPocketRisuStructuralFallback(rawBody, urlStr, ignoredModels, laneOverrides);
+        if (structural) return structural;
+      }
+    }
     const body = unwrapPotentialProxyBody(parsed0);
     let innerCandidate = body;
     if (!innerCandidate && parsed0 && typeof parsed0 === 'object' && !Array.isArray(parsed0)) {
@@ -1618,6 +1811,7 @@
       const c1Parts = Array.isArray(c1Obj?.parts) ? c1Obj.parts : [];
       rawMeta = {
         format: 'gemini',
+        bodyTruncated: bodyTruncated || null,
         topKeys: sortedTopKeys.join(','),
         genConfigHash: fullHashWithLen(JSON.stringify(body.generationConfig ?? body.generation_config ?? null)),
         safetyHash: fullHashWithLen(JSON.stringify(body.safetySettings ?? body.safety_settings ?? null)),
@@ -1831,6 +2025,8 @@
       templateKey: pluginSig.templateKey,
       pluginSig,
       rawMeta: rawMeta || null,
+      bodyTruncated,
+      truncatedRawOnly: false,
     };
 
     const cls = resolveLaneClassification(baseReq, ignoredModels, laneOverrides);
@@ -1932,12 +2128,15 @@
         u.total_output_tokens !== undefined ||
         u.total_thought_tokens !== undefined;
 
-      // Vercel AI Gateway 등 OpenAI 호환 프록시가 cache_creation_input_tokens: 0 등을 병기해도 Anthropic 분기로 오인되지 않도록 차단
+      // Vercel AI Gateway 등 OpenAI 호환 프록시가 cache_creation_input_tokens: 0 등을 병기하거나
+      // OpenAI Responses API가 input_tokens_details를 생략해도 Anthropic 분기로 오인되지 않도록 차단
       const hasOpenAiShapeFields =
         u.prompt_tokens !== undefined ||
         u.prompt_tokens_details !== undefined ||
         u.completion_tokens !== undefined ||
         u.input_tokens_details !== undefined ||
+        u.output_tokens_details !== undefined ||
+        u.total_tokens !== undefined ||
         u.prompt_cache_hit_tokens !== undefined;
 
       const hasAnthropicFields =
@@ -3004,7 +3203,12 @@
     const evalNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
 
     // 3. Red/Guard preemption gate
-    const st = guardStatus || evaluateGuardStatus(history, cfg, activeChatKey, { nowMs: evalNow });
+    const st =
+      guardStatus ||
+      evaluateGuardStatus(history, cfg, activeChatKey, {
+        nowMs: evalNow,
+        ...(opts?.assistHistory ? { assistHistory: opts.assistHistory } : {}),
+      });
     if (st.severity === 'warn' || st.noCacheControlWarn) {
       return empty('guard_warn_active', { entryId: latest.id });
     }
@@ -3087,11 +3291,11 @@
     };
   }
 
-  function ackActiveWidgetBubble(store, history, config, activeChatKey) {
+  function ackActiveWidgetBubble(store, history, config, activeChatKey, opts) {
     if (!store) return null;
     const kind = store.activeBubbleKind;
     if (kind === 'warn') {
-      const st = evaluateGuardStatus(history, config || {}, activeChatKey);
+      const st = evaluateGuardStatus(history, config || {}, activeChatKey, opts);
       if (st.alertId) store.ackedAlertId = st.alertId;
     } else if (kind === 'ttl') {
       const allEligible = (history || []).filter((h) => h && h.isLikelyMain && h.laneKind !== 'plugin' && !h.isError);
@@ -3240,7 +3444,7 @@
     const hasOpaqueStream = Boolean(
       latest.usage && (latest.usage.mode === 'stream_opaque' || latest.usage.mode === 'sse_no_usage')
     );
-    const noCacheControlWarn = latest.format === 'anthropic' && latest.cacheControlCount === 0;
+    const noCacheControlWarn = latest.format === 'anthropic' && latest.cacheControlCount === 0 && !latest.truncatedRawOnly;
     const rawDeadzoneDiag = !isPluginScope && latest.geminiDeadzoneDiag?.detected ? latest.geminiDeadzoneDiag : null;
     const transitionMatch = !isPluginScope ? findAssistTransitionMatch(latest, rawDeadzoneDiag, opts?.assistHistory) : null;
     const isAssistTransition = Boolean(transitionMatch);
@@ -3276,6 +3480,7 @@
       'baseline',
       'plugin_payload_changed',
       'stateful_chain',
+      'truncated_log_measured_only',
     ]);
     const isRealPrefixBreak =
       !isAssistTransition && lastPrefixPct !== null && lastPrefixPct < prefixWarnPct && !benignCodes.has(latest.diff.causeCode);
@@ -3528,12 +3733,16 @@
               : latest.diff?.causeCode === 'plugin_payload_changed'
                 ? `플러그인 입력 갱신 (시스템 캐시 유지)`
                 : `프리픽스 ${lastPrefixPct}% 탄탄함니다! (실측은 비스트리밍 확인)`
-            : '기준 턴 기록 완료! 다음 턴부터 감시함니다!'
+            : latest.diff?.causeCode === 'truncated_log_measured_only'
+              ? 'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)'
+              : '기준 턴 기록 완료! 다음 턴부터 감시함니다!'
         : latestMeasuredHit !== null
           ? `캐시 정상 (실측 ${latestMeasuredHit}%)`
           : lastPrefixPct !== null
             ? `프리픽스 정상 (${lastPrefixPct}%)`
-            : '기준 턴 등록됨',
+            : latest.diff?.causeCode === 'truncated_log_measured_only'
+              ? 'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)'
+              : '기준 턴 등록됨',
       bubbleText: '',
       measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
       lowStreak,
@@ -3614,9 +3823,14 @@
         keyDiag = '시스템 앞부분 동적 변동';
       } else if (latest.diff?.causeCode === 'baseline') {
         keyDiag = '기준 턴 (1회 호출)';
+      } else if (latest.diff?.causeCode === 'truncated_log_measured_only') {
+        keyDiag = 'PocketRisu 2MB 로그 절단 (실측 전용)';
       } else if (latest.diff?.comparable) {
         keyDiag = sanitizeCauseLabelForSafeReport(latest.diff);
       }
+
+      const rawAuxReason = latest?.auxReason || turns.find((t) => t && t.auxReason)?.auxReason || null;
+      const auxReason = formatAuxReasonTag(rawAuxReason) || null;
 
       rows.push({
         laneId: lane.laneId,
@@ -3632,6 +3846,7 @@
         savedUsd: laneSaved,
         belowMinCacheTokens: belowMin,
         parallelPrefixInverted: Boolean(pHint),
+        auxReason,
         keyDiag,
         latestSeq: latest?._seq || 0,
         latestTs: latest?.ts || null,
@@ -3694,6 +3909,8 @@
         lastScanError: '',
         rawLogCount: 0,
         collapsedCount: 0,
+        emptyBodySkippedCount: 0,
+        pipeFetchLogShiftSuspectCount: 0,
         recognizedCount: 0,
         ignoredMediaCount: 0,
         ignoredMediaByType: {},
@@ -3768,17 +3985,29 @@
     return '';
   }
 
-  function collapseAdjacentDuplicateLogs(rawLogs) {
+  function collapseAdjacentDuplicateLogs(rawLogs, statsOut) {
     // RisuAI가 동일 1턴 요청을 fetchNative(status 없음, Streamed Fetch)와
     // 요청기(status 200, Streaming/JSON)로 연달아 2회 addFetchLog 하는 1쌍만 병합.
     // mergedPair 플래그로 이미 완료된 스트리밍 턴 뒤에 오는 동일 프롬프트 리롤을 절대 삼키지 않음!
     // 비-LLM 잡로그가 최신 20건을 밀어내는 경우를 방지해 최대 60건까지 스캔.
+    if (statsOut && typeof statsOut === 'object') {
+      statsOut.emptyBodySkippedCount = 0;
+      statsOut.emptyBodyUsageShiftCount = 0;
+    }
     const ordered = rawLogs.slice(0, 60).reverse(); // 오래된 것 -> 최신 순
     const merged = [];
     for (const raw of ordered) {
       if (!raw) continue;
       const bodyStr = normalizeLogBodyString(raw.body);
-      if (!bodyStr || !bodyStr.trim()) continue;
+      if (!bodyStr || !bodyStr.trim()) {
+        if (statsOut && typeof statsOut === 'object') {
+          statsOut.emptyBodySkippedCount++;
+          if (raw.response && parseResponseUsage(raw.response).found) {
+            statsOut.emptyBodyUsageShiftCount++;
+          }
+        }
+        continue;
+      }
       const log = bodyStr === raw.body ? raw : { ...raw, body: bodyStr };
       const fp = makeFastBodyKey(log.url, bodyStr);
       const prev = merged[merged.length - 1];
@@ -3830,6 +4059,9 @@
 
   function compareRawMeta(prevMeta, currMeta) {
     if (!prevMeta || !currMeta || prevMeta.format !== 'gemini' || currMeta.format !== 'gemini') {
+      return null;
+    }
+    if (prevMeta.bodyTruncated || currMeta.bodyTruncated) {
       return null;
     }
     const diffs = [];
@@ -4007,6 +4239,156 @@
     return `${s.slice(0, lim)}\n${s.slice(-lim)}`;
   }
 
+  // 선형 O(n) 스캐너로 CoT(<Thoughts>/<thinking>/<thought>/<think>/<reasoning>), <style>, <!-- ... --> 제거
+  // (ReDoS 0%, 선두 미닫힘 CoT·선두 고아 닫는 태그 안전 제거, 본문 중간 미닫힘 일반 태그 오탐 제거 차단)
+  function stripNonDialogueMarkupForProbe(raw) {
+    const s = String(raw || '');
+    if (!s || s.indexOf('<') === -1) return s;
+    const lower = s.toLowerCase();
+    const len = s.length;
+    const cotTags = ['thoughts', 'thinking', 'thought', 'think', 'reasoning', 'style'];
+    const noCloseTag = new Set();
+    let noCloseComment = false;
+    const out = [];
+    let pos = 0;
+
+    const isOnlyWhitespaceBefore = (idx) => {
+      for (let i = 0; i < out.length; i++) {
+        if (out[i] && out[i].trim().length > 0) return false;
+      }
+      if (idx > pos && s.slice(pos, idx).trim().length > 0) return false;
+      return true;
+    };
+
+    while (pos < len) {
+      const lt = s.indexOf('<', pos);
+      if (lt === -1) {
+        out.push(s.slice(pos));
+        break;
+      }
+      // 1) HTML 주석 <!-- ... -->
+      if (lower.startsWith('<!--', lt)) {
+        if (!noCloseComment) {
+          const endCmt = s.indexOf('-->', lt + 4);
+          if (endCmt !== -1) {
+            out.push(s.slice(pos, lt), '\n');
+            pos = endCmt + 3;
+            continue;
+          }
+          noCloseComment = true;
+        }
+        if (isOnlyWhitespaceBefore(lt)) {
+          out.push(s.slice(pos, lt));
+          pos = len;
+          break;
+        }
+        out.push(s.slice(pos, lt + 4));
+        pos = lt + 4;
+        continue;
+      }
+
+      // 2) 여는 CoT / <style> 태그
+      let matchedTag = '';
+      for (let ti = 0; ti < cotTags.length; ti++) {
+        const tag = cotTags[ti];
+        if (lower.startsWith(tag, lt + 1)) {
+          const chAfter = lower[lt + 1 + tag.length];
+          if (
+            chAfter === '>' ||
+            chAfter === ' ' ||
+            chAfter === '\t' ||
+            chAfter === '\n' ||
+            chAfter === '\r' ||
+            chAfter === '/'
+          ) {
+            matchedTag = tag;
+            break;
+          }
+        }
+      }
+      if (matchedTag) {
+        const gt = s.indexOf('>', lt + 1 + matchedTag.length);
+        if (gt === -1) {
+          if (isOnlyWhitespaceBefore(lt)) {
+            out.push(s.slice(pos, lt));
+            pos = len;
+            break;
+          }
+          out.push(s.slice(pos, lt + 1));
+          pos = lt + 1;
+          continue;
+        }
+        // self-closing (<style/> 등)
+        if (s[gt - 1] === '/') {
+          out.push(s.slice(pos, lt), '\n');
+          pos = gt + 1;
+          continue;
+        }
+        let closeEnd = -1;
+        if (!noCloseTag.has(matchedTag)) {
+          const closeNeedle = `</${matchedTag}`;
+          let searchFrom = gt + 1;
+          while (searchFrom < len) {
+            const ci = lower.indexOf(closeNeedle, searchFrom);
+            if (ci === -1) break;
+            let j = ci + closeNeedle.length;
+            while (j < len && (s[j] === ' ' || s[j] === '\t' || s[j] === '\r' || s[j] === '\n')) j++;
+            if (j < len && s[j] === '>') {
+              closeEnd = j + 1;
+              break;
+            }
+            searchFrom = ci + closeNeedle.length;
+          }
+          if (closeEnd === -1) {
+            noCloseTag.add(matchedTag);
+          }
+        }
+        if (closeEnd !== -1) {
+          out.push(s.slice(pos, lt), '\n');
+          pos = closeEnd;
+          continue;
+        }
+        // 미닫힘 태그: 선두 CoT/style이면 끝까지 폐기, 본문 중간 미닫힘(예: "<think> about...")은 본문 보존
+        if (isOnlyWhitespaceBefore(lt)) {
+          out.push(s.slice(pos, lt));
+          pos = len;
+          break;
+        }
+        out.push(s.slice(pos, gt + 1));
+        pos = gt + 1;
+        continue;
+      }
+
+      // 3) 고아 닫는 CoT/style 태그 (여는 태그가 잘려나간 선두 CoT 잔재 정리)
+      let handledOrphan = false;
+      if (s[lt + 1] === '/') {
+        for (let ti = 0; ti < cotTags.length; ti++) {
+          const tag = cotTags[ti];
+          if (lower.startsWith(tag, lt + 2)) {
+            let j = lt + 2 + tag.length;
+            while (j < len && (s[j] === ' ' || s[j] === '\t' || s[j] === '\r' || s[j] === '\n')) j++;
+            if (j < len && s[j] === '>') {
+              const prevAllEmpty = out.every((chunk) => !chunk || chunk.trim().length === 0);
+              if (prevAllEmpty) {
+                out.length = 0;
+              } else {
+                out.push(s.slice(pos, lt), '\n');
+              }
+              pos = j + 1;
+              handledOrphan = true;
+              break;
+            }
+          }
+        }
+      }
+      if (handledOrphan) continue;
+
+      out.push(s.slice(pos, lt + 1));
+      pos = lt + 1;
+    }
+    return out.join('');
+  }
+
   function extractDialogueProbeHashes(text, opts) {
     const lineHashes = new Set();
     const shingleHashes = new Set();
@@ -4016,10 +4398,8 @@
     if (!raw) return { lineHashes, shingleHashes, normChars: 0 };
 
     // 사고 블록·스타일·주석 제거 및 줄바꿈/따옴표/강조 정규화 (원문은 저장하지 않고 8자리 해시만 추출!)
-    const cleaned = raw
+    const cleaned = stripNonDialogueMarkupForProbe(raw)
       .replace(/\r\n?/g, '\n')
-      .replace(/<(?:Thoughts|thought|thinking|think|reasoning|style)\b[^>]*>[\s\S]*?<\/(?:Thoughts|thought|thinking|think|reasoning|style)>/gi, '\n')
-      .replace(/<!--[\s\S]*?-->/g, '\n')
       .replace(/[“”]/g, '"')
       .replace(/[‘’]/g, "'");
 
@@ -4078,28 +4458,9 @@
     return { lineHashes, shingleHashes, normChars };
   }
 
-  function bucketMatchesDialogueProbes(bucket, targetProbes) {
-    if (!bucket || !targetProbes) return false;
-    if (bucket.lineHashes instanceof Set && targetProbes.lineHashes instanceof Set) {
-      for (const h of bucket.lineHashes) {
-        if (targetProbes.lineHashes.has(h)) return true;
-      }
-    }
-    if (bucket.shingleHashes instanceof Set && targetProbes.shingleHashes instanceof Set && bucket.shingleHashes.size > 0) {
-      const needed = bucket.shingleHashes.size >= 2 ? 2 : 1;
-      let hits = 0;
-      for (const h of bucket.shingleHashes) {
-        if (targetProbes.shingleHashes.has(h)) {
-          hits++;
-          if (hits >= needed) return true;
-        }
-      }
-    }
-    return false;
-  }
-
   // 무제한 스트리밍 역순 매칭: 글로벌 maxLines/maxShingles 캡으로 최신 tail이 잘리는 tail-blindness를 원천 제거!
-  function countMatchedBucketsInTexts(buckets, textsNewestFirst) {
+  // opts.baseScanCount / opts.stopAtAfterBase 지정 시 기본 창 이후 필요 매칭 수 달성 즉시 early-exit.
+  function countMatchedBucketsInTexts(buckets, textsNewestFirst, opts) {
     if (!Array.isArray(buckets) || buckets.length === 0 || !Array.isArray(textsNewestFirst) || textsNewestFirst.length === 0) {
       return 0;
     }
@@ -4116,6 +4477,12 @@
       if (hasS) for (const h of b.shingleHashes) wantedShingles.add(h);
     }
     if (validBuckets.length === 0) return 0;
+
+    const baseScanCount = Math.max(0, Number(opts?.baseScanCount) || 0);
+    const stopAtAfterBase = Math.min(
+      validBuckets.length,
+      Math.max(1, Number(opts?.stopAtAfterBase) || validBuckets.length)
+    );
 
     const hitLines = new Set();
     const hitShingles = new Set();
@@ -4156,12 +4523,11 @@
     };
 
     for (let ti = 0; ti < textsNewestFirst.length && matchedCount < validBuckets.length; ti++) {
+      if (ti >= baseScanCount && matchedCount >= stopAtAfterBase) break;
       const raw = String(textsNewestFirst[ti] || '');
       if (!raw) continue;
-      const cleaned = raw
+      const cleaned = stripNonDialogueMarkupForProbe(raw)
         .replace(/\r\n?/g, '\n')
-        .replace(/<(?:Thoughts|thought|thinking|think|reasoning|style)\b[^>]*>[\s\S]*?<\/(?:Thoughts|thought|thinking|think|reasoning|style)>/gi, '\n')
-        .replace(/<!--[\s\S]*?-->/g, '\n')
         .replace(/[“”]/g, '"')
         .replace(/[‘’]/g, "'");
       const lines = cleaned.split('\n');
@@ -4305,28 +4671,29 @@
         ? sysSegs.map((s) => sliceHeadTailForProbe(s.text, 4000))
         : [String(segs[0]?.text || '').slice(0, 6000)];
 
-    // 최신 세그먼트부터 역순 스트리밍 매칭 (글로벌 프로브 캡 0 -> 장문 RP tail-blindness 제거!)
+    // 최신 세그먼트부터 역순 스트리밍 매칭 (최대 160세그먼트, 필요 매칭 수 달성 즉시 early-exit -> 후행 프롬프트 30~60개 오분류 제거!)
+    const MAX_BEFORE_REQ_SCAN_SEGS = 160;
     const httpDlgTextsNewestFirst = [];
-    const httpTailTextsNewestFirst = [];
+    const httpHeadSysFallbackTexts = [];
     if (nonSysSegs.length === 1) {
       const t = String(nonSysSegs[0].text || '');
       httpDlgTextsNewestFirst.push(t.length > 36000 ? t.slice(-32000) : t);
       if (t.length > 36000) httpDlgTextsNewestFirst.push(t.slice(0, 4000));
-      httpTailTextsNewestFirst.push(t.slice(-8000));
+      httpHeadSysFallbackTexts.push(...httpDlgTextsNewestFirst.slice(-3));
     } else if (nonSysSegs.length > 1) {
-      const recentSegs = nonSysSegs.slice(-16);
-      for (let i = recentSegs.length - 1; i >= 0; i--) {
-        httpDlgTextsNewestFirst.push(sliceHeadTailForProbe(recentSegs[i].text, 3000));
+      const scanStart = Math.max(0, nonSysSegs.length - MAX_BEFORE_REQ_SCAN_SEGS);
+      for (let i = nonSysSegs.length - 1; i >= scanStart; i--) {
+        httpDlgTextsNewestFirst.push(sliceHeadTailForProbe(nonSysSegs[i].text, 3000));
       }
-      const tailSegs = nonSysSegs.slice(-3);
-      for (let i = tailSegs.length - 1; i >= 0; i--) {
-        httpTailTextsNewestFirst.push(sliceHeadTailForProbe(tailSegs[i].text, 3000));
+      const headNonSysCount = Math.min(3, nonSysSegs.length);
+      for (let i = 0; i < headNonSysCount; i++) {
+        httpHeadSysFallbackTexts.push(sliceHeadTailForProbe(nonSysSegs[i].text, 3000));
       }
     } else {
       const t = String(segs[0]?.text || '');
       httpDlgTextsNewestFirst.push(t.length > 36000 ? t.slice(-32000) : t);
       if (t.length > 36000) httpDlgTextsNewestFirst.push(t.slice(0, 4000));
-      httpTailTextsNewestFirst.push(t.slice(-8000));
+      httpHeadSysFallbackTexts.push(...httpDlgTextsNewestFirst.slice(-3));
     }
 
     const sysH = emitSig.sysHashes;
@@ -4334,14 +4701,23 @@
     const sysMatched =
       hasSysProbes &&
       (countMatchedBucketsInTexts([sysH], httpSysTexts) >= 1 ||
-        countMatchedBucketsInTexts([sysH], httpDlgTextsNewestFirst.slice(-3)) >= 1);
+        countMatchedBucketsInTexts([sysH], httpHeadSysFallbackTexts) >= 1);
 
     const lastUserH = emitSig.lastUserHashes;
     const hasLastUserProbes = Boolean(lastUserH && (lastUserH.lineHashes.size > 0 || lastUserH.shingleHashes.size >= 1));
-    const lastUserMatched = hasLastUserProbes && countMatchedBucketsInTexts([lastUserH], httpTailTextsNewestFirst) >= 1;
+    const lastUserMatched =
+      hasLastUserProbes &&
+      countMatchedBucketsInTexts([lastUserH], httpDlgTextsNewestFirst, { baseScanCount: 3, stopAtAfterBase: 1 }) >= 1;
 
     const buckets = Array.isArray(emitSig.recentChatBuckets) ? emitSig.recentChatBuckets : [];
-    const matchedBuckets = buckets.length > 0 ? countMatchedBucketsInTexts(buckets, httpDlgTextsNewestFirst) : 0;
+    const targetBucketsForWhitelist = Math.min(buckets.length, 2);
+    const matchedBuckets =
+      buckets.length > 0
+        ? countMatchedBucketsInTexts(buckets, httpDlgTextsNewestFirst, {
+            baseScanCount: 16,
+            stopAtAfterBase: targetBucketsForWhitelist,
+          })
+        : 0;
 
     // 보조 요약기/상태창/번역기 대사 인용 우회 차단: severeLenMismatch 상태에서는 sysMatched 없이 다중 대화 인용만으로 절대 통과 금지!
     const isMatched =
@@ -4379,9 +4755,10 @@
     for (let i = msgs.length - 1; i >= minIdx && buckets.length < 10; i--) {
       const m = msgs[i];
       if (!m || m.disabled || typeof m.data !== 'string') continue;
-      const trimmed = m.data.trim();
-      if (trimmed.length < 16) continue;
-      const b = extractDialogueProbeHashes(sliceHeadTailForProbe(trimmed, 1200), { maxLines: 14, maxShingles: 24 });
+      // sliceHeadTailForProbe(1200) 이전에 CoT(<Thoughts>/<thinking>)/<style>/HTML 주석을 선행 제거해 실제 대사 유실 방지!
+      const cleaned = stripNonDialogueMarkupForProbe(m.data).trim();
+      if (cleaned.length < 16) continue;
+      const b = extractDialogueProbeHashes(sliceHeadTailForProbe(cleaned, 1200), { maxLines: 14, maxShingles: 24 });
       if (b.lineHashes.size >= 1 || b.shingleHashes.size >= 2) {
         buckets.push(b);
       }
@@ -4412,10 +4789,12 @@
         if (t.length > 40000) targetTextsNewestFirst.push(t.slice(0, 4000));
       }
     } else if (nonSysSegs.length > 1) {
-      // 멀티턴: system 세그먼트(AC2 <RP_REFERENCE> 인용 포함)는 의도적으로 제외하고 최신 대화 세그먼트부터 역순 스트리밍 매칭!
-      const recentNonSys = nonSysSegs.slice(-24);
-      for (let i = recentNonSys.length - 1; i >= 0; i--) {
-        const txt = String(recentNonSys[i].text || '');
+      // 멀티턴: system 세그먼트(AC2 <RP_REFERENCE> 인용 포함)는 의도적으로 제외하고 최신 대화 세그먼트부터 역순 최대 160세그먼트 스캔
+      // (기본 24세그먼트 이후에는 화이트리스트 충족 즉시 early-exit -> 후행 프롬프트 30~60개 리제·사람인가 프리셋 오분류 원천 해결!)
+      const MAX_CHAT_OBJ_SCAN_SEGS = 160;
+      const scanStart = Math.max(0, nonSysSegs.length - MAX_CHAT_OBJ_SCAN_SEGS);
+      for (let i = nonSysSegs.length - 1; i >= scanStart; i--) {
+        const txt = String(nonSysSegs[i].text || '');
         if (txt.trim().length > 0) targetTextsNewestFirst.push(sliceHeadTailForProbe(txt, 3000));
       }
     } else if (segs.length === 1) {
@@ -4433,9 +4812,12 @@
       return { status: 'mismatch', matchedCount: 0, usableCount: chatSig.usableCount };
     }
 
-    const matchedCount = countMatchedBucketsInTexts(chatSig.buckets, targetTextsNewestFirst);
     // 대화 3턴 이상 쌓인 방에서 단 1건만 일치한 경우(1턴 인용 번역기/요약기 vs 초소형 윈도우)는 'ambiguous'(면죄부 차단 + 오탐 강등 방지)!
     const minMatchedForWhitelist = chatSig.usableCount >= 3 ? 2 : 1;
+    const matchedCount = countMatchedBucketsInTexts(chatSig.buckets, targetTextsNewestFirst, {
+      baseScanCount: 24,
+      stopAtAfterBase: minMatchedForWhitelist,
+    });
     const status = matchedCount >= minMatchedForWhitelist ? 'matched' : matchedCount === 0 ? 'mismatch' : 'ambiguous';
     return {
       status,
@@ -4639,7 +5021,12 @@
   }
 
   function shouldUpgradeToAnthropicFormat(currentFormat, urlStr, model, usageProviderType) {
-    if (currentFormat === 'anthropic' || currentFormat === 'gemini' || currentFormat === 'gemini_interactions') {
+    if (
+      currentFormat === 'anthropic' ||
+      currentFormat === 'gemini' ||
+      currentFormat === 'gemini_interactions' ||
+      currentFormat === 'openai_responses'
+    ) {
       return false;
     }
     if (usageProviderType === 'anthropic') return true;
@@ -4681,10 +5068,52 @@
     }
     const parsed = safeJsonParse(log.body);
     let shape = 'non-json';
-    if (Array.isArray(parsed)) shape = `array(${parsed.length})`;
-    else if (parsed && typeof parsed === 'object') {
+    if (Array.isArray(parsed)) {
+      shape = `array(${parsed.length})`;
+    } else if (parsed && typeof parsed === 'object') {
       const keys = Object.keys(parsed).slice(0, 8);
       shape = `keys:[${keys.join(',')}]`;
+    } else {
+      // 본문 내용 0글자 노출 원칙(PRIVACY_HITS=0) 유지하며 non-json 원인을 구조·길이 메타로만 세분화
+      const rawVal = log?.body;
+      if (rawVal == null) {
+        shape = 'non-json:null';
+      } else if (
+        (typeof Uint8Array !== 'undefined' && rawVal instanceof Uint8Array) ||
+        (typeof ArrayBuffer !== 'undefined' && rawVal instanceof ArrayBuffer)
+      ) {
+        const byteLen = rawVal.byteLength ?? rawVal.length ?? 0;
+        shape = `non-json:binary(len=${byteLen})`;
+      } else {
+        const bodyStr = typeof rawVal === 'string' ? rawVal : normalizeLogBodyString(rawVal);
+        const len = bodyStr.length;
+        const trimmed = bodyStr.trim();
+        if (!trimmed || trimmed === 'null' || trimmed === 'undefined') {
+          shape = 'non-json:null';
+        } else if (hasPocketRisuOmittedMarker(bodyStr)) {
+          shape = `non-json:pocketrisu-truncated(len=${len})`;
+        } else if (
+          /[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]/.test(bodyStr.slice(0, 2048)) ||
+          /^(?:%PDF-|\x89PNG|GIF8[79]a|PK\x03\x04|RIFF|OggS|ID3|data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,)/i.test(
+            trimmed.slice(0, 64)
+          )
+        ) {
+          shape = `non-json:binary(len=${len})`;
+        } else if (trimmed.startsWith('"')) {
+          shape = `non-json:quoted-str(len=${len})`;
+        } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          shape = `non-json:truncated-json(len=${len})`;
+        } else if (
+          /^--[A-Za-z0-9._-]{4,}\r?\nContent-Disposition:/i.test(trimmed.slice(0, 256)) ||
+          (!/\s/.test(trimmed) &&
+            trimmed.includes('=') &&
+            /^[A-Za-z0-9_.\-\[\]%]+=[^&\s]*(?:&[A-Za-z0-9_.\-\[\]%]+=[^&\s]*)*$/.test(trimmed.slice(0, 4096)))
+        ) {
+          shape = `non-json:form(len=${len})`;
+        } else {
+          shape = `non-json(len=${len})`;
+        }
+      }
     }
     return `${hostPath} (status=${log.status ?? '?'}, ${shape})`;
   }
@@ -4973,11 +5402,32 @@
     rebuildSyncedHistory(store);
   }
 
+  function isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType) {
+    if (!rawResponse) return false;
+    const u = parseResponseUsage(rawResponse);
+    if (!u.found) return false;
+    // OpenAI /v1/embeddings 정상 응답(JSON, output/cached/thought 모두 0)은 정상 임베딩 usage이므로 밀림 오탐 제외
+    if (
+      mediaType === 'embedding' &&
+      u.mode === 'measured_json' &&
+      u.providerType === 'openai' &&
+      (u.outputTokens || 0) === 0 &&
+      (u.cachedTokens || 0) === 0 &&
+      (u.cacheCreationTokens || 0) === 0 &&
+      (u.thoughtTokens || 0) === 0
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   function ingestFetchLogs(store, logs, chatKey, opts) {
     const diag = store.diagnostics || (store.diagnostics = {});
     if (!Array.isArray(logs) || logs.length === 0) {
       diag.rawLogCount = 0;
       diag.collapsedCount = 0;
+      diag.emptyBodySkippedCount = 0;
+      diag.pipeFetchLogShiftSuspectCount = 0;
       diag.recognizedCount = 0;
       diag.ignoredMediaCount = 0;
       diag.ignoredMediaByType = {};
@@ -5002,7 +5452,9 @@
     let unrecognizedCount = 0;
     const unrecognizedSamples = [];
 
-    const collapsed = collapseAdjacentDuplicateLogs(logs);
+    const collapseStats = { emptyBodySkippedCount: 0, emptyBodyUsageShiftCount: 0 };
+    const collapsed = collapseAdjacentDuplicateLogs(logs, collapseStats);
+    let pipeFetchLogShiftSuspectCount = collapseStats.emptyBodyUsageShiftCount || 0;
     const nowMs = Number.isFinite(Number(opts?.nowMs)) ? Number(opts.nowMs) : Date.now();
     const chatDialogueSig =
       opts?.chatDialogueSig && typeof opts.chatDialogueSig === 'object'
@@ -5334,10 +5786,16 @@
         ignoredMediaCount++;
         const mt = cachedEntry.mediaType || 'other';
         ignoredMediaByType[mt] = (ignoredMediaByType[mt] || 0) + 1;
+        if (isNonLlmSlotUsageShiftSuspect(log.response, mt)) {
+          pipeFetchLogShiftSuspectCount++;
+        }
         continue;
       }
       if (cachedEntry.kind !== 'llm' || !cachedEntry.req) {
         unrecognizedCount++;
+        if (isNonLlmSlotUsageShiftSuspect(log.response, null)) {
+          pipeFetchLogShiftSuspectCount++;
+        }
         if (unrecognizedSamples.length < 3) {
           unrecognizedSamples.push(summarizeUnrecognizedLog(log));
         }
@@ -5371,9 +5829,10 @@
       const isHttpError = typeof log.status === 'number' && log.status >= 400;
       const isError = isHttpError || usage.mode === 'api_error';
       const isReroll = ord > 1;
-      const hasMultimodal = req.segments.some(
-        (s) => s.role === 'explicit_cache' || /\[(?:inlineData|image_url|image):/.test(s.text)
-      );
+      const isTruncatedRawOnly = Boolean(req.truncatedRawOnly);
+      const hasMultimodal =
+        isTruncatedRawOnly ||
+        req.segments.some((s) => s.role === 'explicit_cache' || /\[(?:inlineData|image_url|image|document):/.test(s.text));
       const usageSuspicious = checkUsageSuspicious(usage, req.estTokens, hasMultimodal);
 
       const rawTs = parseLogTimestampMs(log.timestamp ?? log.date);
@@ -5405,25 +5864,28 @@
       );
 
       if (req.laneKind === 'main') {
-        const probeLaneSig = buildLaneSignature(req);
-        probeLaneSig.slotId = slotId;
-        const lanes = store.lastMainByChat.get(safeChatKey);
-        if (Array.isArray(lanes) && lanes.length > 0) {
-          matchedLaneIdx = findMatchingMainLane(lanes, probeLaneSig);
-          if (!isError && matchedLaneIdx >= 0) prevMain = lanes[matchedLaneIdx];
-        }
-        if (!isError) {
-          laneSig = probeLaneSig;
-        }
+        if (!isTruncatedRawOnly) {
+          const probeLaneSig = buildLaneSignature(req);
+          probeLaneSig.slotId = slotId;
+          const lanes = store.lastMainByChat.get(safeChatKey);
+          if (Array.isArray(lanes) && lanes.length > 0) {
+            matchedLaneIdx = findMatchingMainLane(lanes, probeLaneSig);
+            if (!isError && matchedLaneIdx >= 0) prevMain = lanes[matchedLaneIdx];
+          }
+          if (!isError) {
+            laneSig = probeLaneSig;
+          }
 
-        // 화이트리스트 1차 (보정 ON): beforeRequest(type='model')가 내보낸 finalMessages 경량 지문 대조
-        if (activeUnconsumedHintRec?.emitSig && hintTsWithinWindow) {
-          emitMatch = matchFetchReqAgainstBeforeRequestSig(req, activeUnconsumedHintRec.emitSig);
+          // 화이트리스트 1차 (보정 ON): beforeRequest(type='model')가 내보낸 finalMessages 경량 지문 대조
+          if (activeUnconsumedHintRec?.emitSig && hintTsWithinWindow) {
+            emitMatch = matchFetchReqAgainstBeforeRequestSig(req, activeUnconsumedHintRec.emitSig);
+          }
+          // 화이트리스트 2차 (보정 ON/OFF 공통): 무권한 chatObj.message의 최근 실제 대사 조각 교차 대조
+          if (chatDialogueSig && chatDialogueSig.usableCount >= 2) {
+            chatMatch = matchFetchReqAgainstChatObjSig(req, chatDialogueSig);
+          }
         }
-        // 화이트리스트 2차 (보정 ON/OFF 공통): 무권한 chatObj.message의 최근 실제 대사 조각 교차 대조
-        if (chatDialogueSig && chatDialogueSig.usableCount >= 2) {
-          chatMatch = matchFetchReqAgainstChatObjSig(req, chatDialogueSig);
-        }
+        const lanes = store.lastMainByChat.get(safeChatKey);
 
         const isBeforeReqWhitelisted = emitMatch.status === 'matched';
         const isLiveBeforeReqWindow = Boolean(
@@ -5435,6 +5897,7 @@
         // 보정 ON에서 직전 메인 턴이 consumedSlotId를 정상 소비한 직후(5분 내) beforeRequest를 타지 않고 끼어든 미등록 OOC 보조 요청도 1차 지문 불일치로 격리!
         let isPostConsumeBeforeReqRejected = false;
         if (
+          !isTruncatedRawOnly &&
           !activeUnconsumedHintRec &&
           anyValidHintRec &&
           anyValidHintRec.consumedSlotId &&
@@ -5455,7 +5918,8 @@
           }
         }
         // batchClockSkew(과거 1건 가능)에서는 consumedSlotId 소비만 차단하고, 실시간 시간창 내 불일치일 때만 플러그인 강등!
-        const isBeforeReqRejected = (emitMatch.status === 'mismatch' && isLiveBeforeReqWindow) || isPostConsumeBeforeReqRejected;
+        const isBeforeReqRejected =
+          !isTruncatedRawOnly && ((emitMatch.status === 'mismatch' && isLiveBeforeReqWindow) || isPostConsumeBeforeReqRejected);
         // 2차 화이트리스트 통과(Squash·프리셋 전면 교체·진짜 메인 모델 전환 오탐 0% 보호!)
         // 단, 보정 ON 1차 지문이 명백히 불일치(mismatch)하고 1개 대사만 우연히 인용된 단발 보조 요청은 1차 거절을 우선!
         const isChatObjWhitelisted =
@@ -5470,13 +5934,16 @@
               (hasRealLogTs && firstMatchedChatObjTs != null && firstMatchedChatObjTs - rawTs > 30000))
         );
         const isChatObjRejected =
-          chatMatch.status === 'mismatch' && (!isBackfill || (hasChatObjMatchedInBatch && !isPriorForeignRoomBackfill));
+          !isTruncatedRawOnly &&
+          chatMatch.status === 'mismatch' &&
+          (!isBackfill || (hasChatObjMatchedInBatch && !isPriorForeignRoomBackfill));
         const isWhitelistedMain = isBeforeReqWhitelisted || isChatObjWhitelisted;
 
         // Tier 5A-Exact (최우선 플러그인 귀속): 이미 플러그인 레인으로 식별된 정확한 normInstFullHash는
         // 최근 RP 대화를 일부 인용하더라도 2차 chatObj 화이트리스트에 가로채이지 않도록 선행 평가!
-        // (단, 수동 overrideRole·방금 beforeRequest 1차 지문 일치 요청·타 방 chat_context_mismatch 오등록 익명 레인 대비 현재 방 메인 보호)
+        // (단, 수동 overrideRole·방금 beforeRequest 1차 지문 일치 요청·타 방 chat_context_mismatch 오등록 익명 레인·구조적 절단 요청 대비 현재 방 메인 보호)
         if (
+          !isTruncatedRawOnly &&
           !isBeforeReqWhitelisted &&
           matchedLaneIdx === -1 &&
           !req.overrideRole &&
@@ -5515,6 +5982,7 @@
 
         // Tier 5A: 기존 플러그인 레인의 멀티턴 후속 턴 자동 귀속 (예: AC2 평론가 2->4->6 세그먼트 연속 호출)
         if (
+          !isTruncatedRawOnly &&
           req.laneKind === 'main' &&
           !isWhitelistedMain &&
           matchedLaneIdx === -1 &&
@@ -5559,7 +6027,7 @@
         }
 
         // Tier 5W: 화이트리스트 2중 불일치 격리 (미등록 멀티턴 OOC 보조 챗·백그라운드 에이전트 이름 몰라도 자동 분리!)
-        if (req.laneKind === 'main' && !isWhitelistedMain && matchedLaneIdx === -1 && !req.overrideRole && !req.hasPrevResp) {
+        if (!isTruncatedRawOnly && req.laneKind === 'main' && !isWhitelistedMain && matchedLaneIdx === -1 && !req.overrideRole && !req.hasPrevResp) {
           let whitelistRejectReason = '';
           if (isBeforeReqRejected) {
             whitelistRejectReason = 'before_request_mismatch';
@@ -5579,7 +6047,7 @@
         }
 
         // Tier 5B: 활성 멀티턴 Main 직후 0-overlap 백그라운드 플러그인/보조 모델 호출 격리 (chatObj 미확보 환경 폴백 포함)
-        if (req.laneKind === 'main' && !isWhitelistedMain && matchedLaneIdx === -1 && !req.overrideRole && !req.hasPrevResp) {
+        if (!isTruncatedRawOnly && req.laneKind === 'main' && !isWhitelistedMain && matchedLaneIdx === -1 && !req.overrideRole && !req.hasPrevResp) {
           const hasActiveMultiTurnMain =
             Array.isArray(lanes) && lanes.some((ln) => (ln.assistantTurns || 0) >= 1 || (ln.segmentCount || 0) >= 4);
           const latestMainEntry = (store.mainHistory || []).find((h) => !h.isError && h.chatKey === safeChatKey);
@@ -5666,6 +6134,31 @@
           culpritLorebook: null,
           afterBreakpoint: false,
           segmentMap: buildSegmentMapSummary(req.segments, -1, req.laneKind === 'plugin'),
+        };
+      } else if (isTruncatedRawOnly) {
+        if (req.laneKind === 'plugin') {
+          const matchRes = matchOrCreatePluginLane(store, req, req.pluginSig, {
+            safeChatKey,
+            rawTs,
+            hasRealLogTs,
+            model: req.model,
+            format: req.format,
+            skipBurstScan: true,
+          });
+          pluginLaneObj = matchRes.lane;
+        }
+        diff = {
+          comparable: false,
+          prefixMatchPct: null,
+          samePrefixChars: 0,
+          prevTotalChars: 0,
+          currTotalChars: req.totalChars,
+          firstDiff: null,
+          causeCode: 'truncated_log_measured_only',
+          causeLabel: 'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)',
+          culpritLorebook: null,
+          afterBreakpoint: false,
+          segmentMap: [],
         };
       } else if (req.laneKind === 'main') {
         diff = computePrefixDiff(prevMain ? prevMain.segments : null, req.segments, {
@@ -5814,11 +6307,13 @@
         geminiDeadzoneDiag: null,
         rawMeta: req.rawMeta || null,
         rawMetaDiag,
+        bodyTruncated: req.bodyTruncated || null,
+        truncatedRawOnly: isTruncatedRawOnly,
         usage,
         diff,
       };
 
-      if (!isError && req.laneKind === 'main' && prevMain) {
+      if (!isError && !isTruncatedRawOnly && req.laneKind === 'main' && prevMain) {
         entry._displacedLane = prevMain;
         const prevEntry = prevMain.slotId
           ? (store.mainHistory || []).find((h) => h && h.slotId === prevMain.slotId)
@@ -5839,7 +6334,9 @@
           pluginLaneObj.history.length = MAX_PLUGIN_LANE_HISTORY;
         }
         if (!isError) {
-          setLru(pluginLaneObj.baselineByChat, safeChatKey, { slotId, segments: req.segments }, MAX_PLUGIN_CHATS_LRU);
+          if (!isTruncatedRawOnly) {
+            setLru(pluginLaneObj.baselineByChat, safeChatKey, { slotId, segments: req.segments }, MAX_PLUGIN_CHATS_LRU);
+          }
           pluginLaneObj.lastMainSeq = store.mainTurnSeq;
           pluginLaneObj.lastUserContextHash = req.pluginSig?.userContextHash || '';
           pluginLaneObj.lastRawTs = hasRealLogTs ? rawTs : null;
@@ -5870,9 +6367,11 @@
         if (!isError && entry.isLikelyMain && entry.laneKind !== 'plugin') {
           addedMain++;
         }
-        if (!isError && laneSig) {
+        if (!isError && laneSig && !isTruncatedRawOnly) {
           store.mainTurnSeq++;
           upsertMainLane(store, safeChatKey, laneSig, matchedLaneIdx);
+        } else if (!isError && isTruncatedRawOnly) {
+          store.mainTurnSeq++;
         }
       }
 
@@ -5898,6 +6397,8 @@
     store.lastScanAt = Date.now();
     diag.rawLogCount = logs.length;
     diag.collapsedCount = collapsed.length;
+    diag.emptyBodySkippedCount = collapseStats.emptyBodySkippedCount || 0;
+    diag.pipeFetchLogShiftSuspectCount = pipeFetchLogShiftSuspectCount;
     diag.recognizedCount = recognizedCount;
     diag.ignoredMediaCount = ignoredMediaCount;
     diag.ignoredMediaByType = ignoredMediaByType;
@@ -5985,11 +6486,15 @@
         `[캐시 감시관 안쨩 v${PLUGIN_VERSION} 플러그인 요약 진단 (본문·사설 주소 마스킹됨)]`,
         `- 활성 플러그인 레인: ${sum.laneCount}개 · 누적 호출: ${sum.totalCalls}회`,
         `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (${formatNumber(sum.totalCachedTokens)} / ${formatNumber(sum.totalPromptTokens)} tok)`,
-        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}` : ''} · 추정 절감: ${formatUsd(sum.totalSavedUsd)}`,
+        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}` : ''} · 추정 절감: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
       if (diagnostics) {
+        const shiftTxt =
+          (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+            ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
+            : '';
         lines.push(
-          `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건`
+          `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}`
         );
       }
       if (sum.parallelPrefixHints.length > 0) {
@@ -5997,8 +6502,9 @@
       }
       for (let i = 0; i < sum.rows.length; i++) {
         const r = sum.rows[i];
+        const reasonTag = formatAuxReasonTag(r.auxReason);
         lines.push(
-          `  ${i + 1}. [${redactSensitiveText(r.displayName)}] ${redactSensitiveText(r.model)} (${r.callCount}회) -> 실측 ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} / 프리픽스 ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} / 비용 ${formatUsd(r.spendUsd)} | ${redactSensitiveText(r.keyDiag)}`
+          `  ${i + 1}. [${redactSensitiveText(r.displayName)}] ${redactSensitiveText(r.model)} (${r.callCount}회${reasonTag ? `, 분류=${reasonTag}` : ''}) -> 실측 ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} / 프리픽스 ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} / 비용 ${formatUsd(r.spendUsd)} | ${redactSensitiveText(r.keyDiag)}`
         );
       }
       return lines.join('\n');
@@ -6029,8 +6535,12 @@
       `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${formatUsd(effSavedUsd)}${effWriteExtraUsd > 0.0001 ? ` (순절감 ${formatUsd(effNetSavedUsd)})` : ''}${effUncachedUsd > 0.00001 ? ` · 실측 ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
     ];
     if (diagnostics) {
+      const shiftTxt =
+        (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+          ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
+          : '';
       lines.push(
-        `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, 발동 ${diagnostics.hookFireCount ?? 0}회)`
+        `- 스캔 진단: 상태=${diagnostics.lastScanStatus || '-'}, 원본 fetchLog=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, 발동 ${diagnostics.hookFireCount ?? 0}회)`
       );
       if (diagnostics.lastScanError) {
         lines.push(`- 마지막 스캔 오류: ${redactSensitiveText(diagnostics.lastScanError)}`);
@@ -6063,8 +6573,15 @@
           : t.usage?.mode === 'stream_opaque'
             ? '스트리밍(응답 미기록)'
             : '실측 없음';
-      const pTxt = t.diff?.comparable ? `프리픽스 ${formatPct(t.diff.prefixMatchPct)}` : '기준 턴';
+      const pTxt =
+        t.diff?.causeCode === 'truncated_log_measured_only'
+          ? '로그 절단(실측 전용)'
+          : t.diff?.comparable
+            ? `프리픽스 ${formatPct(t.diff.prefixMatchPct)}`
+            : '기준 턴';
       const bpTxt = t.format === 'anthropic' ? `, cache_control=${t.cacheControlCount}` : '';
+      const reasonTag = formatAuxReasonTag(t.auxReason);
+      const reasonTxt = reasonTag ? ` | 분류: ${reasonTag}` : '';
       const diffLoc = t.diff?.firstDiff
         ? ` | 분기: #${t.diff.firstDiff.segIndex + 1}(${t.diff.firstDiff.role}) @${t.diff.firstDiff.charOffset}자`
         : '';
@@ -6077,7 +6594,7 @@
             ? ` | Gemini4 데드존 초과(~${formatNumber(t.geminiDeadzoneDiag.prevTailEstTokens)} tok > ${t.geminiDeadzoneDiag.deadzoneTokens})`
             : '';
       lines.push(
-        `  ${i + 1}. [${t.format}] ${redactSensitiveText(t.model)} (${maskHostForShare(t.urlHost)}${bpTxt}) -> ${uTxt} / ${pTxt} | ${sanitizeCauseLabelForSafeReport(t.diff)}${diffLoc}${lbTxt}${diagExtra}`
+        `  ${i + 1}. [${t.format}] ${redactSensitiveText(t.model)} (${maskHostForShare(t.urlHost)}${bpTxt}) -> ${uTxt} / ${pTxt} | ${sanitizeCauseLabelForSafeReport(t.diff)}${reasonTxt}${diffLoc}${lbTxt}${diagExtra}`
       );
     }
     if (!isPluginLaneScope && storeRef?.pluginLanes instanceof Map && storeRef.pluginLanes.size > 0) {
@@ -6195,6 +6712,7 @@
       'after_breakpoint_ok',
       'plugin_payload_changed',
       'stateful_chain',
+      'truncated_log_measured_only',
     ]);
 
     // 1) 전체 플러그인 요약 전용 감사 Export
@@ -6218,8 +6736,12 @@
         `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}${pSavePct > 0 ? ` (-${pSavePct}%)` : ''}` : ''} · 추정 절감액: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
       if (diagnostics) {
+        const shiftTxt =
+          (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+            ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
+            : '';
         lines.push(
-          `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건`
+          `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}`
         );
       }
       if (sum.parallelPrefixHints.length > 0) {
@@ -6234,12 +6756,13 @@
       lines.push(
         '',
         '## 3. 플러그인 레인별 비교표',
-        '| 레인명 | 모델 | 호출 | 최근 실측 | 프리픽스 | 추정 비용 | 핵심 진단 |',
-        '| --- | --- | ---: | ---: | ---: | ---: | --- |'
+        '| 레인명 | 모델 | 호출 | 분류 사유 | 최근 실측 | 프리픽스 | 추정 비용 | 핵심 진단 |',
+        '| --- | --- | ---: | --- | ---: | ---: | ---: | --- |'
       );
       for (const r of sum.rows) {
+        const reasonTag = formatAuxReasonTag(r.auxReason);
         lines.push(
-          `| ${redactSensitiveText(r.displayName).replace(/\|/g, '/')} | ${formatMdInlineCode(redactSensitiveText(r.model))} | ${r.callCount} | ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} | ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} | ${formatUsd(r.spendUsd)} | ${redactSensitiveText(r.keyDiag).replace(/\|/g, '/')} |`
+          `| ${redactSensitiveText(r.displayName).replace(/\|/g, '/')} | ${formatMdInlineCode(redactSensitiveText(r.model))} | ${r.callCount} | ${reasonTag ? formatMdInlineCode(reasonTag) : '-'} | ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} | ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} | ${formatUsd(r.spendUsd)} | ${redactSensitiveText(r.keyDiag).replace(/\|/g, '/')} |`
         );
       }
       return lines.join('\n');
@@ -6310,8 +6833,12 @@
     }
 
     if (diagnostics) {
+      const shiftTxt =
+        (diagnostics.pipeFetchLogShiftSuspectCount || 0) > 0
+          ? `, pipeFetchLog 밀림 의심=${diagnostics.pipeFetchLogShiftSuspectCount}건`
+          : '';
       lines.push(
-        `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, ${diagnostics.hookFireCount ?? 0}회)`
+        `- fetchLogs 스캔: 상태=${diagnostics.lastScanStatus || '-'}, 원본=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}, 훅=${diagnostics.hookStatus || '-'}(${diagnostics.hookMode || '-'}, ${diagnostics.hookFireCount ?? 0}회)`
       );
       if (diagnostics.lastScanError) {
         lines.push(`- 마지막 스캔 오류: ${redactSensitiveText(diagnostics.lastScanError)}`);
@@ -6363,9 +6890,12 @@
       const usageLine = u.found
         ? `실측 ${formatPct(u.hitPct)} (cached ${formatNumber(u.cachedTokens)} / uncached ${formatNumber(uncachedTok)} / creation ${formatNumber(u.cacheCreationTokens || 0)} / prompt ${formatNumber(u.promptTokens)}, output ${formatNumber(u.outputTokens || 0)}${u.thoughtTokens ? `, thought ${formatNumber(u.thoughtTokens)}` : ''} · provider=${u.providerType || 'unknown'} · 최소캐시토큰=${formatNumber(minTok)})${t.usageSuspicious ? ' [의심 usage]' : ''}`
         : `미측정 (${u.mode || 'empty'} · 최소캐시토큰=${formatNumber(minTok)})`;
-      const prefixLine = t.diff?.comparable
-        ? `${formatPct(t.diff.prefixMatchPct)} (일치 ${formatNumber(t.diff.samePrefixChars)} / 직전 ${formatNumber(t.diff.prevTotalChars)}자)`
-        : '기준 턴 (비교 대상 없음)';
+      const prefixLine =
+        t.diff?.causeCode === 'truncated_log_measured_only'
+          ? '비교 생략 (PocketRisu 2MB 로그 절단 · 실측 전용)'
+          : t.diff?.comparable
+            ? `${formatPct(t.diff.prefixMatchPct)} (일치 ${formatNumber(t.diff.samePrefixChars)} / 직전 ${formatNumber(t.diff.prevTotalChars)}자)`
+            : '기준 턴 (비교 대상 없음)';
 
       let costText = '미측정';
       if (u.found) {
@@ -6400,11 +6930,13 @@
       const fd = t.diff?.firstDiff || null;
       // 시스템/비시스템 무관하게 항상 sanitizeCauseLabelForSafeReport 적용해 비-로어북 원시 브래킷 힌트·시크릿 유출 차단
       const safeCauseText = sanitizeCauseLabelForSafeReport(t.diff);
+      const turnReasonTag = formatAuxReasonTag(t.auxReason);
+      const turnTruncTag = t.bodyTruncated ? ` · 로그절단=${formatAuxReasonTag(t.bodyTruncated)}` : '';
 
       lines.push(
         '',
         `### 턴 ${i + 1} (${timeStr}${gapStr ? ` · 직전 턴 경과: ${gapStr}` : ''}) — ${formatMdInlineCode(redactSensitiveText(t.model))} (${t.format})`,
-        `- 엔드포인트: ${formatMdInlineCode(maskHostForShare(t.urlHost))} · HTTP ${t.status ?? '?'} · 스트리밍 요청=${t.streamRequested ? 'Y' : 'N'} · 리롤=${t.isReroll ? 'Y' : 'N'} · 멀티모달=${t.hasMultimodal ? 'Y' : 'N'} · 세그먼트=${t.segmentCount}개 (~${formatNumber(t.estTokens)} tok, ${formatNumber(t.totalChars)}자)`,
+        `- 엔드포인트: ${formatMdInlineCode(maskHostForShare(t.urlHost))} · HTTP ${t.status ?? '?'} · 스트리밍 요청=${t.streamRequested ? 'Y' : 'N'} · 리롤=${t.isReroll ? 'Y' : 'N'} · 멀티모달=${t.hasMultimodal ? 'Y' : 'N'}${turnTruncTag}${turnReasonTag ? ` · 분류=${formatMdInlineCode(turnReasonTag)}` : ''} · 세그먼트=${t.segmentCount}개 (~${formatNumber(t.estTokens)} tok, ${formatNumber(t.totalChars)}자)`,
         `- 캐시 핀(cache_control): ${t.cacheControlCount}개${t.cacheControlTtl ? ` (TTL ${t.cacheControlTtl})` : ''}`,
         ...(switchNotes.length > 0 ? [`- 전환 감지: ${switchNotes.join(' / ')}`] : []),
         `- 서버 Usage: ${usageLine}`,
@@ -6518,8 +7050,9 @@
         `## 3. 분리된 플러그인 레인 요약 (${pSum.laneCount}개 레인 · 총 지출 ${formatUsd(pSum.totalSpendUsd)})`
       );
       for (const r of pSum.rows) {
+        const reasonTag = formatAuxReasonTag(r.auxReason);
         lines.push(
-          `- [${redactSensitiveText(r.displayName)}] ${formatMdInlineCode(redactSensitiveText(r.model))} (${r.callCount}회) · 실측 ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} · 프리픽스 ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} · 비용 ${formatUsd(r.spendUsd)} — ${redactSensitiveText(r.keyDiag)}`
+          `- [${redactSensitiveText(r.displayName)}] ${formatMdInlineCode(redactSensitiveText(r.model))} (${r.callCount}회${reasonTag ? ` · 분류=${formatMdInlineCode(reasonTag)}` : ''}) · 실측 ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} · 프리픽스 ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} · 비용 ${formatUsd(r.spendUsd)} — ${redactSensitiveText(r.keyDiag)}`
         );
       }
       const recentErrors = allItems.filter((h) => h.isError).slice(0, 5);
@@ -6537,8 +7070,9 @@
       for (const a of auxOrError) {
         const tStr = a.ts ? formatTimeLocal(a.ts) : '이전';
         const kind = a.isError ? `오류(HTTP ${a.status ?? '?'})` : redactSensitiveText(a.laneLabel || '보조');
+        const reasonTag = formatAuxReasonTag(a.auxReason);
         lines.push(
-          `- [${tStr}] ${kind} · ${formatMdInlineCode(redactSensitiveText(a.model))} (${a.format}, ${maskHostForShare(a.urlHost)}, ~${formatNumber(a.estTokens)} tok) — ${sanitizeCauseLabelForSafeReport(a.diff)}`
+          `- [${tStr}] ${kind}${reasonTag ? ` · 분류=${formatMdInlineCode(reasonTag)}` : ''} · ${formatMdInlineCode(redactSensitiveText(a.model))} (${a.format}, ${maskHostForShare(a.urlHost)}, ~${formatNumber(a.estTokens)} tok) — ${sanitizeCauseLabelForSafeReport(a.diff)}`
         );
       }
     }
@@ -8490,14 +9024,28 @@
     return false;
   }
 
+  function hasDontActivateLoreDecorator(content) {
+    const lines = String(content || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (!t.startsWith('@@')) break;
+      if (/^@@dont_activate(?:\s|$)/i.test(t)) return true;
+    }
+    return false;
+  }
+
   function buildLoreMatcher(lb, charName, userName, opts) {
-    if (!lb || lb.mode === 'folder') return null;
+    if (!lb || lb.mode === 'folder' || lb.enabled === false) return null;
     if (typeof lb.content !== 'string') return null;
+    if (hasDontActivateLoreDecorator(lb.content)) return null;
     const isAlways = lb.alwaysActive === true || lb.mode === 'constant' || hasAlwaysActivateLoreDecorator(lb.content);
     if (opts?.onlyAlwaysActive) {
       if (!isAlways) return null;
-    } else if (isAlways) {
-      return null;
+    } else {
+      if (isAlways) return null;
+      if (typeof lb.key === 'string' && !lb.key.trim()) return null;
     }
     let body = stripLoreDecorators(lb.content);
     if (!body) return null;
@@ -8505,10 +9053,10 @@
     body = body.replace(/\{\{\/\/[\s\S]*?\}\}/g, '').trim();
     if (!body) return null;
     if (charName) {
-      body = body.replace(/\{\{(?:char|bot)\}\}|<(?:char|bot)>/gi, charName);
+      body = body.replace(/\{\{(?:char|bot)\}\}|<(?:char|bot)>/gi, () => charName);
     }
     if (userName) {
-      body = body.replace(/\{\{user\}\}|<user>/gi, userName);
+      body = body.replace(/\{\{user\}\}|<user>/gi, () => userName);
     }
 
     const label = safeSlice(String(lb.comment || lb.key || '동적 로어북').trim(), 40) || '동적 로어북';
@@ -9008,15 +9556,23 @@
 
     const customRules = config?.customLtmRules;
     const hasStockLtm = struct.items.some((it) => it && it.isSupaMemory && !it.removed);
-    const hasNonStockLtm = struct.items.some(
-      (it) =>
-        it &&
-        !it.removed &&
-        !it.isChatMsg &&
-        (isStandaloneLtmMessage(it.msg, customRules) ||
-          (it.role === 'system' && extractInlineLtmSpans(it.contentStr, { customRules }).length > 0))
-    );
-    const isLtmManagedFrontCut = (prevObjIdx, firstCurrInPrev) => {
+    const hasNonStockLtm = struct.items.some((it, idx) => {
+      if (!it || it.removed) return false;
+      if (!it.isChatMsg) {
+        return (
+          isStandaloneLtmMessage(it.msg, customRules) ||
+          (it.role === 'system' && extractInlineLtmSpans(it.contentStr, { customRules }).length > 0)
+        );
+      }
+      return (
+        idx === struct.lastChatIdx &&
+        it.role === 'user' &&
+        typeof it.contentStr === 'string' &&
+        extractInlineLtmSpans(it.contentStr, { customRules, pairedOnly: true }).length > 0
+      );
+    });
+    const isLtmManagedFrontCut = (prevObjIdx, firstCurrInPrev, baselineChatCount) => {
+      const effBaselineCount = typeof baselineChatCount === 'number' ? baselineChatCount : state.prevChatCount;
       // 1) HypaPlus CBS process 핸들러($hypaplus_cut)로 요약 완료된 앞 대화가 숨겨진 경우
       if (
         Number.isInteger(struct.hypaplusCut) &&
@@ -9040,7 +9596,7 @@
       const jumpedAtLeast3 =
         (prevObjIdx != null && firstCurrObjIdx != null && firstCurrObjIdx - prevObjIdx >= 3) ||
         firstCurrInPrev >= 3 ||
-        (state.prevChatCount > 0 && currentIds.length <= state.prevChatCount - 3);
+        (effBaselineCount > 0 && currentIds.length <= effBaselineCount - 3);
       // 3-A) 외부 LTM 대량 요약 컷: 앞쪽 다수 턴(>=3) 점프 + 총 토큰 현저 감소(< 88%)
       if (
         state.prevTotalBeforeTokens != null &&
@@ -9065,9 +9621,18 @@
         firstCurrInPrev >= 5;
       if (
         state.prevTotalBeforeTokens == null &&
-        state.prevChatCount >= 12 &&
-        currentIds.length <= state.prevChatCount - 5 &&
+        effBaselineCount >= 12 &&
+        currentIds.length <= effBaselineCount - 5 &&
         jumpedAtLeast5
+      ) {
+        return true;
+      }
+      // 3-D) 소규모(1~2턴) LTM 요약 컷: LTM 블록 존재 + 총 토큰 10%+ 급감 + maxContext 대비 여유 -> inferredCeilingTokens 오염 및 이중 절삭 차단
+      if (
+        (hasStockLtm || hasNonStockLtm) &&
+        state.prevTotalBeforeTokens != null &&
+        totalBeforeTokens < state.prevTotalBeforeTokens * 0.90 &&
+        (modelCtx?.detectedMaxContext == null || totalBeforeTokens < modelCtx.detectedMaxContext * 0.90)
       ) {
         return true;
       }
@@ -9083,7 +9648,21 @@
         const pinManualDrop = isDroppedManualDeleteOrDisable(state.windowStartChatId);
         const prevIdxInHist = state.prevChatIds.indexOf(state.windowStartChatId);
         const firstCurrInPrev = state.prevChatIds.indexOf(firstCurrId);
-        const untrustedFrontDropOk = firstCurrInPrev >= 2 || (firstCurrInPrev === 1 && grewAtTail);
+        const effectiveJumpInPrev =
+          prevIdxInHist >= 0 && firstCurrInPrev >= 0 ? firstCurrInPrev - prevIdxInHist : firstCurrInPrev;
+        const prevFirstObjIdx =
+          state.prevFirstChatId && struct.chatIdToIndex.has(state.prevFirstChatId)
+            ? struct.chatIdToIndex.get(state.prevFirstChatId)
+            : null;
+        const pinOffset =
+          prevIdxInHist >= 0
+            ? prevIdxInHist
+            : state.windowStartChatIndex != null && prevFirstObjIdx != null && state.windowStartChatIndex > prevFirstObjIdx
+              ? state.windowStartChatIndex - prevFirstObjIdx
+              : 0;
+        const pinBaselineCount =
+          pinOffset > 0 && state.prevChatCount > pinOffset ? state.prevChatCount - pinOffset : state.prevChatCount;
+        const untrustedFrontDropOk = effectiveJumpInPrev >= 2 || (effectiveJumpInPrev === 1 && grewAtTail);
         const overflowByChatObj =
           !pinManualDrop &&
           state.windowStartChatIndex != null &&
@@ -9097,10 +9676,10 @@
           !overflowByPrevList &&
           state.prevFirstChatId &&
           state.prevFirstChatId !== firstCurrId &&
-          (hasReliableChatObj ? firstCurrInPrev > 0 : untrustedFrontDropOk && totalBeforeTokens >= 4000);
+          (hasReliableChatObj ? effectiveJumpInPrev > 0 : untrustedFrontDropOk && totalBeforeTokens >= 4000);
 
         if (overflowByChatObj || overflowByPrevList || overflowByOverlap) {
-          if (isLtmManagedFrontCut(state.windowStartChatIndex, firstCurrInPrev)) {
+          if (isLtmManagedFrontCut(state.windowStartChatIndex, effectiveJumpInPrev, pinBaselineCount)) {
             skippedLtmCut = true;
             state.windowStartChatId = null;
             state.windowStartChatIndex = null;
@@ -9296,8 +9875,8 @@
   function matchesAuthorNoteText(text, chatNote, charName, userName) {
     if (!chatNote) return false;
     let expandedNote = stripLoreDecorators(chatNote).replace(/\{\{\/\/[\s\S]*?\}\}/g, '').trim();
-    if (charName) expandedNote = expandedNote.replace(/\{\{(?:char|bot)\}\}|<(?:char|bot)>/gi, charName);
-    if (userName) expandedNote = expandedNote.replace(/\{\{user\}\}|<user>/gi, userName);
+    if (charName) expandedNote = expandedNote.replace(/\{\{(?:char|bot)\}\}|<(?:char|bot)>/gi, () => charName);
+    if (userName) expandedNote = expandedNote.replace(/\{\{user\}\}|<user>/gi, () => userName);
     const normNote = expandedNote.replace(/\s+/g, ' ').trim();
     if (normNote.length < 8) return false;
     const normText = String(text || '').replace(/\s+/g, ' ').trim();
@@ -9310,12 +9889,60 @@
     return false;
   }
 
+  function normalizeLoreBodyForOverlap(lb, charName, userName) {
+    if (!lb || lb.mode === 'folder' || lb.enabled === false) return '';
+    if (typeof lb.content !== 'string' || hasDontActivateLoreDecorator(lb.content)) return '';
+    let body = stripLoreDecorators(lb.content);
+    if (!body) return '';
+    body = body.replace(/\{\{\/\/[\s\S]*?\}\}/g, '').trim();
+    if (!body) return '';
+    if (charName) body = body.replace(/\{\{(?:char|bot)\}\}|<(?:char|bot)>/gi, () => charName);
+    if (userName) body = body.replace(/\{\{user\}\}|<user>/gi, () => userName);
+    return body.trim();
+  }
+
   function buildLoreMatchersList(lorebookEntries, charName, userName) {
     const matchers = [];
     if (Array.isArray(lorebookEntries)) {
+      const alwaysBodies = [];
+      const alwaysMatchers = [];
+      for (const lb of lorebookEntries) {
+        if (!lb || lb.mode === 'folder' || lb.enabled === false || typeof lb.content !== 'string') continue;
+        if (hasDontActivateLoreDecorator(lb.content)) continue;
+        const isAlways = lb.alwaysActive === true || lb.mode === 'constant' || hasAlwaysActivateLoreDecorator(lb.content);
+        if (!isAlways) continue;
+        const body = normalizeLoreBodyForOverlap(lb, charName, userName);
+        if (body && body.replace(/\s+/g, '').length >= 16) alwaysBodies.push(body);
+        const am = buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true });
+        if (am) alwaysMatchers.push(am);
+      }
+
+      const overlapsActiveAlways = (m) => {
+        if (m.kind === 'exact') {
+          if (alwaysBodies.some((b) => b.includes(m.literal) || m.literal.includes(b))) return true;
+          if (
+            alwaysMatchers.some(
+              (am) => am.kind === 'parts' && Boolean(findLoreSpanInText(m.literal, am, [], { isStandalone: true }))
+            )
+          ) {
+            return true;
+          }
+          return false;
+        }
+        if (alwaysBodies.some((b) => Boolean(findLoreSpanInText(b, m, [], { isStandalone: true })))) return true;
+        if (
+          alwaysMatchers.some(
+            (am) => am.kind === 'parts' && m.parts.every((mp) => am.parts.some((ap) => ap.includes(mp)))
+          )
+        ) {
+          return true;
+        }
+        return false;
+      };
+
       for (const lb of lorebookEntries) {
         const m = buildLoreMatcher(lb, charName, userName);
-        if (m) matchers.push(m);
+        if (m && !overlapsActiveAlways(m)) matchers.push(m);
       }
       matchers.sort((a, b) => b.weight - a.weight);
     }
@@ -11574,6 +12201,7 @@
       needsUserLeadStub: false,
       rollbackReason: '',
       newlyRolledBack: false,
+      newlyPromoted: false,
       ...(extra || {}),
     });
 
@@ -11604,11 +12232,11 @@
     const currentTurnId = survivingChats.length > 0 ? survivingChats[survivingChats.length - 1].anchorId : null;
     const candidates = [];
 
+    // 상대 순서 보존: i = 1부터 연속 접두사(contiguous prefix)만 승격하고, 첫 비승격 생존 pre 블록에서 즉시 중단!
     for (let i = 1; i < struct.chatRegionStart; i++) {
       const it = struct.items[i];
+      if (!it || it.removed) continue;
       if (
-        !it ||
-        it.removed ||
         it.region !== 'pre' ||
         it.isChatMsg ||
         it.isNewChat ||
@@ -11619,16 +12247,16 @@
         it.ltmManaged ||
         typeof it.msg.content !== 'string'
       ) {
-        continue;
+        break;
       }
-      if (it.role !== 'user' && it.role !== 'system') continue;
+      if (it.role !== 'user' && it.role !== 'system') break;
       const body = it.contentStr.trim();
       if (!body) continue;
       const estTok = estimateTokens(body);
-      if (estTok < STATIC_PROMOTE_TO_SYS_MIN_TOKENS && body.length < 6000) continue;
-      if (hasAc2PdfTransportMarker(body)) continue;
-      if (isStandaloneLtmMessage(it.msg, customRules)) continue;
-      if (extractInlineLtmSpans(body, { customRules }).length > 0) continue;
+      if (estTok < STATIC_PROMOTE_TO_SYS_MIN_TOKENS && body.length < 6000) break;
+      if (hasAc2PdfTransportMarker(body)) break;
+      if (isStandaloneLtmMessage(it.msg, customRules)) break;
+      if (extractInlineLtmSpans(body, { customRules }).length > 0) break;
 
       // Few-shot user-assistant 페어 오승격 방지: 멀티턴 few-shot 페어이거나 비구조화 중형(<2,000 tok) 블록만 보호
       if (it.role === 'user') {
@@ -11660,17 +12288,56 @@
           !nextPre.isGreeting &&
           (hasAnotherPreUserAfter || (estTok < 2000 && !looksStructuredSetting))
         ) {
-          continue;
+          break;
         }
       }
 
       candidates.push({ it, body, estTok, hash: fullHashWithLen(body) });
     }
 
-    if (candidates.length === 0) return noop('no_large_block');
+    const prevPromo = state.systemPromotionState;
+    const isNewTurn = Boolean(currentTurnId && prevPromo?.lastTurnId && currentTurnId !== prevPromo.lastTurnId);
+
+    if (candidates.length === 0) {
+      const emptySig = '__empty__';
+      const prevHasSig = Boolean(
+        prevPromo &&
+          (prevPromo.promotedSig || (Array.isArray(prevPromo.promotedHashes) && prevPromo.promotedHashes.length > 0))
+      );
+      if (prevHasSig && isNewTurn) {
+        let mutCount = prevPromo.mutCount || 0;
+        let stableStreak = prevPromo.stableStreak || 0;
+        if (prevPromo.promotedSig !== emptySig) {
+          mutCount = Math.min(50, mutCount + 1);
+          stableStreak = 0;
+          if (mutCount >= 2) {
+            const reason = '승격 대상 대형 블록이 2턴 이상 변동(소실/재출현 진동 포함)되어 원본 위치로 자동 롤백됨';
+            state.systemPromotionState = {
+              promotedHashes: [],
+              promotedSig: emptySig,
+              lastTurnId: currentTurnId,
+              mutCount,
+              stableStreak: 0,
+              autoRolledBack: true,
+              rollbackReason: reason,
+            };
+            return noop('auto_rolled_back', { rollbackReason: reason, newlyRolledBack: true });
+          }
+        }
+        state.systemPromotionState = {
+          promotedHashes: [],
+          promotedSig: emptySig,
+          lastTurnId: currentTurnId,
+          mutCount,
+          stableStreak,
+          autoRolledBack: false,
+          rollbackReason: '',
+        };
+      }
+      return noop('no_large_block');
+    }
 
     const currHashes = candidates.map((c) => c.hash);
-    const prevPromo = state.systemPromotionState;
     let mutCount = prevPromo?.mutCount || 0;
     let stableStreak = prevPromo?.stableStreak || 0;
     const currFullSig = fullHashWithLen(currHashes.join('|'));
@@ -11681,7 +12348,6 @@
         ? prevPromo.promotedHashes.join('|')
         : '';
     const cmpCurrSig = hasPrevFullSig ? currFullSig : currHashes.slice(0, 8).join('|');
-    const isNewTurn = Boolean(currentTurnId && prevPromo?.lastTurnId && currentTurnId !== prevPromo.lastTurnId);
 
     if (prevPromo && prevHashSig && isNewTurn) {
       if (prevHashSig !== cmpCurrSig) {
@@ -11707,6 +12373,8 @@
         }
       }
     }
+
+    const newlyPromoted = Boolean(!prevPromo?.promotedSig || prevPromo.promotedSig !== currFullSig || prevPromo.autoRolledBack);
 
     state.systemPromotionState = {
       promotedHashes: currHashes.slice(0, 8),
@@ -11749,6 +12417,7 @@
       needsUserLeadStub,
       rollbackReason: '',
       newlyRolledBack: false,
+      newlyPromoted,
     };
   }
 
@@ -12084,6 +12753,7 @@
       systemPromotedCount: 0,
       systemPromotedTokens: 0,
       systemPromotionStatus: '',
+      systemPromotionChanged: false,
       ltmSplitStatus: '',
       ltmSplitCachedCount: 0,
       ltmSplitDeltaCount: 0,
@@ -12275,6 +12945,7 @@
         needsUserLeadStub: false,
         rollbackReason: '',
         newlyRolledBack: false,
+        newlyPromoted: false,
       };
       if (config.modules.promoteStaticToSystem) {
         sysPromoRes = applyCheckpoint1SystemPromotion(struct, nextState, config, ctx?.modelCtx, {
@@ -12501,6 +13172,7 @@
           systemPromotedCount: sysPromoRes.promotedCount,
           systemPromotedTokens: sysPromoRes.promotedEstTokens,
           systemPromotionStatus: sysPromoRes.status,
+          systemPromotionChanged: Boolean(sysPromoRes.newlyPromoted),
           ltmSplitStatus: tailRes.ltmSplitStatus,
           ltmSplitCachedCount: tailRes.ltmSplitCachedCount,
           ltmSplitDeltaCount: tailRes.ltmSplitDeltaCount,
@@ -12585,6 +13257,7 @@
       systemPromotedCount: Number(tel.systemPromotedCount) || 0,
       systemPromotedTokens: Number(tel.systemPromotedTokens) || 0,
       systemPromotionStatus: String(tel.systemPromotionStatus || ''),
+      ...(typeof tel.systemPromotionChanged === 'boolean' ? { systemPromotionChanged: tel.systemPromotionChanged } : {}),
       ltmSplitStatus: String(tel.ltmSplitStatus || ''),
       windowChunkStepFired: Boolean(tel.windowChunkStepFired),
       beforeEstTokens: Number(tel.beforeEstTokens) || 0,
@@ -12668,14 +13341,6 @@
     ) {
       return null;
     }
-    if (!hasDeadzoneDiag) {
-      // 데드존 진단 없는 프리픽스 전환 억제 시 실제 systemInstruction 파손(segIndex === 0) 은폐 방지
-      const diffSegIdx = Number(latest.diff.firstDiff.segIndex);
-      const sysPromoted = (Number(curTel.systemPromotedCount) || 0) > 0;
-      if (!(Number.isFinite(diffSegIdx) && diffSegIdx >= 1) && !sysPromoted) {
-        return null;
-      }
-    }
     let prevTel = null;
     for (let j = matchedIdx + 1; j < assistHistory.length; j++) {
       const p = assistHistory[j];
@@ -12686,12 +13351,23 @@
       prevTel = p;
       break;
     }
+    const sysPromoChanged =
+      typeof curTel.systemPromotionChanged === 'boolean'
+        ? curTel.systemPromotionChanged === true
+        : (Number(curTel.systemPromotedCount) || 0) > 0 &&
+          (!prevTel || prevTel.status !== 'applied' || !(Number(prevTel.systemPromotedCount) > 0));
+    if (!hasDeadzoneDiag) {
+      // 데드존 진단 없는 프리픽스 전환 억제 시 실제 systemInstruction 파손(segIndex === 0) 은폐 방지
+      const diffSegIdx = Number(latest.diff.firstDiff.segIndex);
+      if (!(Number.isFinite(diffSegIdx) && diffSegIdx >= 1) && !sysPromoChanged) {
+        return null;
+      }
+    }
     const isFirstApplyOrPromotion =
       !prevTel ||
       prevTel.status !== 'applied' ||
       (Number(curTel.staticAnchorPromotedCount) || 0) > 0 ||
-      (Number(curTel.promotedLoreCount) || 0) > 0 ||
-      (Number(curTel.systemPromotedCount) || 0) > 0;
+      sysPromoChanged;
     return isFirstApplyOrPromotion ? curTel : null;
   }
 
@@ -12708,6 +13384,8 @@
   // Node.js 단위 테스트용 export (RisuAI 브라우저 iframe에서는 무시됨)
   const CoreAPI = {
     PLUGIN_VERSION,
+    LUCHAN_LEASE_KEY_PREFIX,
+    LUCHAN_LEASE_TTL_MS,
     classifyFetchLogEntry,
     classifyAndExtractRequest,
     compareRawMeta,
@@ -12725,6 +13403,8 @@
     extractPluginSignature,
     scrubDynamicTokens,
     extractDialogueProbeHashes,
+    stripNonDialogueMarkupForProbe,
+    repairPocketRisuTruncatedJson,
     buildBeforeRequestMainFingerprint,
     matchFetchReqAgainstBeforeRequestSig,
     buildChatObjDialogueFingerprint,
@@ -12900,6 +13580,7 @@
     let copyToastText = '';
     let toastTimerId = null;
     let mainDomDeniedNotice = false;
+    let deviceStorageLoadFailed = false;
     let scanDebounceTimer = null;
     let postTurnSweepTimers = [];
     let isUnloaded = false;
@@ -12987,7 +13668,7 @@
       const applyStep = async (ringVal, shadowVal) => {
         if (!isStillValid() || widgetUpdateInFlight) return;
         try {
-          await widgetAvatar.setStyle('borderColor', ringVal);
+          await widgetAvatar.setStyle('border-color', ringVal);
           if (!isStillValid()) {
             lastWidgetSnap.ring = null;
             lastWidgetSnap.shadow = null;
@@ -12997,7 +13678,7 @@
             return;
           }
           lastWidgetSnap.ring = ringVal;
-          await widgetAvatar.setStyle('boxShadow', shadowVal);
+          await widgetAvatar.setStyle('box-shadow', shadowVal);
           if (!isStillValid()) {
             lastWidgetSnap.ring = null;
             lastWidgetSnap.shadow = null;
@@ -13060,6 +13741,12 @@
       }, delayMs);
     }
 
+    function evaluateMainGuardStatus(nowMs) {
+      const opts = { assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) };
+      if (typeof nowMs === 'number' && Number.isFinite(nowMs)) opts.nowMs = nowMs;
+      return evaluateGuardStatus(store.mainHistory, config, lastKnownChatKey, opts);
+    }
+
     function evaluateActiveScopeStatus() {
       if (activeLaneId === 'plugin_summary') {
         const sum = computePluginSummaryMetrics(store);
@@ -13079,7 +13766,7 @@
           totalSavedTokens: sum.totalCachedTokens,
           totalSavedUsd: sum.totalSavedUsd,
           totalNetSavedUsd: sum.totalNetSavedUsd,
-          totalWriteExtraUsd: 0,
+          totalWriteExtraUsd: sum.totalWriteExtraUsd || 0,
           totalSpendUsd: sum.totalSpendUsd,
           totalUncachedSpendUsd: sum.totalUncachedSpendUsd,
           ttlInfo: null,
@@ -13089,9 +13776,7 @@
         const lane = store.pluginLanes.get(activeLaneId);
         return evaluateGuardStatus(lane.history, config, lastKnownChatKey, { scope: 'plugin', lane });
       }
-      return evaluateGuardStatus(store.mainHistory, config, lastKnownChatKey, {
-        assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
-      });
+      return evaluateMainGuardStatus();
     }
 
     function ensureTtlInterval() {
@@ -13226,29 +13911,51 @@
         const ls = await loadLocalStore();
         if (ls && typeof ls.getItem === 'function') {
           const raw = await ls.getItem(STORAGE_KEY_DEVICE);
-          const saved = typeof raw === 'string' ? safeJsonParse(raw) : raw;
-          if (saved && typeof saved === 'object') {
-            if (Number.isFinite(saved.posRight)) {
-              config.posRight = Math.max(8, Math.min(3000, Math.round(saved.posRight)));
+          if (raw == null || raw === '') {
+            deviceStorageLoadFailed = false;
+          } else {
+            let saved = null;
+            if (typeof raw === 'string') {
+              try {
+                saved = JSON.parse(raw);
+              } catch {
+                deviceStorageLoadFailed = true;
+                saved = null;
+              }
+            } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+              saved = raw;
+            } else {
+              deviceStorageLoadFailed = true;
             }
-            if (Number.isFinite(saved.posBottom)) {
-              config.posBottom = Math.max(8, Math.min(2000, Math.round(saved.posBottom)));
-            }
-            if (Array.isArray(saved.ignoredModels)) {
-              config.ignoredModels = saved.ignoredModels.filter((m) => typeof m === 'string').slice(0, 30);
-            }
-            if (!argScopeRaw && typeof saved.collectionMode === 'string') {
-              config.collectionMode = parseMonitorScope(saved.collectionMode);
-            }
-            if (saved.laneOverrides && typeof saved.laneOverrides === 'object') {
-              config.laneOverrides = pruneLaneOverrides(saved.laneOverrides);
+            if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+              deviceStorageLoadFailed = false;
+              if (Number.isFinite(saved.posRight)) {
+                config.posRight = Math.max(8, Math.min(3000, Math.round(saved.posRight)));
+              }
+              if (Number.isFinite(saved.posBottom)) {
+                config.posBottom = Math.max(8, Math.min(2000, Math.round(saved.posBottom)));
+              }
+              if (Array.isArray(saved.ignoredModels)) {
+                config.ignoredModels = saved.ignoredModels.filter((m) => typeof m === 'string').slice(0, 30);
+              }
+              if (!argScopeRaw && typeof saved.collectionMode === 'string') {
+                config.collectionMode = parseMonitorScope(saved.collectionMode);
+              }
+              if (saved.laneOverrides && typeof saved.laneOverrides === 'object') {
+                config.laneOverrides = pruneLaneOverrides(saved.laneOverrides);
+              }
+            } else if (raw != null && raw !== '') {
+              deviceStorageLoadFailed = true;
             }
           }
         }
-      } catch {}
+      } catch {
+        deviceStorageLoadFailed = true;
+      }
     }
 
     async function saveDeviceState() {
+      if (deviceStorageLoadFailed) return;
       try {
         config.laneOverrides = pruneLaneOverrides(config.laneOverrides);
         const ls = await loadLocalStore();
@@ -13513,10 +14220,10 @@
         return false;
       }
       try {
-        const raw = await Risu.safeLocalStorage.getItem(`luchan_gcm_tab_lease_v1::${chatId}`);
+        const raw = await Risu.safeLocalStorage.getItem(`${LUCHAN_LEASE_KEY_PREFIX}${chatId}`);
         const lease = safeJsonParse(raw);
         if (lease && typeof lease === 'object' && lease.tabId && Number.isFinite(Number(lease.ts))) {
-          return Date.now() - Number(lease.ts) < 35000;
+          return Date.now() - Number(lease.ts) < LUCHAN_LEASE_TTL_MS;
         }
       } catch {}
       return false;
@@ -13783,37 +14490,53 @@
           return { ok: false, reason: 'aborted' };
         }
         let removedFromHost = false;
+        const isAborted = () => isUnloaded || !assistConfig.enabled || myEpoch !== assistToggleEpoch;
+        const cleanupAbortedRegistration = async (resVal) => {
+          if (resVal !== false && resVal !== null) {
+            try {
+              await Risu.removeRisuReplacer('beforeRequest', fn);
+            } catch {}
+          }
+          removedFromHost = false;
+          if (assistReplacerFn === fn) assistReplacerFn = null;
+          return { ok: false, reason: 'aborted' };
+        };
+        const isRegDenied = async (resVal) => {
+          if (resVal === false || resVal === null) return true;
+          if (resVal === undefined && typeof Risu.requestPluginPermission === 'function') {
+            try {
+              const reqPerm = () => Risu.requestPluginPermission('replacer');
+              const granted = isDashboardOpen ? await withSafePermissionPrompt(reqPerm) : await reqPerm();
+              if (granted === false) return true;
+            } catch {}
+          }
+          return false;
+        };
+        const disableAssistOnHookLoss = async (detail, lossOpts) => {
+          if (assistReplacerFn === fn) assistReplacerFn = null;
+          if (lossOpts?.denied) store.permissionState.replacer = 'denied';
+          assistPriorityState.status = 'unavailable';
+          assistPriorityState.lastDetail = detail;
+          assistConfig.enabled = false;
+          clearPrioritySettleTimers();
+          pendingInFlightYield = null;
+          inFlightYieldArmed = false;
+          lastAssistEmitSnapByChat.clear();
+          lastBeforeRequestHintByChat.clear();
+          try {
+            await saveAssistStorage();
+          } catch {}
+          if (isDashboardOpen) renderDashboard();
+        };
         try {
           // 공식 RisuAI v3.0 factory.ts는 동일 함수 객체(fn)에 동일 callback ID & 호스트 wrapper를 매핑하므로
           // removeRisuReplacer(fn) -> addRisuReplacer(fn)은 Set(pluginV2.replacerbeforeRequest)의 맨 끝으로 결정론적 이동!
           await Risu.removeRisuReplacer('beforeRequest', fn);
           removedFromHost = true;
-          if (isUnloaded || !assistConfig.enabled || myEpoch !== assistToggleEpoch) {
+          if (isAborted()) {
             if (assistReplacerFn === fn) assistReplacerFn = null;
             return { ok: false, reason: 'aborted' };
           }
-          const isAborted = () => isUnloaded || !assistConfig.enabled || myEpoch !== assistToggleEpoch;
-          const cleanupAbortedRegistration = async (resVal) => {
-            if (resVal !== false && resVal !== null) {
-              try {
-                await Risu.removeRisuReplacer('beforeRequest', fn);
-              } catch {}
-            }
-            removedFromHost = false;
-            if (assistReplacerFn === fn) assistReplacerFn = null;
-            return { ok: false, reason: 'aborted' };
-          };
-          const isRegDenied = async (resVal) => {
-            if (resVal === false || resVal === null) return true;
-            if (resVal === undefined && typeof Risu.requestPluginPermission === 'function') {
-              try {
-                const reqPerm = () => Risu.requestPluginPermission('replacer');
-                const granted = isDashboardOpen ? await withSafePermissionPrompt(reqPerm) : await reqPerm();
-                if (granted === false) return true;
-              } catch {}
-            }
-            return false;
-          };
           let regRes = await Risu.addRisuReplacer('beforeRequest', fn);
           if (isAborted()) {
             return await cleanupAbortedRegistration(regRes);
@@ -13841,20 +14564,9 @@
             }
           }
           if (regDenied) {
-            if (assistReplacerFn === fn) assistReplacerFn = null;
-            store.permissionState.replacer = 'denied';
-            assistPriorityState.status = 'unavailable';
-            assistPriorityState.lastDetail = '재배치 중 replacer 권한이 거부되어 캐시 보정이 안전 중지되었습니다.';
-            assistConfig.enabled = false;
-            clearPrioritySettleTimers();
-            pendingInFlightYield = null;
-            inFlightYieldArmed = false;
-            lastAssistEmitSnapByChat.clear();
-            lastBeforeRequestHintByChat.clear();
-            try {
-              await saveAssistStorage();
-            } catch {}
-            if (isDashboardOpen) renderDashboard();
+            await disableAssistOnHookLoss('재배치 중 replacer 권한이 거부되어 캐시 보정이 안전 중지되었습니다.', {
+              denied: true,
+            });
             return { ok: false, reason: 'denied' };
           }
           removedFromHost = false;
@@ -13871,23 +14583,39 @@
           }
           return { ok: true, promotions: assistPriorityState.promotions };
         } catch (err) {
-          // remove 이후 add 실패 시 좀비 상태(훅 증발) 차단: 1회 복구 시도 후 실패하면 assistReplacerFn 해제!
-          if (removedFromHost && !isUnloaded && assistConfig.enabled && myEpoch === assistToggleEpoch) {
-            try {
-              const recovered = await Risu.addRisuReplacer('beforeRequest', fn);
-              if (recovered !== false && recovered !== null) {
-                removedFromHost = false;
-              }
-            } catch {}
-          }
-          if (removedFromHost && assistReplacerFn === fn) {
-            assistReplacerFn = null;
-            assistPriorityState.status = 'unavailable';
-          }
-          assistPriorityState.lastDetail = safeSlice(
+          const errDetail = safeSlice(
             redactSensitiveText(err && err.message ? String(err.message) : '우선순위 재배치 실패'),
             120
           );
+          let recoveryDenied = false;
+          // remove 이후 add 실패 시 좀비 상태(훅 증발) 차단: 1회 복구 시도(isRegDenied 포함) 후 실패하면 안전 중지!
+          if (removedFromHost && !isAborted()) {
+            try {
+              const recovered = await Risu.addRisuReplacer('beforeRequest', fn);
+              if (isAborted()) {
+                return await cleanupAbortedRegistration(recovered);
+              }
+              recoveryDenied = await isRegDenied(recovered);
+              if (isAborted()) {
+                return await cleanupAbortedRegistration(recoveryDenied ? false : recovered);
+              }
+              if (!recoveryDenied) {
+                removedFromHost = false;
+              }
+            } catch {
+              if (isAborted()) {
+                return await cleanupAbortedRegistration(false);
+              }
+            }
+          }
+          if (removedFromHost) {
+            const detail = recoveryDenied
+              ? '재배치 복구 중 replacer 권한이 거부되어 캐시 보정이 안전 중지되었습니다.'
+              : `${errDetail} — 훅 복구에 실패해 캐시 보정이 안전 중지되었습니다.`;
+            await disableAssistOnHookLoss(detail, { denied: recoveryDenied });
+            return { ok: false, reason: recoveryDenied ? 'denied' : 'error' };
+          }
+          assistPriorityState.lastDetail = errDetail;
           return { ok: false, reason: 'error' };
         } finally {
           if (priorityPromoteInFlight === taskRef) {
@@ -13944,6 +14672,9 @@
       }
       assistReplacerActiveCount++;
       let reqChatKey = lastKnownChatKey || 'default';
+      let prevHadState = false;
+      let prevChatState = null;
+      let stateCommitted = false;
       try {
         // [옵트인 실험적] 공식 RisuAI live Set 2-Pass 즉시 양보:
         // 다른 LTM 플러그인이 안쨩 뒤에 있으면 1회 remove->add로 맨 뒤로 양보해 같은 턴 Pass 2에서 후행 LTM 결과까지 처리!
@@ -14047,8 +14778,8 @@
         const lorebookEntries = needLore ? await fetchLorebookEntriesSafe() : null;
         if (isUnloaded || !assistConfig.enabled) return messages;
 
-        const prevHadState = assistChatStates.has(reqChatKey);
-        const prevChatState = prevHadState ? assistChatStates.get(reqChatKey) : createEmptyChatAssistState();
+        prevHadState = assistChatStates.has(reqChatKey);
+        prevChatState = prevHadState ? assistChatStates.get(reqChatKey) : createEmptyChatAssistState();
         const res = applyImplicitCacheAssist(messages, {
           type,
           chatKey: reqChatKey,
@@ -14095,14 +14826,26 @@
           setLru(lastAssistEmitSnapByChat, reqChatKey, emitSnap, 4);
           const stateChanged = !prevHadState || hasAssistStateChanged(prevChatState, res.nextChatState);
           setLru(assistChatStates, reqChatKey, res.nextChatState, MAX_ASSIST_CHATS);
+          stateCommitted = true;
           if (stateChanged && reqHasStableId) {
-            await saveAssistStorage();
+            try {
+              await saveAssistStorage();
+            } catch (saveErr) {
+              console.warn(`[${PLUGIN_ID}] saveAssistStorage failed:`, saveErr);
+            }
           }
         } else if (res.telemetry.reason !== 'aux_plugin_prompt') {
           lastAssistEmitSnapByChat.delete(reqChatKey);
         }
         return finalMessages;
       } catch (err) {
+        if (stateCommitted) {
+          if (prevHadState) {
+            setLru(assistChatStates, reqChatKey, prevChatState, MAX_ASSIST_CHATS);
+          } else {
+            assistChatStates.delete(reqChatKey);
+          }
+        }
         const errTel = {
           ts: Date.now(),
           chatKey: reqChatKey || 'default',
@@ -14357,6 +15100,17 @@
       }
     }
 
+    async function markMainDomDenied() {
+      store.permissionState.mainDom = 'denied';
+      mainDomDeniedNotice = true;
+      config.showFloating = false;
+      try {
+        if (typeof Risu.setArgument === 'function') {
+          await Risu.setArgument('show_floating', 'off');
+        }
+      } catch {}
+    }
+
     async function mountFloatingWidget() {
       if (isUnloaded) return;
       if (!config.showFloating) {
@@ -14409,12 +15163,11 @@
 
         try {
           if (!rootDoc) {
-            rootDoc = await Risu.getRootDocument();
+            rootDoc = await withSafePermissionPrompt(() => Risu.getRootDocument());
           }
           if (isMountStale()) return;
           if (!rootDoc) {
-            store.permissionState.mainDom = 'denied';
-            mainDomDeniedNotice = true;
+            await markMainDomDenied();
             return;
           }
           store.permissionState.mainDom = 'granted';
@@ -14564,7 +15317,9 @@
               if (isUnloaded || !widgetRoot) return;
               justClosedBubble = true;
               cancelTtlPulse();
-              ackActiveWidgetBubble(store, store.mainHistory, config, lastKnownChatKey);
+              ackActiveWidgetBubble(store, store.mainHistory, config, lastKnownChatKey, {
+                assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
+              });
               await updateFloatingWidget();
               scheduleTimer(() => {
                 justClosedBubble = false;
@@ -14588,6 +15343,7 @@
           // 모바일·데스크톱 공통 드래그 (유휴 시 document 리스너 0개 · pointerup/pointercancel 선등록 · 60초 워치독)
           let dragging = false;
           let dragMoved = false;
+          let dragSessionEpoch = 0;
           let startX = 0;
           let startY = 0;
           let startRight = config.posRight;
@@ -14609,12 +15365,15 @@
             }
           };
 
-          const finishDrag = async (cancelled) => {
+          const finishDrag = async (cancelled, expectedEpoch) => {
             if (!dragging) return;
+            if (expectedEpoch != null && expectedEpoch !== dragSessionEpoch) return;
+            dragSessionEpoch++;
             dragging = false;
             await detachDragListeners();
-            if (!isUnloaded && widgetAvatar) await widgetAvatar.setStyle('cursor', 'grab');
-            if (isUnloaded) return;
+            if (isMountStale()) return;
+            if (widgetAvatar) await widgetAvatar.setStyle('cursor', 'grab');
+            if (isMountStale()) return;
             if (dragMoved) {
               await applyWidgetPositionStyles(dragVp);
               await saveDeviceState();
@@ -14625,7 +15384,9 @@
 
           if (
             !(await addLocalListener(elAvatar, 'pointerdown', async (ev) => {
-              if (isUnloaded || !widgetAvatar || dragging || !rootDoc) return;
+              if (isMountStale() || !widgetAvatar || dragging || !rootDoc) return;
+              const myDragEpoch = ++dragSessionEpoch;
+              const isDragStale = () => isMountStale() || !dragging || myDragEpoch !== dragSessionEpoch;
               dragging = true;
               dragMoved = false;
               startX = Number(ev.clientX) || 0;
@@ -14635,15 +15396,25 @@
               startBottom = config.posBottom;
               try {
                 // pointerup/pointercancel을 pointermove보다 먼저 등록해 고착 원천 방지
-                const upId = await rootDoc.addEventListener('pointerup', () => finishDrag(false));
+                const upId = await rootDoc.addEventListener('pointerup', () => finishDrag(false, myDragEpoch));
                 activeDragListeners.push({ target: rootDoc, type: 'pointerup', id: upId });
-                const cancelId = await rootDoc.addEventListener('pointercancel', () => finishDrag(true));
+                if (isDragStale()) {
+                  await detachDragListeners();
+                  if (myDragEpoch === dragSessionEpoch) dragging = false;
+                  return;
+                }
+                const cancelId = await rootDoc.addEventListener('pointercancel', () => finishDrag(true, myDragEpoch));
                 activeDragListeners.push({ target: rootDoc, type: 'pointercancel', id: cancelId });
+                if (isDragStale()) {
+                  await detachDragListeners();
+                  if (myDragEpoch === dragSessionEpoch) dragging = false;
+                  return;
+                }
                 const moveId = await rootDoc.addEventListener('pointermove', async (mvEv) => {
-                  if (isUnloaded || !dragging || !widgetRoot) return;
+                  if (isDragStale() || !widgetRoot) return;
                   // 빠른 탭으로 pointerup 리스너 등록 직전에 손을 뗀 경우 비터치 buttons===0으로 즉시 복구
                   if (mvEv && mvEv.pointerType !== 'touch' && typeof mvEv.buttons === 'number' && mvEv.buttons === 0) {
-                    await finishDrag(false);
+                    await finishDrag(false, myDragEpoch);
                     return;
                   }
                   const dx = (Number(mvEv.clientX) || 0) - startX;
@@ -14660,19 +15431,27 @@
                   await applyWidgetPositionStyles(dragVp);
                 });
                 activeDragListeners.push({ target: rootDoc, type: 'pointermove', id: moveId });
+                if (isDragStale()) {
+                  await detachDragListeners();
+                  if (myDragEpoch === dragSessionEpoch) dragging = false;
+                  return;
+                }
                 dragWatchdogTimer = setTimeout(() => {
-                  finishDrag(true);
+                  finishDrag(true, myDragEpoch);
                 }, 60000);
                 dragVp = await getRootViewportSize();
-                if (isUnloaded || !widgetAvatar || !dragging) {
+                if (isDragStale() || !widgetAvatar) {
                   await detachDragListeners();
-                  dragging = false;
+                  if (myDragEpoch === dragSessionEpoch) dragging = false;
                   return;
                 }
                 await widgetAvatar.setStyle('cursor', 'grabbing');
               } catch {
-                dragging = false;
-                await detachDragListeners();
+                if (myDragEpoch === dragSessionEpoch) {
+                  dragSessionEpoch++;
+                  dragging = false;
+                  await detachDragListeners();
+                }
               }
             }))
           ) {
@@ -14703,8 +15482,7 @@
             await cleanupAbortedMount();
           }
           if (!isMountStale()) {
-            store.permissionState.mainDom = 'denied';
-            mainDomDeniedNotice = true;
+            await markMainDomDenied();
           }
         }
       })();
@@ -14727,8 +15505,9 @@
       if (isStale()) return;
 
       const evalNow = Date.now();
-      // 플로팅 위젯 & 경보 말풍선은 항상 메인 채팅(store.mainHistory)만 단독 판정
-      const st = evaluateGuardStatus(store.mainHistory, config, lastKnownChatKey, { nowMs: evalNow });
+      // 플로팅 위젯 & 경보 말풍선은 항상 메인 채팅(store.mainHistory)만 단독 판정 (보정 전환 억제 이력 포함)
+      const scopedAssistHist = getScopedAssistTelemetryHistory(lastKnownChatKey);
+      const st = evaluateMainGuardStatus(evalNow);
       const isWidgetHidden = isDashboardOpen || (typeof document !== 'undefined' && Boolean(document.hidden));
 
       const shouldShowWarn = Boolean(
@@ -14744,6 +15523,7 @@
       } else {
         ttlAlarm = evaluateTtlAlarmState(store, store.mainHistory, config, lastKnownChatKey, evalNow, st, {
           dryRun: isWidgetHidden,
+          assistHistory: scopedAssistHist,
         });
       }
 
@@ -14828,22 +15608,22 @@
           lastWidgetSnap.rootDisplay = 'none';
         }
         if (changed.has('headUri')) {
-          await widgetAvatar.setStyle('backgroundImage', `url("${nextSnap.headUri}")`);
+          await widgetAvatar.setStyle('background-image', `url("${nextSnap.headUri}")`);
           if (isStale()) return;
           lastWidgetSnap.headUri = nextSnap.headUri;
         }
         if (changed.has('ring')) {
-          await widgetAvatar.setStyle('borderColor', nextSnap.ring);
+          await widgetAvatar.setStyle('border-color', nextSnap.ring);
           if (isStale()) return;
           lastWidgetSnap.ring = nextSnap.ring;
         }
         if (changed.has('shadow')) {
-          await widgetAvatar.setStyle('boxShadow', nextSnap.shadow);
+          await widgetAvatar.setStyle('box-shadow', nextSnap.shadow);
           if (isStale()) return;
           lastWidgetSnap.shadow = nextSnap.shadow;
         }
         if (changed.has('pillBorder')) {
-          await widgetPill.setStyle('borderColor', nextSnap.pillBorder);
+          await widgetPill.setStyle('border-color', nextSnap.pillBorder);
           if (isStale()) return;
           lastWidgetSnap.pillBorder = nextSnap.pillBorder;
         }
@@ -14869,9 +15649,9 @@
               const toneStyle = TTL_TONE_STYLES[nextSnap.ttlTone] || TTL_TONE_STYLES.strict;
               await widgetTtlChip.setStyle('color', toneStyle.color);
               if (isStale()) return;
-              await widgetTtlChip.setStyle('borderColor', toneStyle.borderColor);
+              await widgetTtlChip.setStyle('border-color', toneStyle.borderColor);
               if (isStale()) return;
-              await widgetTtlChip.setStyle('backgroundColor', toneStyle.backgroundColor);
+              await widgetTtlChip.setStyle('background-color', toneStyle.backgroundColor);
               if (isStale()) return;
               lastWidgetSnap.ttlTone = nextSnap.ttlTone;
             }
@@ -14897,12 +15677,12 @@
           }
           if (changed.has('bubbleKind')) {
             if (nextSnap.bubbleKind === 'warn') {
-              await widgetBubble.setStyle('borderColor', 'rgba(248,113,113,0.62)');
+              await widgetBubble.setStyle('border-color', 'rgba(248,113,113,0.62)');
               if (isStale()) return;
               await widgetBubbleTitle.setStyle('color', '#fca5a5');
               if (isStale()) return;
             } else {
-              await widgetBubble.setStyle('borderColor', 'rgba(245,158,11,0.65)');
+              await widgetBubble.setStyle('border-color', 'rgba(245,158,11,0.65)');
               if (isStale()) return;
               await widgetBubbleTitle.setStyle('color', '#fde68a');
               if (isStale()) return;
@@ -14988,7 +15768,10 @@
       const silent = Boolean(opts && opts.silent);
       const wave = opts && typeof opts.wave === 'number' ? opts.wave : 0;
       try {
-        const logs = await Risu.getFetchLogs();
+        const logs =
+          store.permissionState.fetchLogs !== 'granted'
+            ? await withSafePermissionPrompt(() => Risu.getFetchLogs())
+            : await Risu.getFetchLogs();
         if (isUnloaded) return { ok: false, reason: 'unloaded' };
         if (logs === null) {
           store.permissionState.fetchLogs = 'denied';
@@ -15714,11 +16497,16 @@
           </div>`;
       }
       if (st.hasOpaqueStream) {
+        const shiftSuspectCount = Number(store.diagnostics?.pipeFetchLogShiftSuspectCount) || 0;
+        const shiftNote =
+          shiftSuspectCount > 0
+            ? ` (비채팅·빈 바디 슬롯으로 응답이 밀린 흔적 ${shiftSuspectCount}건 감지)`
+            : '';
         bannersHtml += `
           <div class="ag-banner ag-banner-warn">
-            <strong>웹리스 · 프록시 스트리밍 환경 감지:</strong>
-            스트리밍 응답 원문이 로그에 기록되지 않아 <b>프리픽스 파손 추적</b>으로 동작 중입니다.
-            서버 실측 <code>cached_tokens</code> 수치까지 검증하려면 측정할 2~3턴만 스트리밍을 끄고 테스트해 주세요.
+            <strong>스트리밍 응답 미기록 환경 감지:</strong>
+            공식 RisuAI Node 로컬리스·웹리스에서 서드파티 프로바이더(<code>nativeFetch</code>)를 쓰거나, Tauri 스트리밍 중 부가 요청으로 <code>pipeFetchLog</code> 인덱스가 밀리면 응답이 <code>Streamed Fetch</code>로 남아 실측 수치가 비어 보일 수 있습니다${escapeHtml(shiftNote)} (<b>프리픽스 파손 추적</b>은 정상 동작).
+            서버 실측 <code>cached_tokens</code> 확인이 필요하면 비스트리밍 경로로 2~3턴만 테스트해 주세요.
           </div>`;
       }
       const latestActivePluginTurn = isPluginSubLaneView
@@ -15934,9 +16722,13 @@
               `스캔상태: ${diag.lastScanStatus || '-'}`,
               `원본 fetchLog: ${diag.rawLogCount ?? 0}건`,
               `병합: ${diag.collapsedCount ?? 0}건`,
+              `빈 바디 스킵: ${diag.emptyBodySkippedCount ?? 0}건`,
               `LLM인식: ${diag.recognizedCount ?? 0}건`,
               `비채팅 제외: ${diag.ignoredMediaCount ?? 0}건`,
               `미인식: ${diag.unrecognizedCount ?? 0}건`,
+              ...((diag.pipeFetchLogShiftSuspectCount || 0) > 0
+                ? [`pipeFetchLog 밀림 의심: ${diag.pipeFetchLogShiftSuspectCount}건`]
+                : []),
               `훅: ${diag.hookStatus || '-'}${diag.hookMode ? `(${diag.hookMode})` : ''} ${diag.hookFireCount ?? 0}회`,
             ];
             const errHtml =
@@ -16010,10 +16802,13 @@
                   'append_ok',
                   'plugin_payload_changed',
                   'stateful_chain',
+                  'truncated_log_measured_only',
                 ].includes(d.causeCode);
                 let pfBadge = `<span class="ag-badge ag-badge-dim">기준 턴</span>`;
                 if (item.isError) {
                   pfBadge = `<span class="ag-badge ag-badge-dim">통계 제외</span>`;
+                } else if (d.causeCode === 'truncated_log_measured_only') {
+                  pfBadge = `<span class="ag-badge ag-badge-info">2MB 절단(실측 전용)</span>`;
                 } else if (d.causeCode === 'stateful_chain') {
                   pfBadge = `<span class="ag-badge ag-badge-ok">상태 체인</span>`;
                 } else if (d.causeCode === 'plugin_payload_changed') {
@@ -16031,6 +16826,8 @@
                 }
 
                 const rerollTag = item.isReroll ? `<span class="ag-badge ag-badge-info">리롤</span>` : '';
+                const repairedTag =
+                  item.bodyTruncated === 'repaired' ? `<span class="ag-badge ag-badge-dim">2MB 복구</span>` : '';
                 const isIgnored = config.ignoredModels.includes(item.model);
                 const modelInMainWarn = !isIgnored && activeMainModels.has(item.model);
                 const targetRole = item.laneKind === 'main' ? 'plugin' : 'main';
@@ -16159,6 +16956,7 @@
                         <span class="ag-badge">${escapeHtml(item.format)}</span>
                         <span style="font-weight:600;color:#f1f5f9;">${escapeHtml(item.model.slice(0, 34))}</span>
                         ${rerollTag}
+                        ${repairedTag}
                       </div>
                       <div class="ag-badges">
                         ${usageBadge}
@@ -16915,7 +17713,10 @@
       document.getElementById('ag-clear-btn')?.addEventListener('click', async () => {
         let currentLogs = [];
         try {
-          const fetched = await Risu.getFetchLogs();
+          const fetched =
+            store.permissionState.fetchLogs !== 'granted'
+              ? await withSafePermissionPrompt(() => Risu.getFetchLogs())
+              : await Risu.getFetchLogs();
           if (Array.isArray(fetched)) currentLogs = fetched;
         } catch {}
         cancelTtlPulse();
@@ -17509,7 +18310,9 @@
       stopWidgetTtlTimer();
       cancelTtlPulse();
       if (store.activeBubbleKind === 'ttl') {
-        ackActiveWidgetBubble(store, store.mainHistory, config, lastKnownChatKey);
+        ackActiveWidgetBubble(store, store.mainHistory, config, lastKnownChatKey, {
+          assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
+        });
       }
       if (openOpts && openOpts.resetToMain) {
         activeLaneId = 'main';
@@ -17539,7 +18342,7 @@
       if (isUnloaded || !isDashboardOpen) return;
       await scanFetchLogsNow({ silent: true, retryIfOpaque: false });
       if (isUnloaded || !isDashboardOpen) return;
-      const st = evaluateGuardStatus(store.mainHistory, config, lastKnownChatKey);
+      const st = evaluateMainGuardStatus();
       // 대시보드 열람 시 현재 메인 경보 자동 확인(ack) -> 닫을 때 방금 본 말풍선 재팝업 방지
       if (st.alertId) store.ackedAlertId = st.alertId;
       if (activeLaneId === 'main' && st.severity === 'warn') {
