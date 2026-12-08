@@ -17746,4 +17746,1240 @@ test('T201: v0.7.11 S2 upgrades legacy 24-hex sampleHash in persisted loreLedger
   assert.equal(r2.nextChatState.loreLedger.length, 1, 'Upgraded loreLedger must deduplicate unchanged lorebook on Turn 1 (no duplicate entry)');
 });
 
+// =========================================================================
+// v0.8.0 하이브리드 CBS 매처 · 상시 동적 3-상태 엔진 · 동기 진단 회귀 테스트 (T202 ~ T215)
+// =========================================================================
+
+// T202. 중첩 {{#if_pure}}/{{#when}} + 끝단 CBS 키워드 로어북 13종 병합 system[0] 추출 (1C evaluated_exact + 라인 폴백 + 1B cbs_ast)
+await asyncTest('T202: v0.8.0 extracts all 13 nested {{#if_pure}}/{{#when}} & trailing-CBS keyword lorebooks from merged system[0]', async () => {
+  const mkEntries = () => {
+    const list = [];
+    for (let i = 1; i <= 13; i++) {
+      const id = `kw_${i}`;
+      const comment = `LoreEntry_${i}`;
+      const key = `kw${i}`;
+      let content;
+      if (i <= 4) {
+        // 중첩 {{#if_pure {{equal::{{getvar::lang}}::1}}}} + 끝단 {{/if}}
+        content = `### Section ${i}\n\n- Common fact about guild sector ${i} in the capital.\n{{#if_pure {{equal::{{getvar::lang}}::0}}}}\n- English detail line for sector ${i} guild operations.\n{{/if}}\n{{#if_pure {{equal::{{getvar::lang}}::1}}}}\n- 한국어 상세 규칙 ${i}번 구역 길드 운영 지침입니다.\n{{/if}}`;
+      } else if (i <= 8) {
+        // 최상위 {{#if_pure}} 2중 중첩 래퍼 + 인라인 조건
+        content = `{{#if_pure {{equal::{{getvar::lore}}::1}}}}\n{{#if_pure {{equal::{{getvar::lang}}::1}}}}\n#### Deep Lore ${i}\n- 인라인 조건 {{#if {{equal::{{getvar::stats}}::1}}}}EXP, {{/if}}마정석과 스킬이 핵심 자원입니다 (${i}).\n{{/if}}\n{{/if}}`;
+      } else if (i <= 11) {
+        // {{#when::{{getvar::stats}}::>::0}} + 끝단 {{/when}}
+        content = `[Character_${i}]\nName: Agent_${i}\n- Core combat profile for operative ${i}.\n{{#when::{{getvar::stats}}::>::0}}\n- Stat Line: Rank S / Resonance Tier ${i} confirmed.\n{{/when}}`;
+      } else {
+        // 단독 1줄 조건 블록 + 끝단 고정 텍스트
+        content = `[Archive_${i}]\n- Base archive note for district ${i}.\n{{#if_pure {{equal::{{getvar::stats}}::1}}}}- Level ${50 + i}: Specialized tactical briefing active.{{/if}}\n- Trailing reference summary line for district ${i}.`;
+      }
+      list.push({ id, comment, key, alwaysActive: false, mode: 'normal', enabled: true, content });
+    }
+    return list;
+  };
+
+  const entries = mkEntries();
+  const evalSimple = (txt) => {
+    let out = txt
+      .replace(/\{\{#if_pure \{\{equal::\{\{getvar::lang\}\}::0\}\}\}\}[\s\S]*?\{\{\/if\}\}/g, '')
+      .replace(/\{\{#if_pure \{\{equal::\{\{getvar::lang\}\}::1\}\}\}\}/g, '')
+      .replace(/\{\{#if_pure \{\{equal::\{\{getvar::lore\}\}::1\}\}\}\}/g, '')
+      .replace(/\{\{#if_pure \{\{equal::\{\{getvar::stats\}\}::1\}\}\}\}/g, '')
+      .replace(/\{\{#if \{\{equal::\{\{getvar::stats\}\}::1\}\}\}\}/g, '')
+      .replace(/\{\{#when::\{\{getvar::stats\}\}::>::0\}\}/g, '')
+      .replace(/\{\{\/(?:if|if_pure|when)\}\}/g, '');
+    return out.replace(/\n{3,}/g, '\n\n').trim();
+  };
+
+  const parseCalls = [];
+  const mockParse = async (chunk, opts) => {
+    parseCalls.push({ len: chunk.length, processRegex: opts?.processRegex });
+    assert.equal(opts?.processRegex, false, 'parseRisuChat must always pass { processRegex: false }');
+    return evalSimple(chunk);
+  };
+
+  const evalStats = await core.evaluateCbsLorebooksSafe(entries, mockParse);
+  assert.equal(evalStats.evaluatedMap.size, 13, 'All 13 pure read-only CBS lorebooks must evaluate cleanly');
+  assert.ok(evalStats.chunkCalls >= 2 && evalStats.chunkCalls <= 4, `Expected 2-4 small chunks for 13 entries, got ${evalStats.chunkCalls}`);
+
+  // 병합 system[0] 구성 (일부 항목에 들여쓰기/빈 줄 차이 삽입해 라인 시퀀스 폴백도 동시 검증)
+  const renderedBlocks = entries.map((e, idx) => {
+    const r = evalStats.evaluatedMap.get(`lb:id:${e.id}`);
+    return idx === 0 ? r.replace(/\n/g, '\n  ') : r;
+  });
+  const mergedSys0 = ['[Base Static System]\nWorld rules stay fixed.', ...renderedBlocks, '[Static End]\nKeep immersion.'].join('\n\n');
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM1 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+
+  const r1C = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: mergedSys0 }, { role: 'user', memo: 'u1', removable: true, content: 'Tell me about all sectors.' }],
+    { type: 'model', chatKey: 't202:1c', assistConfig: cfgM1, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: entries, evaluatedLoreMap: evalStats.evaluatedMap }
+  );
+  assert.equal(r1C.telemetry.promotedLoreCount, 13, '1C evaluated_exact must extract 13/13 merged nested CBS keyword lorebooks');
+  assert.ok(r1C.messages[0].content.includes('[Base Static System]') && r1C.messages[0].content.includes('[Static End]'), 'Static system wrapper must remain intact');
+  assert.ok(!r1C.messages[0].content.includes('한국어 상세 규칙 1번'), 'Extracted CBS lorebooks must be stripped from system[0]');
+});
+
+// T203. 배치 오염 방어 (미닫힘 {{, false 분기 내 {{return}}, {{bkspc}}, {{settempvar}}, {{#func}}, {{roll}}) + CBS 없는 봇 IPC 0회 + 센티넬 불일치 격리
+await asyncTest('T203: v0.8.0 blocks batch-poisoning CBS macros (unclosed, false-branch return, bkspc, settempvar, func, roll) and isolates sentinel mismatch', async () => {
+  const entries = [
+    { id: 'bad_unclosed', comment: 'Unclosed', content: '{{#if {{equal::{{getvar::a}}::1}} broken text without close' },
+    { id: 'bad_return_false', comment: 'FalseReturn', content: '{{#if 0}}{{return}}{{/if}} Safe looking text around return.' },
+    { id: 'bad_bkspc', comment: 'Bkspc', content: '{{#if {{equal::{{getvar::x}}::1}}}}{{bkspc}} erased{{/if}}' },
+    { id: 'bad_erase', comment: 'Erase', content: '{{#if 1}}{{erase}} wiped{{/if}}' },
+    { id: 'bad_settempvar', comment: 'SetTemp', content: '{{settempvar::k::v}}{{#if {{equal::{{getvar::k}}::v}}}}ok{{/if}}' },
+    { id: 'bad_func', comment: 'FuncDef', content: '{{#func foo x}}{{arg::0}}{{/func}} body text' },
+    { id: 'bad_roll', comment: 'RollEvt', content: '@@depth 0\n{{#if {{? {{roll::500}}<=10}}}}Event triggered!{{/if}}' },
+    { id: 'good_1', comment: 'PureRead1', content: '{{#if_pure {{equal::{{getvar::lang}}::1}}}}순수 읽기전용 CBS 본문 1번입니다.{{/if}}' },
+    { id: 'good_2', comment: 'PureRead2', content: '{{#when::{{getvar::mode}}::>::0}}순수 읽기전용 CBS 본문 2번입니다.{{/when}}' },
+  ];
+
+  // 1) 정적 스캐너 분류 검증
+  assert.equal(core.scanCbsTemplate(entries[0].content).balanced, false);
+  assert.equal(core.scanCbsTemplate(entries[1].content).hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate(entries[2].content).hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate(entries[3].content).hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate(entries[4].content).hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate(entries[5].content).hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate(entries[6].content).hasNonDetCbs, true);
+  assert.equal(core.scanCbsTemplate(entries[7].content).safeForBatchEval, true);
+  assert.equal(core.scanCbsTemplate(entries[8].content).safeForBatchEval, true);
+
+  // 2) 배치 평가에 위험 항목이 절대 전달되지 않음
+  const seenInputs = [];
+  const res = await core.evaluateCbsLorebooksSafe(entries, async (txt) => {
+    seenInputs.push(txt);
+    return txt.replace(/\{\{[^}]+\}\}/g, '');
+  });
+  assert.equal(res.safeCount, 2, 'Only 2 pure read-only balanced CBS entries should pass to batch eval');
+  assert.equal(res.unbalancedCount, 1);
+  assert.equal(res.blockedCount, 5);
+  assert.equal(res.nonDetCount, 1);
+  assert.equal(res.chunkCalls, 1);
+  assert.ok(seenInputs.every((s) => !s.includes('return') && !s.includes('bkspc') && !s.includes('settempvar') && !s.includes('roll')));
+
+  // 3) 센티넬 개수 불일치 시 단독 격리 폴백
+  let callIdx = 0;
+  const isoRes = await core.evaluateCbsLorebooksSafe([entries[7], entries[8]], async (txt) => {
+    callIdx++;
+    if (callIdx === 1) return 'CORRUPTED_NO_SENTINEL';
+    if (txt.includes('1번')) throw new Error('isolated single failure');
+    return '순수 읽기전용 CBS 본문 2번입니다.';
+  });
+  assert.equal(isoRes.isolatedCalls, 2, 'Sentinel mismatch must trigger per-entry isolated retry');
+  assert.equal(isoRes.evaluatedMap.has('lb:id:good_1'), false, 'Failing isolated entry must fall back to 1B');
+  assert.equal(isoRes.evaluatedMap.get('lb:id:good_2'), '순수 읽기전용 CBS 본문 2번입니다.', 'Healthy sibling must survive isolation');
+
+  // 4) CBS 없는 일반 봇은 IPC 0회
+  let zeroCalls = 0;
+  const plainRes = await core.evaluateCbsLorebooksSafe(
+    [{ id: 'p1', comment: 'Plain', content: 'Plain lorebook without any CBS macros at all.' }],
+    async () => { zeroCalls++; return ''; }
+  );
+  assert.equal(zeroCalls, 0, 'Bots without CBS lorebooks must invoke parseRisuChat 0 times');
+  assert.equal(plainRes.chunkCalls, 0);
+});
+
+// T204. 구형 PocketRisu parseRisuChat 미지원 시 1B cbs_ast 무오류 폴백
+await asyncTest('T204: v0.8.0 falls back cleanly to 1B cbs_ast matcher when host lacks Risu.parseRisuChat', async () => {
+  const lbNested = {
+    id: 'old_host_1',
+    comment: 'Ancient Codex',
+    key: 'codex',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '{{#if_pure {{equal::{{getvar::lang}}::0}}}}\n### Ancient Codex\n- English archive text.\n{{/if}}\n{{#if_pure {{equal::{{getvar::lang}}::1}}}}\n### 고대 서고\n- 제국의 금서 목록과 마법 규칙을 보관하는 비밀 서고입니다.\n{{#when::{{getvar::stats}}::>::0}}\n- 보안 등급: S급 접근 제한 구역.\n{{/when}}\n{{/if}}',
+  };
+  // parseRisuChat === undefined -> 예외 없이 빈 Map 반환
+  const evalRes = await core.evaluateCbsLorebooksSafe([lbNested], undefined);
+  assert.equal(evalRes.supported, false);
+  assert.equal(evalRes.evaluatedMap.size, 0);
+
+  const rendered = '### 고대 서고\n- 제국의 금서 목록과 마법 규칙을 보관하는 비밀 서고입니다.\n- 보안 등급: S급 접근 제한 구역.';
+  const sys0 = `[System Base]\nStatic directives stay here.\n\n${rendered}\n\n[Footer]\nStay consistent.`;
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM1 = { ...core.createDefaultAssistConfig(), enabled: true };
+  const r = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: sys0 }, { role: 'user', memo: 'u1', removable: true, content: '고대 서고에 대해 알려줘' }],
+    { type: 'model', chatKey: 't204', assistConfig: cfgM1, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lbNested] }
+  );
+  assert.equal(r.telemetry.promotedLoreCount, 1, '1B cbs_ast fallback must extract nested CBS lorebook from merged system[0]');
+  assert.ok(!r.messages[0].content.includes('고대 서고'), 'Extracted block must be removed from system[0]');
+  assert.ok(r.messages[0].content.includes('[System Base]') && r.messages[0].content.includes('[Footer]'), 'Surrounding static text must remain intact');
+});
+
+// T205. [7] 시스템 메시지(6 vars)·[6] 상태창(4 vars) 정적 상시 로어북 0% 오탐 유지
+test('T205: v0.8.0 keeps static alwaysActive CBS lorebooks (4-6 getvars) completely untouched with 0% false positives', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const lbStatus = {
+    id: 'lb_status6',
+    comment: '상태창',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '@@depth 0\n{{#if_pure {{equal::{{getvar::status_type}}::1}}}}\n## Status Window\n- Mode={{getvar::status_model}} Fold={{getvar::fold}} Low={{getvar::LowSpec}}\n- Always output compact status block.\n{{/if}}',
+  };
+  const lbSysMsg = {
+    id: 'lb_sysmsg7',
+    comment: '시스템 메시지',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '@@depth 0\n{{#if_pure {{equal::{{getvar::sysmsg}}::1}}}}\n### System Message\n- Lang={{getvar::lang}} Type={{getvar::status_type}} Mode={{getvar::status_model}} Clock={{getvar::clock}} Meta={{getvar::metaprompt}}\n- Emit concise quest notices.\n{{/if}}',
+  };
+  const renderedStatus = '## Status Window\n- Mode=2 Fold=1 Low=0\n- Always output compact status block.';
+  const renderedSysMsg = '### System Message\n- Lang=1 Type=1 Mode=2 Clock=0 Meta=0\n- Emit concise quest notices.';
+  const evalMap = new Map([
+    ['lb:id:lb_status6', renderedStatus],
+    ['lb:id:lb_sysmsg7', renderedSysMsg],
+  ]);
+  const sys0 = `[Core Prompt]\nBase instructions.\n\n${renderedStatus}\n\n${renderedSysMsg}`;
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  let st = core.createEmptyChatAssistState();
+
+  for (let turn = 1; turn <= 3; turn++) {
+    const chatMsgs = [];
+    for (let t = 1; t <= turn; t++) {
+      chatMsgs.push({ role: 'user', memo: `u${t}`, removable: true, content: `Turn ${t} user input.` });
+      if (t < turn) chatMsgs.push({ role: 'assistant', memo: `a${t}`, removable: true, content: `Turn ${t} reply.` });
+    }
+    const r = core.applyImplicitCacheAssist(
+      [{ role: 'system', content: sys0 }, ...chatMsgs],
+      { type: 'model', chatKey: 't205', assistConfig: cfg, chatState: st, modelCtx: gem, lorebookEntries: [lbStatus, lbSysMsg], evaluatedLoreMap: evalMap }
+    );
+    assert.equal(r.modified, false, `Turn ${turn}: static alwaysActive CBS lorebooks must NOT be mutated`);
+    assert.equal(r.telemetry.alwaysStrippedCount, 0);
+    assert.equal(r.telemetry.alwaysDeltaFrozenCount, 0);
+    assert.equal(r.nextChatState.alwaysLoreTracker['lb:id:lb_status6'].state, 'observed');
+    assert.equal(r.nextChatState.alwaysLoreTracker['lb:id:lb_sysmsg7'].state, 'observed');
+    st = r.nextChatState;
+  }
+});
+
+// T206. 소·중형 동적 상시 로어북([63] ~368 tok) Turn 2 TAIL_STRIPPED + 데드존 안전
+test('T206: v0.8.0 transitions small/medium dynamic alwaysActive CBS lorebook (~368 tok) to TAIL_STRIPPED on Turn 2 within deadzone budget', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const hostileBaseLines = [
+    '#### Hostile Characters',
+    ...Array.from({ length: 10 }, (_, i) => `- Raider_${i + 1} (3${i}/M): Scarred veteran, aggressive fighter, Tier-${(i % 3) + 1} syndicate enforcer operating in sector ${i + 1}.`),
+  ];
+  const lbHostile = {
+    id: 'lb_hostile63',
+    comment: 'Hostile NPC',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '{{#if {{equal::{{getvar::faction}}::1}}}}\n' + hostileBaseLines.map((l, i) => (i === 0 ? l : `{{#if {{equal::{{getvar::r${i}}}::1}}}}${l}{{/if}}`)).join('\n') + '\n{{/if}}',
+  };
+  const renderT1 = hostileBaseLines.join('\n');
+  const renderT2 = hostileBaseLines.filter((_, i) => i !== 2).join('\n'); // Raider_2 hidden
+  const renderT3 = hostileBaseLines.filter((_, i) => i !== 2 && i !== 5).join('\n'); // Raider_2 & Raider_5 hidden
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  const baseHeader = '[World Rules]\nCore system prompt stays pinned.';
+  const baseFooter = '[Output Rules]\nKeep prose vivid and concise.';
+
+  // Turn 1: OBSERVED (무변조)
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `${baseHeader}\n\n${renderT1}\n\n${baseFooter}` },
+      { role: 'user', memo: 'u1', removable: true, content: 'Start mission.' },
+    ],
+    {
+      type: 'model', chatKey: 't206', assistConfig: cfg, chatState: core.createEmptyChatAssistState(),
+      modelCtx: gem, lorebookEntries: [lbHostile], evaluatedLoreMap: new Map([['lb:id:lb_hostile63', renderT1]]),
+    }
+  );
+  assert.equal(r1.modified, false, 'Turn 1 must observe without mutating system[0]');
+  assert.equal(r1.nextChatState.alwaysLoreTracker['lb:id:lb_hostile63'].state, 'observed');
+
+  // Turn 2: 첫 변이 -> TAIL_STRIPPED
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `${baseHeader}\n\n${renderT2}\n\n${baseFooter}` },
+      { role: 'user', memo: 'u1', removable: true, content: 'Start mission.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Raider_2 ambushes!' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Counterattack.' },
+    ],
+    {
+      type: 'model', chatKey: 't206', assistConfig: cfg, chatState: r1.nextChatState,
+      modelCtx: gem, lorebookEntries: [lbHostile], evaluatedLoreMap: new Map([['lb:id:lb_hostile63', renderT2]]),
+    }
+  );
+  assert.equal(r2.modified, true);
+  assert.equal(r2.telemetry.alwaysStrippedCount, 1);
+  assert.equal(r2.nextChatState.alwaysLoreTracker['lb:id:lb_hostile63'].state, 'tail_stripped');
+  assert.ok(!r2.messages[0].content.includes('Hostile Characters'), 'Hostile NPC must be stripped from system[0]');
+  assert.ok(r2.messages[0].content.includes(baseFooter), 'Footer after stripped lorebook must remain intact');
+  const tail2 = r2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.ok(tail2.includes('Hostile Characters') && tail2.includes('Raider_1'), 'Stripped lorebook must be injected into tail');
+  assert.ok(r2.telemetry.trailingPostEstTokens <= 1400, `Trailing post tokens (${r2.telemetry.trailingPostEstTokens}) must stay <= 1400`);
+
+  // Turn 3: 다시 변이 -> system[0] Turn 2와 바이트 100% 동일!
+  const r3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `${baseHeader}\n\n${renderT3}\n\n${baseFooter}` },
+      { role: 'user', memo: 'u1', removable: true, content: 'Start mission.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Raider_2 ambushes!' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Counterattack.' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Raider_5 joins.' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Hold the line.' },
+    ],
+    {
+      type: 'model', chatKey: 't206', assistConfig: cfg, chatState: r2.nextChatState,
+      modelCtx: gem, lorebookEntries: [lbHostile], evaluatedLoreMap: new Map([['lb:id:lb_hostile63', renderT3]]),
+    }
+  );
+  assert.equal(r3.messages[0].content, r2.messages[0].content, 'Turn 3 system[0] must match Turn 2 byte-for-byte');
+});
+
+// T207. 초대형 동적 상시 로어북([18] ~2,033 tok) Turn 2 DELTA_FROZEN + 중립 델타 + CP#2 생존
+test('T207: v0.8.0 freezes huge dynamic alwaysActive CBS lorebook (>600 tok) in-place with neutral snapshot delta and keeps CP#2 alive', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const npcLines = [
+    '### NPCs',
+    '- Format: Name (Age/Gender): hair, eyes, personality, traits.',
+    ...Array.from({ length: 48 }, (_, i) => `- Hunter_${String(i + 1).padStart(2, '0')} (${20 + (i % 25)}/${i % 2 === 0 ? 'M' : 'F'}): dark hair, sharp eyes, calm tactical specialist, Rank A guild officer stationed at district ${i + 1} headquarters.`),
+  ];
+  const lbNpc = {
+    id: 'lb_npc18',
+    comment: 'NPC List',
+    alwaysActive: true,
+    mode: 'constant',
+    content: npcLines.map((l, i) => (i < 2 ? l : `{{#if {{equal::{{getvar::npc_${i}}}::1}}}}${l}{{/if}}`)).join('\n'),
+  };
+  const renderT1 = npcLines.join('\n');
+  const renderT2 = npcLines.filter((_, i) => i !== 10 && i !== 25).join('\n'); // 2 NPCs enter scene -> omitted from summary
+  const renderT3 = [...npcLines.filter((_, i) => i !== 10), '- Hunter_99 (31/F): silver hair, amber eyes, newly arrived inspector from central bureau.'].join('\n');
+
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  const wrap = (body) => `[System Core]\nMain rules.\n\n${body}\n\n[Footer]\nMaintain tone.`;
+
+  // Turn 1: OBSERVED (RAM 시드만, persistent frozenAlwaysLore는 비어 있음 -> 스토리지 0B)
+  const r1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: wrap(renderT1) }, { role: 'user', memo: 'u1', removable: true, content: 'Begin.' }],
+    { type: 'model', chatKey: 't207', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lbNpc], evaluatedLoreMap: new Map([['lb:id:lb_npc18', renderT1]]) }
+  );
+  assert.equal(r1.modified, false);
+  assert.equal(Object.keys(r1.nextChatState.frozenAlwaysLore).length, 0, 'Turn 1 OBSERVED must store 0 bytes in frozenAlwaysLore');
+  assert.ok(r1.nextChatState.alwaysLoreTracker['lb:id:lb_npc18'].estTokens > 600, 'NPC List fixture must exceed 600 estTok');
+
+  // Turn 2: DELTA_FROZEN 진입 -> system[0]이 Turn 1과 바이트 100% 동일!
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: wrap(renderT2) },
+      { role: 'user', memo: 'u1', removable: true, content: 'Begin.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Hunter_09 and Hunter_24 enter.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Greet them.' },
+    ],
+    { type: 'model', chatKey: 't207', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, lorebookEntries: [lbNpc], evaluatedLoreMap: new Map([['lb:id:lb_npc18', renderT2]]) }
+  );
+  assert.equal(r2.modified, true);
+  assert.equal(r2.telemetry.alwaysDeltaFrozenCount, 1);
+  assert.equal(r2.nextChatState.alwaysLoreTracker['lb:id:lb_npc18'].state, 'delta_frozen');
+  assert.equal(r2.messages[0].content, wrap(renderT1), 'Turn 2 system[0] must be restored in-place to Turn 1 byte-for-byte');
+  const tail2 = r2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.ok(tail2.includes('[Lorebook Snapshot Delta: NPC List]'), 'Tail must use neutral Lorebook Snapshot Delta header');
+  assert.ok(tail2.includes('Omitted from current snapshot (refer to active scene/profiles if superseded):'), 'Omitted entries must use neutral factual wording');
+  assert.ok(!tail2.includes('no longer active'), 'Must NEVER emit gaslighting "no longer active" phrasing');
+  assert.ok(r2.telemetry.trailingPostEstTokens <= 1400, `Trailing post estTokens (${r2.telemetry.trailingPostEstTokens}) must stay <= 1400 for CP#2`);
+
+  // Turn 3: 추가 + 생략 혼합 -> Added & Omitted 둘 다 중립 포맷으로 출력, system[0] 불변!
+  const r3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: wrap(renderT3) },
+      { role: 'user', memo: 'u1', removable: true, content: 'Begin.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Hunter_09 and Hunter_24 enter.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Greet them.' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Hunter_99 arrives.' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Check credentials.' },
+    ],
+    { type: 'model', chatKey: 't207', assistConfig: cfg, chatState: r2.nextChatState, modelCtx: gem, lorebookEntries: [lbNpc], evaluatedLoreMap: new Map([['lb:id:lb_npc18', renderT3]]) }
+  );
+  assert.equal(r3.messages[0].content, wrap(renderT1), 'Turn 3 system[0] must remain byte-identical to Turn 1');
+  const tail3 = r3.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.ok(tail3.includes('Added to current snapshot:') && tail3.includes('Hunter_99'));
+  assert.ok(tail3.includes('Omitted from current snapshot (refer to active scene/profiles if superseded):') && tail3.includes('Hunter_09'));
+});
+
+// T208. DELTA_FROZEN 25턴/25% 자동 리베이스라인 + 단발 전면 개편 1회 리베이스라인 + 빈 평가 슬롯 해제
+test('T208: v0.8.0 auto-rebaselines DELTA_FROZEN at 25 turns / >25% drift, prevents one-shot toggle thrashing, and clears on empty evaluation', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const baseLines = [
+    '### Roster',
+    ...Array.from({ length: 40 }, (_, i) => `- Member_${i + 1}: Active guild field specialist assigned to watchtower patrol unit ${i + 1} with standard equipment.`),
+  ];
+  const lb = {
+    id: 'lb_roster',
+    comment: 'Guild Roster',
+    alwaysActive: true,
+    mode: 'constant',
+    content: baseLines.map((l, i) => (i === 0 ? l : `{{#if {{equal::{{getvar::m${i}}}::1}}}}${l}{{/if}}`)).join('\n'),
+  };
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  const t1Text = baseLines.join('\n');
+
+  // 1) 단발 전면 개편(> 25% 변경, 예: 언어 전환) -> DELTA_FROZEN 진입 대신 1회 리베이스라인(OBSERVED 유지)
+  const rObs = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Sys.\n\n${t1Text}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't208a', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_roster', t1Text]]) }
+  );
+  const fullRewriteText = ['### Roster', ...Array.from({ length: 40 }, (_, i) => `- 한국어 대원_${i + 1}: 완전히 번역된 길드 경비대 ${i + 1}번 부대 배치 인원입니다.`)].join('\n');
+  const rToggle = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Sys.\n\n${fullRewriteText}` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'ok' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    { type: 'model', chatKey: 't208a', assistConfig: cfg, chatState: rObs.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_roster', fullRewriteText]]) }
+  );
+  assert.equal(rToggle.nextChatState.alwaysLoreTracker['lb:id:lb_roster'].state, 'observed', 'One-shot >25% overhaul must rebaseline once instead of entering DELTA_FROZEN');
+  assert.equal(rToggle.telemetry.alwaysRebaselinedCount, 1);
+  assert.equal(rToggle.messages[0].content, `Sys.\n\n${fullRewriteText}`);
+
+  // 2) 정상 DELTA_FROZEN 진입 후 turnsSinceBaseline=24 -> 다음 턴(25턴) 자동 리베이스라인
+  const t2Minor = baseLines.filter((_, i) => i !== 3).join('\n');
+  const r2 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Sys.\n\n${t1Text}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't208b', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_roster', t1Text]]) }
+  );
+  const rFrozen = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Sys.\n\n${t2Minor}` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    { type: 'model', chatKey: 't208b', assistConfig: cfg, chatState: r2.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_roster', t2Minor]]) }
+  );
+  assert.equal(rFrozen.nextChatState.alwaysLoreTracker['lb:id:lb_roster'].state, 'delta_frozen');
+  // 24턴 경과 상태 시뮬레이션 -> 다음 턴에 25턴 도달로 자동 리베이스라인!
+  const agedState = core.normalizeChatAssistState(rFrozen.nextChatState);
+  agedState.frozenAlwaysLore['lb:id:lb_roster'].turnsSinceBaseline = 24;
+  agedState.alwaysLoreTracker['lb:id:lb_roster'].turnsSinceBaseline = 24;
+  const r25 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Sys.\n\n${t2Minor}` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'a2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+    ],
+    { type: 'model', chatKey: 't208b', assistConfig: cfg, chatState: agedState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_roster', t2Minor]]) }
+  );
+  assert.equal(r25.telemetry.alwaysRebaselinedCount, 1, '25th turn must trigger auto-rebaseline');
+  assert.equal(r25.nextChatState.alwaysLoreTracker['lb:id:lb_roster'].state, 'observed');
+  assert.equal(r25.nextChatState.frozenAlwaysLore['lb:id:lb_roster'], undefined);
+
+  // 3) 빈 평가("") 시 DELTA_FROZEN 슬롯 자동 해제
+  const rEmpty = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'a2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+    ],
+    { type: 'model', chatKey: 't208b', assistConfig: cfg, chatState: rFrozen.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_roster', '']]) }
+  );
+  assert.equal(rEmpty.nextChatState.alwaysLoreTracker['lb:id:lb_roster'], undefined, 'Empty evaluation must release alwaysLoreTracker slot');
+  assert.equal(rEmpty.nextChatState.frozenAlwaysLore['lb:id:lb_roster'], undefined, 'Empty evaluation must release frozenAlwaysLore slot');
+});
+
+// T209. @@depth 0 {{roll::500}} Turn 3 신규 등장 시 M2 2D 즉시 꼬리 이관
+test('T209: v0.8.0 M2 2D immediately relocates newly appearing Turn-3 post role:system (@@depth 0 roll event) to tail', () => {
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  const staticStatus = '## Status Window\nStatic formatting rules for HUD.';
+  const staticSysMsg = '### System Message\nStatic notification formatting rules.';
+  const rollEvent = '### Random Event\nA sudden dimensional rift opens near the station!';
+
+  // Turn 1: 정적 post system 2개 베이스라인 등록
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Main System Prompt.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Walk down the street.' },
+      { role: 'system', content: staticStatus },
+      { role: 'system', content: staticSysMsg },
+    ],
+    { type: 'model', chatKey: 't209', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem }
+  );
+  assert.equal(r1.messages.filter((m) => m.role === 'system').length, 3, 'Turn 1 keeps baseline static post systems');
+
+  // Turn 2: 동일 유지
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Main System Prompt.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Walk down the street.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Quiet evening.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Check radar.' },
+      { role: 'system', content: staticStatus },
+      { role: 'system', content: staticSysMsg },
+    ],
+    { type: 'model', chatKey: 't209', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem }
+  );
+  assert.equal(r2.messages.filter((m) => m.role === 'system').length, 3);
+
+  // Turn 3: 3번째 post system (roll 이벤트) 신규 출현 -> 즉시 tail 이관!
+  const r3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Main System Prompt.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Walk down the street.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Quiet evening.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Check radar.' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'All clear.' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Keep moving.' },
+      { role: 'system', content: staticStatus },
+      { role: 'system', content: staticSysMsg },
+      { role: 'system', content: rollEvent },
+    ],
+    { type: 'model', chatKey: 't209', assistConfig: cfg, chatState: r2.nextChatState, modelCtx: gem }
+  );
+  assert.equal(r3.modified, true);
+  assert.ok(!r3.messages.some((m) => m.role === 'system' && m.content.includes('dimensional rift')), 'New Turn-3 roll post system must NOT remain role:system');
+  assert.ok(r3.messages.some((m) => m.role === 'system' && m.content === staticStatus), 'Baseline static post system #1 must stay intact');
+  assert.ok(r3.messages.some((m) => m.role === 'system' && m.content === staticSysMsg), 'Baseline static post system #2 must stay intact');
+  const tail3 = r3.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.ok(tail3.includes('dimensional rift'), 'New Turn-3 roll post system must be relocated to dynamic tail');
+});
+
+// T210. sys0SuffixTracker Step 6.2 이동 후 정적 푸터 비납치 + matchesAnyKnownLore alwaysActive 포함 검증
+test('T210: v0.8.0 moves sys0SuffixTracker to Step 6.2 after M1 and includes alwaysActive lorebooks so static footer is never hijacked', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const baseLead = '[World Bible]\n' + 'Stable world lore sentence explaining geography and politics. '.repeat(25);
+  const lbDynAlways = {
+    id: 'lb_tail_always',
+    comment: 'Active Squad',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '{{#if {{equal::{{getvar::sq}}::1}}}}\n### Active Squad\n- Alpha Unit deployed on rooftop perimeter.\n{{/if}}\n{{#if {{equal::{{getvar::sq}}::2}}}}\n### Active Squad\n- Bravo Unit deployed in underground metro sector.\n{{/if}}\n{{#if {{equal::{{getvar::sq}}::3}}}}\n### Active Squad\n- Charlie Unit holding bridge checkpoint delta.\n{{/if}}',
+  };
+  const staticFooter = '### Output Guidelines\nWrite rich sensory prose with clear speaker attribution and consistent pacing at all times.';
+  const s1 = '### Active Squad\n- Alpha Unit deployed on rooftop perimeter.';
+  const s2 = '### Active Squad\n- Bravo Unit deployed in underground metro sector.';
+  const s3 = '### Active Squad\n- Charlie Unit holding bridge checkpoint delta.';
+
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true, autoDetectUnknownLtm: true };
+
+  // Turn 1
+  const r1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `${baseLead}\n\n${s1}\n\n${staticFooter}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't210', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lbDynAlways], evaluatedLoreMap: new Map([['lb:id:lb_tail_always', s1]]) }
+  );
+  // Turn 2: M1이 s2를 스트립 -> Step 6.2가 보는 system[0]은 baseLead + staticFooter (완전 정적!)
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `${baseLead}\n\n${s2}\n\n${staticFooter}` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    { type: 'model', chatKey: 't210', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, lorebookEntries: [lbDynAlways], evaluatedLoreMap: new Map([['lb:id:lb_tail_always', s2]]) }
+  );
+  // Turn 3: s3 변이 -> 여전히 정적 푸터 비납치!
+  const r3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `${baseLead}\n\n${s3}\n\n${staticFooter}` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'a2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+    ],
+    { type: 'model', chatKey: 't210', assistConfig: cfg, chatState: r2.nextChatState, modelCtx: gem, lorebookEntries: [lbDynAlways], evaluatedLoreMap: new Map([['lb:id:lb_tail_always', s3]]) }
+  );
+  assert.equal(r3.telemetry.autoDetectedLtmCount, 0, 'Step 6.2 must NOT falsely hijack static footer after M1 strips alwaysActive lorebook');
+  assert.ok(r3.messages[0].content.includes(staticFooter), 'Static footer must remain inside system[0]');
+});
+
+// T211. M3 ON 상태에서 M1 alwaysActive 스트립 시 frozenSystemBlocks 동기화 (구 원문 되돌림 + - Removed 중복 주입 차단)
+test('T211: v0.8.0 resets M3 frozenSystemBlocks when M1 strips an alwaysActive lorebook to prevent revert and duplicate - Removed delta', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const lb = {
+    id: 'lb_m3sync',
+    comment: 'Hostile Patrol',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '{{#if {{equal::{{getvar::p}}::1}}}}\n#### Patrol\n- Scout A watches the north gate.\n- Scout B patrols the east wall.\n{{/if}}\n{{#if {{equal::{{getvar::p}}::2}}}}\n#### Patrol\n- Scout A watches the north gate.\n{{/if}}',
+  };
+  const p1 = '#### Patrol\n- Scout A watches the north gate.\n- Scout B patrols the east wall.';
+  const p2 = '#### Patrol\n- Scout A watches the north gate.';
+  const baseSys = '[System Rules]\n' + 'Fixed directive line for consistency. '.repeat(30);
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM3 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: true, tailRelocation: true, quantizedWindow: false, systemFreeze: true, promoteStaticToSystem: false },
+  };
+
+  // Turn 1: M1 OBSERVED, M3 baselines system[0] WITH Patrol
+  const r1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `${baseSys}\n\n${p1}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't211', assistConfig: cfgM3, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_m3sync', p1]]) }
+  );
+  assert.ok(r1.nextChatState.frozenSystemBlocks[0].text.includes('Scout B'), 'Turn 1 M3 baseline includes Patrol');
+
+  // Turn 2: M1 transitions to TAIL_STRIPPED -> m1StructuralAlwaysChanged resets M3 frozenSystemBlocks!
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `${baseSys}\n\n${p2}` },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+    ],
+    { type: 'model', chatKey: 't211', assistConfig: cfgM3, chatState: r1.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:lb_m3sync', p2]]) }
+  );
+  assert.ok(!r2.messages[0].content.includes('Scout B'), 'M3 must NOT revert stripped alwaysActive lorebook back into system[0]');
+  assert.equal(r2.telemetry.systemFreezeStatus, 'baselined', 'M3 must cleanly rebaseline after M1 structural alwaysActive strip');
+  const tail2 = r2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.ok(!tail2.includes('Removed (no longer active)'), 'Must NOT emit duplicate M3 - Removed delta for M1-stripped alwaysActive lorebook');
+  assert.ok(tail2.includes('Scout A watches the north gate'), 'M1 stripped content must be present cleanly in tail');
+});
+
+// T212. 281 KB M3 frozenSystemBlocks 저장 시 Step 0의 타 채팅·원장 보존
+test('T212: v0.8.0 trimAssistStateMapForStorage Step 0 evicts >20KB frozenSystemBlocks & frozenAlwaysLore first, preserving other chats and ledgers', () => {
+  const hugeSys = 'H'.repeat(281000);
+  const stateA = core.normalizeChatAssistState({
+    updatedAt: 2000,
+    loreLedger: [{ anchorId: 'u1', position: 'before', key: 'lb:a1', label: 'Lore A', text: 'Important lore A content.' }],
+    staticAnchorLedger: [{ key: 'sa:a1', label: 'Rule A', text: 'Important static rule A.', placement: 'pre' }],
+    frozenSystemBlocks: [{ text: hugeSys }],
+    frozenAlwaysLore: { 'lb:big': { baselineText: 'F'.repeat(12000), label: 'BigNPC', turnsSinceBaseline: 3, updatedAt: 2000 } },
+  });
+  const stateB = core.normalizeChatAssistState({
+    updatedAt: 1000,
+    loreLedger: [{ anchorId: 'u9', position: 'before', key: 'lb:b1', label: 'Lore B', text: 'Important lore B in another room.' }],
+  });
+
+  const trimmed = core.trimAssistStateMapForStorage({ 'room:A': stateA, 'room:B': stateB }, 60000);
+  const bytes = Buffer.byteLength(JSON.stringify(trimmed), 'utf8');
+  assert.ok(bytes <= 60000, `Trimmed storage must stay <= 60,000 B (got ${bytes})`);
+  assert.equal(trimmed['room:A'].frozenSystemBlocks, null, 'Step 0 must clear >20KB frozenSystemBlocks first');
+  assert.equal(trimmed['room:A'].loreLedger.length, 1, 'Current chat loreLedger must be preserved');
+  assert.equal(trimmed['room:A'].staticAnchorLedger.length, 1, 'Current chat staticAnchorLedger must be preserved');
+  assert.ok(trimmed['room:B'] && trimmed['room:B'].loreLedger.length === 1, 'Other chat room and its loreLedger must NOT be wiped by huge frozenSystemBlocks');
+});
+
+// T213. removeSpansPreservingSeam 들여쓰기 공백 줄·3줄 개행 경계 일관성 + computeSystemDelta maxLineLen 옵션
+test('T213: v0.8.0 removeSpansPreservingSeam normalizes indented blank lines & 3-newline boundaries, and computeSystemDelta respects maxLineLen', () => {
+  // 1) 들여쓰기 공백 줄 제거 일관성
+  const indented = 'Section A\n   \n<DYNAMIC_BLOCK>\n  \t \nSection B';
+  const s1 = indented.indexOf('<DYNAMIC_BLOCK>');
+  assert.equal(
+    core.removeSpansPreservingSeam(indented, [{ start: s1, end: s1 + '<DYNAMIC_BLOCK>'.length }]),
+    'Section A\n\nSection B',
+    'Indented whitespace-only lines around removed span must collapse cleanly without stray spaces'
+  );
+
+  // 2) 3줄 개행 경계 일관성 (스팬 제거 후 비활성화 원문 A\n\n\nB와 바이트 일치)
+  const tripleNl = 'Section A\n\n\n<DYNAMIC_BLOCK>\nSection B';
+  const s2 = tripleNl.indexOf('<DYNAMIC_BLOCK>');
+  assert.equal(
+    core.removeSpansPreservingSeam(tripleNl, [{ start: s2, end: s2 + '<DYNAMIC_BLOCK>'.length }]),
+    'Section A\n\n\nSection B',
+    '3-newline boundary must stay consistent with deactivated prompt'
+  );
+
+  // 3) computeSystemDelta maxLineLen 옵션 (기본 220 하위호환 vs 600 무절단)
+  const longNpcLine = ('- Character X (30/M): ' + 'detailed background trait '.repeat(12)).trim(); // ~333 chars
+  assert.ok(longNpcLine.length > 220 && longNpcLine.length < 500);
+  const dDefault = core.computeSystemDelta('Header\nFooter', `Header\n${longNpcLine}\nFooter`);
+  assert.equal(dDefault.truncated, true, 'Default maxLineLen=220 must preserve legacy truncation behavior');
+  const dWide = core.computeSystemDelta('Header\nFooter', `Header\n${longNpcLine}\nFooter`, { maxLineLen: 600 });
+  assert.equal(dWide.truncated, false, 'Custom maxLineLen=600 must keep 334-char NPC line untruncated');
+  assert.equal(dWide.changes[0].newText, longNpcLine);
+});
+
+// T214. identifyLorebookCulprit/detectLorebookAction 7KB 오프셋 강우석 토글 mutated_cbs 지목 + M1 추천 직결
+test('T214: v0.8.0 diagnoses 7KB-offset alwaysActive CBS toggle as mutated_cbs (lorebook_cbs_mutated) linked to M1', () => {
+  const fillers = Array.from({ length: 65 }, (_, i) =>
+    `{{#if {{equal::{{getvar::npc_${i}}}::1}}}}- FillerNPC_${i} (25/M): Standard guild member description block number ${i} with patrol details and background notes.{{/if}}`
+  );
+  const kangLine = '- Kang Woo-seok (34/M): Short dark hair, sharp eyes, disciplined Veteran Guild Captain of Black Iron Division.';
+  const lbNpc = {
+    id: 'lb_diag_npc',
+    comment: 'NPC List',
+    alwaysActive: true,
+    mode: 'constant',
+    content: `@@depth 0\n### NPCs\n${fillers.join('\n')}\n{{#if {{equal::{{getvar::Kang Woo-seok}}::1}}}}${kangLine}{{/if}}\n{{#if {{equal::{{getvar::tail_npc}}::1}}}}- TailNPC (29/F): Strategist at central command hub.{{/if}}`,
+  };
+  const renderAll = (includeKang) => {
+    const plainFillers = Array.from({ length: 65 }, (_, i) =>
+      `- FillerNPC_${i} (25/M): Standard guild member description block number ${i} with patrol details and background notes.`
+    );
+    return ['### NPCs', ...plainFillers, ...(includeKang ? [kangLine] : []), '- TailNPC (29/F): Strategist at central command hub.'].join('\n');
+  };
+  const prevText = `Intro System Header\n\n${renderAll(true)}`;
+  const currText = `Intro System Header\n\n${renderAll(false)}`;
+  const chatTail = [
+    { index: 1, role: 'user', label: 'u1', text: 'Turn 1 user prompt.' },
+    { index: 2, role: 'model', label: 'm1', text: 'Turn 1 assistant reply.' },
+    { index: 3, role: 'user', label: 'u2', text: 'Turn 2 user prompt.' },
+  ];
+  const diff = core.computePrefixDiff(
+    [{ index: 0, role: 'system', label: 'System', text: prevText }, ...chatTail],
+    [{ index: 0, role: 'system', label: 'System', text: currText }, ...chatTail],
+    { format: 'gemini', lastBpIdx: -1, lorebookEntries: [lbNpc] }
+  );
+  assert.ok(diff.firstDiff.charOffset > 7000, `Toggle offset must be >7KB (got ${diff.firstDiff.charOffset})`);
+  assert.equal(diff.culpritLorebook, 'NPC List');
+  assert.equal(diff.culpritAction, 'mutated_cbs');
+  assert.equal(diff.causeCode, 'lorebook_cbs_mutated');
+  assert.equal(diff.causeLabel, '상시 로어북 [NPC List] 내부 CBS 동적 내용이 변동됨');
+  assert.equal(core.getAssistFixRecommendation(diff.causeCode)?.moduleKey, 'lorebookAnchor', 'lorebook_cbs_mutated must link directly to M1');
+
+  // Re-insert direction also diagnoses mutated_cbs
+  const diffIns = core.computePrefixDiff(
+    [{ index: 0, role: 'system', label: 'System', text: currText }, ...chatTail],
+    [{ index: 0, role: 'system', label: 'System', text: prevText }, ...chatTail],
+    { format: 'gemini', lastBpIdx: -1, lorebookEntries: [lbNpc] }
+  );
+  assert.equal(diffIns.culpritLorebook, 'NPC List');
+  assert.equal(diffIns.culpritAction, 'mutated_cbs');
+  assert.equal(diffIns.causeCode, 'lorebook_cbs_mutated');
+
+  // Delayed enrichEntryWithLorebooks (Assist OFF / deferred lookup) also upgrades to lorebook_cbs_mutated
+  const diffNoLb = core.computePrefixDiff(
+    [{ index: 0, role: 'system', label: 'System', text: prevText }, ...chatTail],
+    [{ index: 0, role: 'system', label: 'System', text: currText }, ...chatTail],
+    { format: 'gemini', lastBpIdx: -1, lorebookEntries: null }
+  );
+  const entry = { isLikelyMain: true, laneKind: 'main', diff: diffNoLb };
+  assert.equal(core.enrichEntryWithLorebooks(entry, [lbNpc]), true);
+  assert.equal(entry.diff.culpritLorebook, 'NPC List');
+  assert.equal(entry.diff.culpritAction, 'mutated_cbs');
+  assert.equal(entry.diff.causeCode, 'lorebook_cbs_mutated');
+  assert.equal(entry.diff.causeLabel, '상시 로어북 [NPC List] 내부 CBS 동적 내용이 변동됨');
+});
+
+// T215. mode: 'child' / @@additional_keys 빈 key 매칭 및 overlapsActiveAlways 평가본 정합성
+test('T215: v0.8.0 supports empty key for mode:child & @@additional_keys and enforces evaluated-body overlapsActiveAlways integrity', () => {
+  const lbChild = {
+    id: 'child_1',
+    comment: 'ChildLore',
+    key: '',
+    mode: 'child',
+    alwaysActive: false,
+    content: 'Child lorebook body activated via parent folder hierarchy.',
+  };
+  const lbAddKeys = {
+    id: 'addkeys_1',
+    comment: 'AddKeysLore',
+    key: '',
+    mode: 'normal',
+    alwaysActive: false,
+    content: '@@additional_keys secret,vault\nHidden vault protocol lorebook body triggered by decorator keys.',
+  };
+  const lbEmptyPlain = {
+    id: 'empty_plain',
+    comment: 'DisabledByEmptyKey',
+    key: '',
+    mode: 'normal',
+    alwaysActive: false,
+    content: 'Plain normal lorebook with empty key must still be ignored.',
+  };
+  const lbAlwaysCbs = {
+    id: 'always_cbs',
+    comment: 'World Core',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '{{#if_pure {{equal::{{getvar::lang}}::1}}}}세계관 핵심 규칙: 마력은 모든 헌터의 근원입니다.{{/if}}',
+  };
+  const lbOverlappingDyn = {
+    id: 'overlap_dyn',
+    comment: 'Duplicate Keyword Lore',
+    key: '마력',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '세계관 핵심 규칙: 마력은 모든 헌터의 근원입니다.',
+  };
+
+  const evalMap = new Map([
+    ['lb:id:always_cbs', '세계관 핵심 규칙: 마력은 모든 헌터의 근원입니다.'],
+  ]);
+  const matchers = core.buildLoreMatchersList(
+    [lbChild, lbAddKeys, lbEmptyPlain, lbAlwaysCbs, lbOverlappingDyn],
+    '',
+    '',
+    { evaluatedMap: evalMap }
+  );
+  const keys = matchers.map((m) => m.key);
+  assert.ok(keys.includes('lb:id:child_1'), 'mode: child with empty key must build a matcher');
+  assert.ok(keys.includes('lb:id:addkeys_1'), '@@additional_keys with empty key must build a matcher');
+  assert.ok(!keys.includes('lb:id:empty_plain'), 'Normal lorebook with empty key and no @@additional_keys must stay skipped');
+  assert.ok(!keys.includes('lb:id:overlap_dyn'), 'Dynamic lorebook overlapping evaluated alwaysActive body must be excluded by overlapsActiveAlways');
+});
+
+// =========================================================================
+// v0.8.0 적대적 감사(F1~F10) · GLM-5.3 스윕 결함 봉인 회귀 테스트 (T216 ~ T223)
+// =========================================================================
+
+// T216. [F1 + F6] cbs_ast 인접 섹션 줄 오삭제 차단(suffixOpt 리셋 & spec.all 폴백 제거) + col 0 단일줄 인라인 조건 블록 지원
+test('T216: v0.8.0 F1+F6 prevents cbs_ast over-deletion of adjacent lines and matches column-0 single-line inline conditionals', () => {
+  // 1) F1-A: 중간 조건 블록 줄이 suffixOpt에 남아 다음 무관 섹션의 동일 줄을 지우면 안 됨
+  const lbMidCond = {
+    id: 'f1_mid',
+    comment: 'SectorAlpha',
+    key: 'alpha',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '### Sector Alpha Brief\n{{#if {{equal::{{getvar::x}}::1}}}}\n- Status: Active\n{{/if}}\n- End of Sector Alpha',
+  };
+  const mMid = core.buildLoreMatcher(lbMidCond, '', '');
+  assert.equal(mMid.kind, 'cbs_ast');
+  const sysMid = '[Intro]\nBase.\n\n### Sector Alpha Brief\n- Status: Active\n- End of Sector Alpha\n\n- Status: Active\n[Next Unrelated Section]\nKeep this!';
+  const hitMid = core.findLoreSpanInText(sysMid, mMid, [], { isStandalone: false });
+  assert.ok(hitMid, 'Mid-conditional lorebook must match');
+  assert.equal(hitMid.text, '### Sector Alpha Brief\n- Status: Active\n- End of Sector Alpha', 'Must NOT swallow matching line from the following unrelated section');
+
+  // 2) F1-B: suffixOpt가 비었을 때 spec.all로 폴백해 다음 섹션 구분선(---)을 삼키면 안 됨
+  const lbEmptySuffix = {
+    id: 'f1_empty',
+    comment: 'BannerLore',
+    key: 'banner',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '{{#if {{equal::{{getvar::x}}::1}}}}\n- Optional Banner Line Here\n{{/if}}\n### Lore Block Title Here\n---',
+  };
+  const mEmpty = core.buildLoreMatcher(lbEmptySuffix, '', '');
+  const sysEmpty = '- Optional Banner Line Here\n### Lore Block Title Here\n---\n---\n[Static Rule Section]';
+  const hitEmpty = core.findLoreSpanInText(sysEmpty, mEmpty, [], { isStandalone: false });
+  assert.ok(hitEmpty);
+  assert.equal(hitEmpty.text, '- Optional Banner Line Here\n### Lore Block Title Here\n---', 'Must NOT consume trailing separator from next section');
+
+  // 3) F6: col 0의 단일 줄 인라인 조건 블록 뒤에 같은 줄 텍스트가 이어지는 경우 1B 매칭
+  const lbCol0Inline = {
+    id: 'f6_col0',
+    comment: 'RankBanner',
+    key: 'rank',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '{{#if {{equal::{{getvar::rank}}::1}}}}[RANK S] {{/if}}Elite combat specialist deployed to capital defense perimeter.\n- Secondary static detail line for confirmation.',
+  };
+  const mCol0 = core.buildLoreMatcher(lbCol0Inline, '', '');
+  assert.equal(mCol0.kind, 'cbs_ast');
+  const sysCol0 = '[System]\nRules.\n\n[RANK S] Elite combat specialist deployed to capital defense perimeter.\n- Secondary static detail line for confirmation.\n\n[Footer]';
+  const hitCol0 = core.findLoreSpanInText(sysCol0, mCol0, [], { isStandalone: false });
+  assert.ok(hitCol0, 'Column-0 single-line inline conditional must match in 1B cbs_ast fallback');
+  assert.ok(hitCol0.text.includes('[RANK S] Elite combat specialist') && !hitCol0.text.includes('[Footer]'));
+});
+
+// T217. [F2 + GLM M2] 다중 TAIL_STRIPPED + DELTA_FROZEN + Author's Note 조합에서도 누적 꼬리 예산 1,400 tok 및 2,049 데드존 절대 준수
+test('T217: v0.8.0 F2 enforces cumulative 1,400 tok tail budget across combined TAIL_STRIPPED + DELTA_FROZEN entries (never breaches 2,049 deadzone)', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const makeSmall = (idx) => {
+    const lines = [`#### SmallSquad_${idx}`, ...Array.from({ length: 16 }, (_, i) => `- Unit_${idx}_${i}: Tactical patrol member assigned to northern checkpoint ${i} with standard loadout.`)];
+    return {
+      lb: { id: `f2_sm_${idx}`, comment: `SmallSquad_${idx}`, alwaysActive: true, mode: 'constant', content: lines.map((l, i) => (i === 0 ? l : `{{#if {{equal::{{getvar::s${idx}_${i}}}::1}}}}${l}{{/if}}`)).join('\n') },
+      t1: lines.join('\n'),
+      t2: lines.filter((_, i) => i !== 3).join('\n'),
+    };
+  };
+  const makeLarge = (idx) => {
+    const lines = [`### LargeRoster_${idx}`, ...Array.from({ length: 55 }, (_, i) => `- Agent_${idx}_${String(i).padStart(2, '0')}: Veteran specialist operating across metropolitan sector ${i} command post with full tactical record.`)];
+    return {
+      lb: { id: `f2_lg_${idx}`, comment: `LargeRoster_${idx}`, alwaysActive: true, mode: 'constant', content: lines.map((l, i) => (i === 0 ? l : `{{#if {{equal::{{getvar::l${idx}_${i}}}::1}}}}${l}{{/if}}`)).join('\n') },
+      t1: lines.join('\n'),
+      t2: lines.filter((_, i) => i < 1 || i > 9).join('\n'), // 9 lines omitted (~350-400 tok delta each)
+    };
+  };
+  const sm1 = makeSmall(1), sm2 = makeSmall(2), lg1 = makeLarge(1), lg2 = makeLarge(2);
+  const lbs = [sm1.lb, sm2.lb, lg1.lb, lg2.lb];
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  const authorNote = '[Author Note] Keep pacing tight and focus on tactical dialogue across every turn. '.repeat(6).trim();
+
+  const sysT1 = ['[Core]', sm1.t1, sm2.t1, lg1.t1, lg2.t1].join('\n\n');
+  const sysT2 = ['[Core]', sm1.t2, sm2.t2, lg1.t2, lg2.t2].join('\n\n');
+  const eval1 = new Map([
+    ['lb:id:f2_sm_1', sm1.t1], ['lb:id:f2_sm_2', sm2.t1],
+    ['lb:id:f2_lg_1', lg1.t1], ['lb:id:f2_lg_2', lg2.t1],
+  ]);
+  const eval2 = new Map([
+    ['lb:id:f2_sm_1', sm1.t2], ['lb:id:f2_sm_2', sm2.t2],
+    ['lb:id:f2_lg_1', lg1.t2], ['lb:id:f2_lg_2', lg2.t2],
+  ]);
+
+  const r1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: sysT1 }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'system', content: authorNote }],
+    { type: 'model', chatKey: 't217', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, chatObj: { note: authorNote }, lorebookEntries: lbs, evaluatedLoreMap: eval1 }
+  );
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: sysT2 },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'system', content: authorNote },
+    ],
+    { type: 'model', chatKey: 't217', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, chatObj: { note: authorNote }, lorebookEntries: lbs, evaluatedLoreMap: eval2 }
+  );
+  assert.ok(r2.telemetry.trailingPostEstTokens <= 1450, `Cumulative trailingPostEstTokens (${r2.telemetry.trailingPostEstTokens}) must stay bounded near 1,400 and strictly below 2,049 deadzone`);
+  assert.ok(r2.telemetry.trailingPostEstTokens < 2049, 'Must NEVER breach Gemini 4 2,049 deadzone');
+  assert.ok(r2.telemetry.alwaysRebaselinedCount >= 1, 'Overflowing DELTA_FROZEN slot must cleanly rebaseline instead of exceeding tail budget');
+});
+
+// T218. [F3 + F7 + GLM M5] >4KB 제거 로어북 귀속 복구 + 짧은 인라인 매크로 삽입 mutated_cbs + 점수 우선순위
+test('T218: v0.8.0 F3+F7 attributes >4KB removed lorebooks accurately and classifies short inline macro insertions inside alwaysActive CBS as mutated_cbs', () => {
+  // 1) F3: > 4KB (5.2KB) 제거 로어북이 후행 무고한 로어북에 'inserted' 누명을 씌우면 안 됨
+  const bigBody = '### Ancient Encyclopedia Archive\n' + 'Detailed historical record of the seven empires and their arcane treaties. '.repeat(72);
+  assert.ok(bigBody.length > 5000);
+  const innocentBody = '### Innocent Following Lore\nThis unrelated lorebook stays completely active across turns without changing.';
+  const lbs = [
+    { id: 'big_rem', comment: 'BigRemovedLore', key: 'archive', alwaysActive: false, content: bigBody },
+    { id: 'innocent', comment: 'InnocentFollowingLore', key: 'innocent', alwaysActive: false, content: innocentBody },
+  ];
+  const prev = `System Intro.\n\n${bigBody}\n\n${innocentBody}`;
+  const curr = `System Intro.\n\n${innocentBody}`;
+  const resF3 = core.detectLorebookAction(prev, curr, 'System Intro.\n\n'.length, lbs);
+  assert.equal(resF3.name, 'BigRemovedLore', 'Must blame the >4KB removed lorebook, not the innocent following entry');
+  assert.equal(resF3.action, 'removed');
+
+  // 2) F7: 상시 CBS 로어북 내부의 7자 짧은 인라인 매크로 삽입("/Lv. 85")도 mutated_cbs로 정확 지목
+  const npcLb = {
+    id: 'f7_npc',
+    comment: 'NPC List',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '### NPCs\n- Kang Min-hyuk (36/M): Black hair, amber eyes, stern veteran, S-Rank{{#if {{equal::{{getvar::stats}}::1}}}}/Lv. 85{{/if}} guild master of Central Association.\n- Yoon Seo-jin (28/F): Silver hair, calm tactical analyst stationed at headquarters.',
+  };
+  const npcOff = '### NPCs\n- Kang Min-hyuk (36/M): Black hair, amber eyes, stern veteran, S-Rank guild master of Central Association.\n- Yoon Seo-jin (28/F): Silver hair, calm tactical analyst stationed at headquarters.';
+  const npcOn = '### NPCs\n- Kang Min-hyuk (36/M): Black hair, amber eyes, stern veteran, S-Rank/Lv. 85 guild master of Central Association.\n- Yoon Seo-jin (28/F): Silver hair, calm tactical analyst stationed at headquarters.';
+  const diffF7 = core.computePrefixDiff(
+    [{ index: 0, role: 'system', label: 'System', text: npcOff }, { index: 1, role: 'user', label: 'u1', text: 'hi' }],
+    [{ index: 0, role: 'system', label: 'System', text: npcOn }, { index: 1, role: 'user', label: 'u1', text: 'hi' }],
+    { format: 'gemini', lastBpIdx: -1, lorebookEntries: [npcLb] }
+  );
+  assert.equal(diffF7.culpritLorebook, 'NPC List');
+  assert.equal(diffF7.culpritAction, 'mutated_cbs', 'Short inline macro insertion inside alwaysActive CBS must classify as mutated_cbs');
+  assert.equal(diffF7.causeCode, 'lorebook_cbs_mutated');
+});
+
+// T219. [GLM H1 + F8 + GLM L6] 블록형 위험 매크로·대문자 CBS·확장 컨텍스트 매크로·비문자열 반환·중복 lb.id 충돌 방어
+await asyncTest('T219: v0.8.0 H1+F8+L6 blocks block-form/uppercase hazard macros, ctx macros, non-string returns, and duplicate lb.id collisions', async () => {
+  // Block-form hazard macros (GLM H1) + uppercase/mixed case
+  assert.equal(core.scanCbsTemplate('{{#setvar::x}}1{{/setvar}}').hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate('{{#SETSTATE::y}}2{{/SETSTATE}}').hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate('{{#roll::100}}text{{/roll}}').hasNonDetCbs, true);
+  assert.equal(core.scanCbsTemplate('{{#IF 0}}{{Return}}{{/IF}}').hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate('{{setTempVar::k::v}}').hasSideEffectOrAbort, true);
+  assert.equal(core.scanCbsTemplate('{{#FUNC myFn}}ok{{/FUNC}}').hasSideEffectOrAbort, true);
+
+  // Extended context macros (F8) — while getvar remains safe!
+  for (const m of ['{{role}}', '{{isfirstmsg}}', '{{lastmessageid}}', '{{lastmessageindex}}', '{{previous_chat_log}}']) {
+    const s = core.scanCbsTemplate(m);
+    assert.equal(s.hasCtxMacro, true, `${m} must be classified as hasCtxMacro`);
+    assert.equal(s.safeForBatchEval, false);
+  }
+  assert.equal(core.scanCbsTemplate('{{#if_pure {{equal::{{getvar::lang}}::1}}}}safe{{/if}}').safeForBatchEval, true);
+
+  // Non-string returns from parseRisuChat + duplicate lb.id collision safety (GLM L6)
+  const dupEntries = [
+    { id: 'dup_1', comment: 'FirstDup', content: '{{#if {{equal::{{getvar::a}}::1}}}}First duplicate entry body text here.{{/if}}' },
+    { id: 'dup_1', comment: 'SecondDup', content: '{{#if {{equal::{{getvar::b}}::1}}}}Second duplicate entry body text here.{{/if}}' },
+  ];
+  const resNull = await core.evaluateCbsLorebooksSafe(dupEntries, async () => null);
+  assert.equal(resNull.evaluatedMap.size, 0, 'Non-string null return must gracefully fall back to 1B');
+  const resOk = await core.evaluateCbsLorebooksSafe(dupEntries, async (txt) => txt.replace(/\{\{[^}]+\}\}/g, ''));
+  assert.equal(resOk.evaluatedMap.size, 2, 'Duplicate lb.id entries with distinct bodies must NOT overwrite each other');
+});
+
+// T220. [F4 + F5] F4 정적 턴 updatedAt 불필요 저장 차단 & F5 M2 OFF->ON 중도 전환 시 정적 post system 비납치
+await asyncTest('T220: v0.8.0 F4 suppresses no-op saveAssistStorage writes on static CBS turns and F5 avoids false post-system relocation when M2 toggles OFF->ON mid-chat', async () => {
+  // 1) F5: Turn 1 M2 OFF -> Turn 2 M2 ON -> Turn 3 roll event
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfgM2Off = { ...core.createDefaultAssistConfig(), enabled: true, modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false } };
+  const cfgM2On = { ...core.createDefaultAssistConfig(), enabled: true, modules: { lorebookAnchor: true, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false } };
+  const staticPost = '## Status Window\nStatic formatting rules.';
+  const rollPost = '### Surprise Event\nA wandering merchant enters the plaza.';
+
+  const r1Off = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Main Sys.' }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'system', content: staticPost }],
+    { type: 'model', chatKey: 't220:f5', assistConfig: cfgM2Off, chatState: core.createEmptyChatAssistState(), modelCtx: gem }
+  );
+  assert.equal(r1Off.nextChatState.postSystemBaselined, false, 'Turn 1 with M2 OFF must keep postSystemBaselined=false');
+
+  const r2On = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Main Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'system', content: staticPost },
+    ],
+    { type: 'model', chatKey: 't220:f5', assistConfig: cfgM2On, chatState: r1Off.nextChatState, modelCtx: gem }
+  );
+  assert.equal(r2On.nextChatState.postSystemBaselined, true, 'First M2 ON turn establishes postSystemBaselined=true');
+  assert.ok(r2On.messages.some((m) => m.role === 'system' && m.content === staticPost), 'Static post system must NOT be falsely relocated when M2 first turns ON mid-chat');
+
+  const r3Roll = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Main Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 't1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'a1' },
+      { role: 'user', memo: 'u2', removable: true, content: 't2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'a2' },
+      { role: 'user', memo: 'u3', removable: true, content: 't3' },
+      { role: 'system', content: staticPost },
+      { role: 'system', content: rollPost },
+    ],
+    { type: 'model', chatKey: 't220:f5', assistConfig: cfgM2On, chatState: r2On.nextChatState, modelCtx: gem }
+  );
+  assert.ok(!r3Roll.messages.some((m) => m.role === 'system' && m.content.includes('wandering merchant')), 'Turn-3 new post system must still be immediately relocated once baselined');
+
+  // 2) F4: Live VM harness verifying saveAssistStorage is NOT triggered on unchanged static alwaysActive CBS turn at later timestamp
+  const lbStatic = { id: 'f4_st', comment: 'StaticHUD', alwaysActive: true, mode: 'constant', content: '{{#if_pure {{equal::{{getvar::hud}}::1}}}}## Static HUD\nAlways identical rules block for display.{{/if}}' };
+  const hudRendered = '## Static HUD\nAlways identical rules block for display.';
+  const h = createMockRuntimeHarness({
+    startNow: 1766200000000,
+    chatObj: { id: 'chat_f4', note: '', message: [{ role: 'user', chatId: 'u1', data: 'hi', generationInfo: { model: 'gemini-4-carbon' } }] },
+    lorebookEntries: [lbStatic],
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        schemaVersion: 1,
+        config: { ...core.createDefaultAssistConfig(), enabled: true, modelScope: 'all' },
+        chatStates: {},
+      }),
+    },
+  });
+  try {
+    await h.bootSettle();
+    const risu = h.sandbox.Risuai;
+    const origParse = risu.parseRisuChat;
+    risu.parseRisuChat = async (txt, opts) => {
+      if (txt.includes('{{user}}') && typeof origParse === 'function') return origParse(txt, opts);
+      return hudRendered;
+    };
+    let assistSaves = 0;
+    const origSet = risu.pluginStorage.setItem.bind(risu.pluginStorage);
+    risu.pluginStorage.setItem = async (k, v) => {
+      if (k === 'anchan_cache_guard_assist_v1') assistSaves++;
+      return origSet(k, v);
+    };
+    const msgs = [{ role: 'system', content: `Core.\n\n${hudRendered}` }, { role: 'user', memo: 'u1', removable: true, content: 'hi' }];
+    await h.runBeforeRequest(msgs, 'model');
+    const savesAfterTurn1 = assistSaves;
+    assert.ok(savesAfterTurn1 >= 1, 'First observation turn should persist initial alwaysLoreTracker state');
+    await h.advanceTime(5000); // Advance clock so updatedAt changes
+    await h.runBeforeRequest(msgs, 'model'); // Unchanged static turn at later timestamp
+    assert.equal(assistSaves, savesAfterTurn1, 'Unchanged static alwaysActive CBS turn must NOT trigger redundant saveAssistStorage() due to updatedAt');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T221. [Reload + F9 + GLM M4] 페이지 리로드 RAM 소실 복구 · OBSERVED 빈 줄 변경 Turn-1 복원 · >64KB 안전 스킵
+test('T221: v0.8.0 recovers cleanly from RAM LRU eviction on reload, restores blank-line diffs in OBSERVED (F9), and skips >64KB RAM seeds safely', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const lines = ['### Guild Directory', ...Array.from({ length: 45 }, (_, i) => `- Specialist_${i}: Experienced field agent patrolling district ${i} with full operational credentials.`)];
+  const lb = { id: 't221_dir', comment: 'Directory', alwaysActive: true, mode: 'constant', content: lines.map((l, i) => (i === 0 ? l : `{{#if {{equal::{{getvar::d${i}}}::1}}}}${l}{{/if}}`)).join('\n') };
+  const t1 = lines.join('\n');
+  const t1BlankDiff = lines.slice(0, 10).join('\n') + '\n\n' + lines.slice(10).join('\n');
+  const t2Mut = lines.filter((_, i) => i !== 5).join('\n');
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+
+  // 1) F9: OBSERVED 상태에서 빈 줄만 바뀐 경우 Turn-1 원문 인플레이스 복원(빈 델타 미주입)
+  const r1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Core.\n\n${t1}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't221:f9', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t221_dir', t1]]) }
+  );
+  const rBlank = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Core.\n\n${t1BlankDiff}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }],
+    { type: 'model', chatKey: 't221:f9', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t221_dir', t1BlankDiff]]) }
+  );
+  assert.equal(rBlank.modified, true, 'F9 blank-line-only diff in OBSERVED must restore Turn-1 bytes');
+  assert.equal(rBlank.messages[0].content, `Core.\n\n${t1}`, 'F9 must restore exact Turn-1 system[0] bytes');
+  assert.equal(rBlank.telemetry.alwaysDeltaFrozenCount, 0, 'F9 must not emit empty lore_delta');
+
+  // 2) 페이지 리로드(RAM LRU 초기화) 후 변이 발생 -> 안전 리시드 후 다음 변이에서 정상 DELTA_FROZEN 진입
+  core.clearObservedAlwaysLoreRamCache();
+  const rReload = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Core.\n\n${t2Mut}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }],
+    { type: 'model', chatKey: 't221:f9', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t221_dir', t2Mut]]) }
+  );
+  assert.equal(rReload.nextChatState.alwaysLoreTracker['lb:id:t221_dir'].state, 'observed', 'Missing RAM seed after reload must safely re-seed in OBSERVED');
+  const t3Mut = lines.filter((_, i) => i !== 5 && i !== 8).join('\n');
+  const rAfterReload = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Core.\n\n${t3Mut}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }, { role: 'assistant', memo: 'a2', removable: true, content: 'a2' }, { role: 'user', memo: 'u3', removable: true, content: 't3' }],
+    { type: 'model', chatKey: 't221:f9', assistConfig: cfg, chatState: rReload.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t221_dir', t3Mut]]) }
+  );
+  assert.equal(rAfterReload.nextChatState.alwaysLoreTracker['lb:id:t221_dir'].state, 'delta_frozen', 'Subsequent turn after reload re-seed must transition cleanly to DELTA_FROZEN');
+
+  // 3) >64KB 초거대 상시 CBS 로어북은 RAM LRU 시드를 안전 스킵하고 OBSERVED 무변조 유지 (GLM M4)
+  const ramProbeMap = new Map();
+  const hugeLines = ['### Massive Codex', ...Array.from({ length: 420 }, (_, i) => `- CodexRecord_${String(i).padStart(3, '0')}: ` + 'Detailed historical record text block. '.repeat(4))];
+  const hugeT1 = hugeLines.join('\n');
+  assert.ok(Buffer.byteLength(hugeT1, 'utf8') > 64000, 'Huge fixture must exceed 64KB RAM seed cap');
+  const hugeLb = { id: 't221_huge', comment: 'MassiveCodex', alwaysActive: true, mode: 'constant', content: `{{#if {{equal::{{getvar::c}}::1}}}}${hugeT1}{{/if}}` };
+  const rHuge1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Core.\n\n${hugeT1}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't221:huge', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [hugeLb], evaluatedLoreMap: new Map([['lb:id:t221_huge', hugeT1]]), ramAlwaysLoreCache: ramProbeMap }
+  );
+  assert.equal(ramProbeMap.size, 0, '>64KB alwaysActive lorebook must NOT be cached in RAM LRU');
+  assert.equal(rHuge1.modified, false);
+  const rHuge2 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Core.\n\n${hugeT1}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }],
+    { type: 'model', chatKey: 't221:huge', assistConfig: cfg, chatState: rHuge1.nextChatState, modelCtx: gem, lorebookEntries: [hugeLb], evaluatedLoreMap: new Map([['lb:id:t221_huge', hugeT1]]), ramAlwaysLoreCache: ramProbeMap }
+  );
+  assert.equal(ramProbeMap.size, 0, 'Unchanged >64KB lorebook must keep skipping RAM seed cleanly on subsequent turns');
+  assert.equal(rHuge2.nextChatState.alwaysLoreTracker['lb:id:t221_huge'].state, 'observed');
+});
+
+// T222. [Caps + GLM L4/L5/M1] frozenAlwaysLore 2슬롯/16KB/24KB 캡 · baselineHash 재계산 · Step 0 타방 우선 정리 · cbs_ast overlapsActiveAlways
+test('T222: v0.8.0 enforces frozenAlwaysLore 2-slot/16KB/24KB caps, recomputes mismatched baselineHash, prioritizes other-room Step 0 eviction, and checks cbs_ast overlapsActiveAlways', () => {
+  // 1) frozenAlwaysLore 2슬롯 / 개당 16KB / 총 24KB 캡 + baselineHash 불일치 재계산 (GLM L4)
+  const stNorm = core.normalizeChatAssistState({
+    frozenAlwaysLore: {
+      'lb:huge': { baselineText: 'X'.repeat(17000), baselineHash: '17000:deadbeef', label: 'TooBig', updatedAt: 4000 },
+      'lb:s1': { baselineText: 'A'.repeat(13000), baselineHash: '13000:00000000', label: 'Slot1', updatedAt: 3000 },
+      'lb:s2': { baselineText: 'B'.repeat(13000), baselineHash: '13000:00000000', label: 'Slot2', updatedAt: 2000 }, // 13+13=26KB > 24KB -> skip
+      'lb:s3': { baselineText: 'C'.repeat(9000), baselineHash: '9000:00000000', label: 'Slot3', updatedAt: 1000 }, // 13+9=22KB <= 24KB -> keep
+      'lb:s4': { baselineText: 'D'.repeat(1000), baselineHash: '1000:00000000', label: 'Slot4', updatedAt: 500 }, // 3rd slot -> cap at 2
+    },
+  });
+  const keptKeys = Object.keys(stNorm.frozenAlwaysLore);
+  assert.deepEqual(keptKeys, ['lb:s1', 'lb:s3'], 'Must drop >16KB slot, respect 24KB total cap, and cap at 2 slots');
+  assert.notEqual(stNorm.frozenAlwaysLore['lb:s1'].baselineHash, '13000:00000000', 'GLM L4 must recompute mismatched baselineHash from baselineText');
+
+  // 2) Step 0: 다른 방의 frozenAlwaysLore를 현재 방 >20KB frozenSystemBlocks보다 먼저 정리 (GLM L5)
+  const curRoom = core.normalizeChatAssistState({
+    updatedAt: 2000,
+    frozenSystemBlocks: [{ text: 'S'.repeat(25000) }],
+  });
+  const oldRoom = core.normalizeChatAssistState({
+    updatedAt: 1000,
+    frozenAlwaysLore: { 'lb:old': { baselineText: 'O'.repeat(15000), label: 'Old', updatedAt: 1000 } },
+    loreLedger: [{ anchorId: 'u1', position: 'before', key: 'lb:keep', label: 'Keep', text: 'Keep old room ledger.' }],
+  });
+  const trimmed = core.trimAssistStateMapForStorage({ cur: curRoom, old: oldRoom }, 35000);
+  assert.equal(Object.keys(trimmed.old.frozenAlwaysLore).length, 0, 'Other room frozenAlwaysLore must be evicted first');
+  assert.ok(Array.isArray(trimmed.cur.frozenSystemBlocks) && trimmed.cur.frozenSystemBlocks.length === 1, 'Current room frozenSystemBlocks survives once other room frozenAlwaysLore frees budget');
+  assert.equal(trimmed.old.loreLedger.length, 1, 'Other room loreLedger must remain intact');
+
+  // 3) GLM M1: cbs_ast 키워드 매처가 cbs_ast 상시 로어북과 겹칠 때 차단
+  const lbAlwaysAst = {
+    id: 'm1_always',
+    comment: 'AlwaysAst',
+    alwaysActive: true,
+    mode: 'constant',
+    content: '### Shared World Lore\n{{#if {{equal::{{getvar::lang}}::1}}}}\n- 마력 석판은 고대 왕국의 유산입니다.\n{{/if}}\n- 모든 길드는 협회 법령을 따릅니다.',
+  };
+  const lbDynAst = {
+    id: 'm1_dyn',
+    comment: 'DynAstDup',
+    key: '마력',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '### Shared World Lore\n{{#if {{equal::{{getvar::lang}}::1}}}}\n- 마력 석판은 고대 왕국의 유산입니다.\n{{/if}}\n- 모든 길드는 협회 법령을 따릅니다.',
+  };
+  const mList = core.buildLoreMatchersList([lbAlwaysAst, lbDynAst], '', '');
+  assert.equal(mList.some((m) => m.key === 'lb:id:m1_dyn'), false, 'GLM M1 must exclude cbs_ast keyword lorebook overlapping cbs_ast alwaysActive lorebook');
+});
+
+// T223. [Drift Bounds] DELTA_FROZEN >16 changes 및 truncated 자동 리베이스라인 검증
+test('T223: v0.8.0 auto-rebaselines DELTA_FROZEN when >16 line changes or truncated diff occurs', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  // ~100 lines so 18-line removal is <25% diffPct & <450 tok delta? Even if small lines, >16 changes must trigger rebaseline!
+  const lines = ['### Compact Index', ...Array.from({ length: 120 }, (_, i) => `- Entry_${String(i).padStart(3, '0')}: Zone ${i % 10} tag.`)];
+  const lb = { id: 't223_idx', comment: 'CompactIndex', alwaysActive: true, mode: 'constant', content: lines.map((l, i) => (i === 0 ? l : `{{#if {{equal::{{getvar::e${i}}}::1}}}}${l}{{/if}}`)).join('\n') };
+  const t1 = lines.join('\n');
+  const t2 = lines.filter((_, i) => i !== 5).join('\n');
+  const t3Over16 = lines.filter((_, i) => i === 0 || i > 18).join('\n'); // 18 lines omitted (> 16 changes, ~15% diffPct)
+
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = { ...core.createDefaultAssistConfig(), enabled: true };
+  const r1 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Sys.\n\n${t1}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }],
+    { type: 'model', chatKey: 't223', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t223_idx', t1]]) }
+  );
+  const r2 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Sys.\n\n${t2}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }],
+    { type: 'model', chatKey: 't223', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t223_idx', t2]]) }
+  );
+  assert.equal(r2.nextChatState.alwaysLoreTracker['lb:id:t223_idx'].state, 'delta_frozen');
+
+  const r3 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Sys.\n\n${t3Over16}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }, { role: 'assistant', memo: 'a2', removable: true, content: 'a2' }, { role: 'user', memo: 'u3', removable: true, content: 't3' }],
+    { type: 'model', chatKey: 't223', assistConfig: cfg, chatState: r2.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t223_idx', t3Over16]]) }
+  );
+  assert.equal(r3.telemetry.alwaysRebaselinedCount, 1, '>16 line changes must trigger DELTA_FROZEN auto-rebaseline');
+  assert.equal(r3.nextChatState.alwaysLoreTracker['lb:id:t223_idx'].state, 'observed');
+  assert.equal(r3.nextChatState.frozenAlwaysLore['lb:id:t223_idx'], undefined);
+
+  // 2) truncated diff (>600 char single added line -> computeSystemDelta({maxLineLen:600}).truncated === true) 자동 리베이스라인 검증
+  const superLongAddedLine = '- MegaEntry: ' + 'Extended lore record detail segment '.repeat(22).trim(); // > 700 chars > maxLineLen 600
+  assert.ok(superLongAddedLine.length > 650);
+  const t3Trunc = `${t2}\n${superLongAddedLine}`;
+  const r3Trunc = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: `Sys.\n\n${t3Trunc}` }, { role: 'user', memo: 'u1', removable: true, content: 't1' }, { role: 'assistant', memo: 'a1', removable: true, content: 'a1' }, { role: 'user', memo: 'u2', removable: true, content: 't2' }, { role: 'assistant', memo: 'a2', removable: true, content: 'a2' }, { role: 'user', memo: 'u3', removable: true, content: 't3' }],
+    { type: 'model', chatKey: 't223', assistConfig: cfg, chatState: r2.nextChatState, modelCtx: gem, lorebookEntries: [lb], evaluatedLoreMap: new Map([['lb:id:t223_idx', t3Trunc]]) }
+  );
+  assert.equal(r3Trunc.telemetry.alwaysRebaselinedCount, 1, 'truncated diff (>600 char line) must trigger DELTA_FROZEN auto-rebaseline');
+  assert.equal(r3Trunc.nextChatState.alwaysLoreTracker['lb:id:t223_idx'].state, 'observed');
+  assert.equal(r3Trunc.nextChatState.frozenAlwaysLore['lb:id:t223_idx'], undefined);
+});
+
+// T224. [B1 + B2 + L1] branches 구분선 비오흡수 · 공식 CBS 태그명 정규화/별칭 차단 · col-0 후행공백 개행 lookahead
+test('T224: v0.8.0 B1+B2+L1 blocks branch separator over-absorption, normalizes RisuAI CBS tag aliases, and handles trailing-space col-0 blocks', () => {
+  // 1) B1: cbs_ast branches 모드 직후의 '---' 구분선을 무관한 다음 섹션에서 흡수하면 안 됨
+  const lbBranchSep = {
+    id: 'b1_branch',
+    comment: 'BranchSep',
+    key: 'sep',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '{{#if_pure {{equal::{{getvar::lang}}::1}}}}\n### Branch Section Title\n- First detailed branch content line here.\n---\n{{/if}}\n{{#if_pure {{equal::{{getvar::lang}}::0}}}}\n### Branch Section English\n- English detailed branch content line here.\n---\n{{/if}}',
+  };
+  const mB1 = core.buildLoreMatcher(lbBranchSep, '', '');
+  assert.equal(mB1.kind, 'cbs_ast');
+  assert.equal(mB1.astMode, 'branches');
+  const sysB1 = '[Header]\n### Branch Section Title\n- First detailed branch content line here.\n---\n---\n[Next Section]\nMust stay intact.';
+  const hitB1 = core.findLoreSpanInText(sysB1, mB1, [], { isStandalone: false });
+  assert.ok(hitB1, 'Branch lorebook must match');
+  assert.equal(hitB1.text, '### Branch Section Title\n- First detailed branch content line here.\n---', 'B1 must NOT absorb trailing --- separator belonging to next section');
+
+  // 2) B2: RisuAI 공식 CBS 태그명 정규화(_, -, 공백, 대소문자 무시) 및 176개 공식 별칭 차단 (순수 읽기전용은 유지!)
+  for (const blocked of [
+    '{{set_var::x::1}}',
+    '{{set-var::x::1}}',
+    '{{set var::x::1}}',
+    '{{dice::2d6}}',
+    '{{rollpick::2d6}}',
+    '{{First_Message_Index}}',
+    '{{tempvar::k}}',
+    '{{get_temp_var::k}}',
+    '{{user_persona}}',
+    '{{hidden_key::secret}}',
+  ]) {
+    const sc = core.scanCbsTemplate(blocked);
+    assert.equal(sc.safeForBatchEval, false, `B2 must block hazard/ctx CBS tag: ${blocked}`);
+  }
+  assert.equal(core.scanCbsTemplate('{{#if_pure {{equal::{{getvar::lang}}::1}}}}safe{{/if}}').safeForBatchEval, true, 'Pure read-only getvar/if_pure must remain safe');
+
+  // 3) L1: col-0 단일줄 조건 블록 + 후행 수평 공백 + \n + 다음 필수 줄 -> 1B 정상 매칭
+  const lbTrailSpace = {
+    id: 'l1_trail',
+    comment: 'TrailSpaceCol0',
+    key: 'trail',
+    alwaysActive: false,
+    mode: 'normal',
+    content: '{{#if {{equal::{{getvar::flag}}::1}}}}- Optional col-0 banner line.{{/if}}   \n### Mandatory Header Line Below\n- Confirmed static body paragraph for this entry.',
+  };
+  const mL1 = core.buildLoreMatcher(lbTrailSpace, '', '');
+  assert.equal(mL1.kind, 'cbs_ast');
+  const sysL1 = '[Pre]\n- Optional col-0 banner line.\n### Mandatory Header Line Below\n- Confirmed static body paragraph for this entry.\n\n[Post]';
+  const hitL1 = core.findLoreSpanInText(sysL1, mL1, [], { isStandalone: false });
+  assert.ok(hitL1, 'L1 col-0 single-line block followed by trailing spaces before newline must match in 1B');
+  assert.ok(hitL1.text.includes('Mandatory Header Line Below') && !hitL1.text.includes('[Post]'));
+});
+
 console.log(`\nALL ${passed} TESTS PASSED!`);

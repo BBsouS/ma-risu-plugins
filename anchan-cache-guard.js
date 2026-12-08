@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.7.11
+//@version 0.8.0
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.7.11
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.0
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,7 +40,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.7.11';
+  const PLUGIN_VERSION = '0.8.0';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
@@ -52,6 +52,19 @@
   const GEMINI4_DEADZONE_TOKENS = 2049;
   const GEMINI4_TAIL_SAFE_BUDGET_TOKENS = 1400;
   const STATIC_PROMOTE_TO_SYS_MIN_TOKENS = 1500;
+  const ALWAYS_TAIL_STRIP_MAX_TOKENS = 600;
+  const ALWAYS_DELTA_MAX_DIFF_PCT = 25;
+  const ALWAYS_DELTA_MAX_TOKENS = 450;
+  const ALWAYS_DELTA_MAX_CHANGES = 16;
+  const ALWAYS_DELTA_MAX_TURNS = 25;
+  const MAX_ALWAYS_TRACKER_SLOTS = 32;
+  const MAX_FROZEN_ALWAYS_SLOTS = 2;
+  const MAX_FROZEN_ALWAYS_SLOT_BYTES = 16000;
+  const MAX_FROZEN_ALWAYS_TOTAL_BYTES = 24000;
+  const MAX_RAM_ALWAYS_LORE_CHATS = 4;
+  const MAX_RAM_ALWAYS_LORE_CHAT_BYTES = 64000;
+  const CBS_EVAL_CHUNK_MAX_ITEMS = 6;
+  const CBS_EVAL_CHUNK_MAX_CHARS = 20000;
   const MAX_ASSIST_ROOM_OVERRIDES = 30;
   const MAX_ASSIST_STORAGE_BYTES = 60000;
   const MAX_CUSTOM_LTM_RULES = 20;
@@ -2556,47 +2569,769 @@
     });
   }
 
-  function matchLorebookWithMacros(needle, normContent) {
-    // {{char}}, {{user}} 등 CBS 매크로가 렌더링되어 치환된 로어북도 고정 리터럴 청크로 매칭
-    if (!normContent.includes('{{')) return false;
-    const staticParts = normContent
-      .slice(0, 500)
-      .split(/\{\{[^{}]{1,80}\}\}/g)
-      .map((s) => s.trim())
-      .filter((s) => s.length >= 14);
+  function stripLoreDecorators(content) {
+    const lines = String(content || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n');
+    let i = 0;
+    while (i < lines.length && lines[i].trim().startsWith('@@')) i++;
+    return lines.slice(i).join('\n').trim();
+  }
+
+  function hasAlwaysActivateLoreDecorator(content) {
+    const lines = String(content || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (!t.startsWith('@@')) break;
+      if (/^@@activate(?:\s|$)/i.test(t)) return true;
+    }
+    return false;
+  }
+
+  function hasDontActivateLoreDecorator(content) {
+    const lines = String(content || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (!t.startsWith('@@')) break;
+      if (/^@@dont_activate(?:\s|$)/i.test(t)) return true;
+    }
+    return false;
+  }
+
+  function hasAdditionalKeysLoreDecorator(content) {
+    const lines = String(content || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (!t.startsWith('@@')) break;
+      if (/^@@additional_keys(?:\s|$)/i.test(t)) return true;
+    }
+    return false;
+  }
+
+  function isAlwaysActiveLorebook(lb) {
+    if (!lb || typeof lb !== 'object') return false;
+    return (
+      lb.alwaysActive === true ||
+      lb.constant === true ||
+      lb.mode === 'constant' ||
+      (typeof lb.content === 'string' && hasAlwaysActivateLoreDecorator(lb.content))
+    );
+  }
+
+  function getLoreKeyString(lb) {
+    if (!lb || typeof lb !== 'object') return '';
+    if (typeof lb.key === 'string') return lb.key;
+    if (Array.isArray(lb.keys)) return lb.keys.filter((k) => typeof k === 'string').join(',');
+    return '';
+  }
+
+  function buildLoreEntryStableKey(lb, duplicateIdSet) {
+    const keyStr = getLoreKeyString(lb);
+    const label = safeSlice(String(lb?.comment || keyStr || '동적 로어북').trim(), 40) || '동적 로어북';
+    const contentSig = fnv1aHex(stripLoreDecorators(lb?.content || '').slice(0, 120));
+    if (lb?.id) {
+      if (duplicateIdSet instanceof Set && duplicateIdSet.has(String(lb.id))) {
+        return `lb:id:${lb.id}:${contentSig}`;
+      }
+      return `lb:id:${lb.id}`;
+    }
+    return `lb:${fnv1aHex(`${label}|${keyStr}|${stripLoreDecorators(lb?.content || '').slice(0, 120)}`)}`;
+  }
+
+  function collectDuplicateLoreIds(lorebookEntries) {
+    const dupIds = new Set();
+    if (!Array.isArray(lorebookEntries) || lorebookEntries.length < 2) return dupIds;
+    const seen = new Set();
+    for (const lb of lorebookEntries) {
+      if (!lb || lb.mode === 'folder' || lb.enabled === false || !lb.id) continue;
+      const idStr = String(lb.id);
+      if (seen.has(idStr)) dupIds.add(idStr);
+      else seen.add(idStr);
+    }
+    return dupIds;
+  }
+
+  function normalizeCbsTagName(raw) {
+    return String(raw || '')
+      .toLowerCase()
+      .replace(/[\s_-]+/g, '');
+  }
+
+  const CBS_SIDE_EFFECT_OR_ABORT_MACROS = new Set([
+    'return',
+    'bkspc',
+    'erase',
+    'setvar',
+    'addvar',
+    'setdefaultvar',
+    'settempvar',
+    'tempvarset',
+    'setglobalvar',
+    'setstate',
+    'resetvar',
+    'clearvar',
+    'delvar',
+    'deletevar',
+    'incvar',
+    'decvar',
+    'call',
+    'trigger',
+    'alert',
+    'toast',
+    'audio',
+    'bgm',
+    'bg',
+    'video',
+    'videoimg',
+    'img',
+    'image',
+    'inlay',
+    'inlayed',
+    'inlayeddata',
+    'raw',
+    'moduleasset',
+    'asset',
+    'emotion',
+    'path',
+    'source',
+    'button',
+    'file',
+    'position',
+    'hiddenkey',
+    'stop',
+    'abort',
+    'break',
+    'continue',
+    'eval',
+    'exec',
+    'lua',
+    'js',
+    'script',
+    'func',
+  ]);
+
+  const CBS_NON_DET_MACROS = new Set([
+    'roll',
+    'rollp',
+    'rollpick',
+    'dice',
+    'random',
+    'pick',
+    'rand',
+    'randint',
+    'shuffle',
+    'time',
+    'date',
+    'isotime',
+    'isodate',
+    'unixtime',
+    'timestamp',
+    'now',
+    'datetimeformat',
+    'messagetime',
+    'messagedate',
+    'messageidleduration',
+    'messageunixtimearray',
+    'idleduration',
+  ]);
+
+  const CBS_CTX_MACROS = new Set([
+    'lastmessage',
+    'lastusermessage',
+    'lastcharmessage',
+    'previouscharchat',
+    'previoususerchat',
+    'previouschatlog',
+    'chatindex',
+    'firstmsgindex',
+    'firstmessageindex',
+    'history',
+    'rawhistory',
+    'messages',
+    'userhistory',
+    'usermessages',
+    'charhistory',
+    'charmessages',
+    'persona',
+    'userpersona',
+    'description',
+    'chardesc',
+    'personality',
+    'charpersona',
+    'scenario',
+    'exampledialogue',
+    'examplemessage',
+    'mainprompt',
+    'systemprompt',
+    'globalnote',
+    'systemnote',
+    'jb',
+    'ujb',
+    'jailbreak',
+    'authorsnote',
+    'authornote',
+    'an',
+    'lorebook',
+    'worldinfo',
+    'charprompt',
+    'userprompt',
+    'slot',
+    'arg',
+    'input',
+    'role',
+    'isfirstmsg',
+    'isfirstmessage',
+    'lastmessageid',
+    'lastmessageindex',
+    'triggerid',
+    'tempvar',
+    'gettempvar',
+  ]);
+
+  const CBS_STATIC_IDENTITY_MACROS = new Set(['char', 'bot', 'user']);
+
+  function isMatchingCbsBlockClose(openTag, closeTag) {
+    const o = normalizeCbsTagName(openTag);
+    const c = normalizeCbsTagName(closeTag);
+    if (!c) return true; // {{/}} closes any open block in RisuAI CBS
+    if (o === c) return true;
+    if ((o === 'if' || o === 'ifpure') && (c === 'if' || c === 'ifpure')) return true;
+    return false;
+  }
+
+  function scanCbsTemplate(rawContent) {
+    const body = stripLoreDecorators(rawContent);
+    if (!body || (!body.includes('{{') && !body.includes('}}'))) {
+      return {
+        hasCbs: false,
+        hasDynamicCbs: false,
+        balanced: true,
+        hasSideEffectOrAbort: false,
+        hasNonDetCbs: false,
+        hasCtxMacro: false,
+        safeForBatchEval: false,
+        blockCount: 0,
+      };
+    }
+
+    const braceStack = [];
+    const blockStack = [];
+    let commentDepth = 0;
+    let balanced = true;
+    let hasCbs = false;
+    let hasDynamicCbs = false;
+    let hasSideEffectOrAbort = false;
+    let hasNonDetCbs = false;
+    let hasCtxMacro = false;
+    let blockCount = 0;
+
+    const classifyTag = (normTag) => {
+      if (!normTag) return;
+      if (CBS_SIDE_EFFECT_OR_ABORT_MACROS.has(normTag)) {
+        hasSideEffectOrAbort = true;
+      } else if (CBS_NON_DET_MACROS.has(normTag)) {
+        hasNonDetCbs = true;
+      } else if (CBS_CTX_MACROS.has(normTag)) {
+        hasCtxMacro = true;
+      }
+    };
+
+    const len = body.length;
+    for (let i = 0; i < len; i++) {
+      const ch = body.charCodeAt(i);
+      if (ch === 123 && i + 1 < len && body.charCodeAt(i + 1) === 123) {
+        // '{{'
+        hasCbs = true;
+        const isComment = i + 3 < len && body.charCodeAt(i + 2) === 47 && body.charCodeAt(i + 3) === 47;
+        if (isComment) commentDepth++;
+        braceStack.push({ start: i, isComment });
+        i++;
+        continue;
+      }
+      if (ch === 125 && i + 1 < len && body.charCodeAt(i + 1) === 125) {
+        // '}}'
+        hasCbs = true;
+        if (braceStack.length === 0) {
+          balanced = false;
+          i++;
+          continue;
+        }
+        const frame = braceStack.pop();
+        const wasInComment = commentDepth > 0;
+        if (frame.isComment) commentDepth = Math.max(0, commentDepth - 1);
+        if (!wasInComment) {
+          const inner = body.slice(frame.start + 2, i).trimStart();
+          if (inner.startsWith('//')) {
+            // comment macro
+          } else if (inner.startsWith('/')) {
+            const closeM = /^\/([a-zA-Z0-9_\s-]*)/.exec(inner);
+            const closeTag = normalizeCbsTagName(closeM ? closeM[1] : '');
+            if (blockStack.length === 0) {
+              balanced = false;
+            } else {
+              const openTag = blockStack.pop();
+              if (!isMatchingCbsBlockClose(openTag, closeTag)) {
+                balanced = false;
+              }
+            }
+            hasDynamicCbs = true;
+          } else if (inner.startsWith(':')) {
+            if (blockStack.length === 0) balanced = false;
+            hasDynamicCbs = true;
+          } else if (inner.startsWith('#')) {
+            const sepIdx = inner.indexOf('::');
+            const braceIdx = inner.indexOf('{{');
+            let rawOpen = '';
+            if (sepIdx > 1 && (braceIdx < 0 || sepIdx < braceIdx) && !/[\r\n]/.test(inner.slice(1, sepIdx))) {
+              rawOpen = inner.slice(1, sepIdx);
+            } else {
+              const openM = /^#([a-zA-Z0-9_-]+)/.exec(inner);
+              rawOpen = openM ? openM[1] : '';
+            }
+            const openTag = normalizeCbsTagName(rawOpen);
+            if (!openTag) {
+              balanced = false;
+            } else {
+              blockStack.push(openTag);
+              blockCount++;
+              hasDynamicCbs = true;
+              classifyTag(openTag);
+            }
+          } else {
+            const sepIdx = inner.indexOf('::');
+            const braceIdx = inner.indexOf('{{');
+            let rawHead = '';
+            if (sepIdx > 0 && (braceIdx < 0 || sepIdx < braceIdx) && !/[\r\n]/.test(inner.slice(0, sepIdx))) {
+              rawHead = inner.slice(0, sepIdx);
+            } else {
+              const upToBrace = braceIdx >= 0 ? inner.slice(0, braceIdx) : inner;
+              const nlIdx = upToBrace.search(/[\r\n]/);
+              rawHead = (nlIdx >= 0 ? upToBrace.slice(0, nlIdx) : upToBrace).trim();
+            }
+            const firstTokM = /^([^\s:{}\r\n]+)/.exec(inner);
+            const fullNorm = normalizeCbsTagName(rawHead);
+            const firstNorm = normalizeCbsTagName(firstTokM ? firstTokM[1] : '');
+            const macroName = fullNorm || firstNorm;
+            if (macroName) {
+              if (!CBS_STATIC_IDENTITY_MACROS.has(macroName)) {
+                hasDynamicCbs = true;
+              }
+              classifyTag(fullNorm);
+              if (firstNorm && firstNorm !== fullNorm) {
+                classifyTag(firstNorm);
+              }
+            }
+          }
+        }
+        i++;
+      }
+    }
+
+    if (braceStack.length > 0 || blockStack.length > 0) {
+      balanced = false;
+    }
+
+    const safeForBatchEval =
+      hasDynamicCbs && balanced && !hasSideEffectOrAbort && !hasNonDetCbs && !hasCtxMacro;
+
+    return {
+      hasCbs,
+      hasDynamicCbs,
+      balanced,
+      hasSideEffectOrAbort,
+      hasNonDetCbs,
+      hasCtxMacro,
+      safeForBatchEval,
+      blockCount,
+    };
+  }
+
+  function stripCbsTagsKeepingBranches(rawContent) {
+    const body = stripLoreDecorators(rawContent);
+    if (!body) return '';
+    if (!body.includes('{{')) return body.replace(/\s+/g, ' ').trim();
+
+    let out = '';
+    const braceStack = [];
+    const len = body.length;
+    for (let i = 0; i < len; i++) {
+      const ch = body.charCodeAt(i);
+      if (ch === 123 && i + 1 < len && body.charCodeAt(i + 1) === 123) {
+        if (braceStack.length === 0) out += ' ';
+        braceStack.push(i);
+        i++;
+        continue;
+      }
+      if (ch === 125 && i + 1 < len && body.charCodeAt(i + 1) === 125 && braceStack.length > 0) {
+        braceStack.pop();
+        if (braceStack.length === 0) out += ' ';
+        i++;
+        continue;
+      }
+      if (braceStack.length === 0) {
+        out += body[i];
+      }
+    }
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
+  function parseCbsToAst(rawBody) {
+    const body = String(rawBody || '');
+    if (!body) return { balanced: true, nodes: [] };
+
+    const rootNodes = [];
+    const frameStack = [{ tag: null, branches: [rootNodes], curBranchIdx: 0 }];
+    let textBufStart = 0;
+    let balanced = true;
+    const len = body.length;
+
+    const pushText = (endIdx) => {
+      if (endIdx > textBufStart) {
+        const curArr = frameStack[frameStack.length - 1].branches[frameStack[frameStack.length - 1].curBranchIdx];
+        curArr.push({ type: 'text', value: body.slice(textBufStart, endIdx) });
+      }
+    };
+
+    let i = 0;
+    while (i < len) {
+      if (body.charCodeAt(i) === 123 && i + 1 < len && body.charCodeAt(i + 1) === 123) {
+        pushText(i);
+        // Find matching closing '}}' accounting for nested '{{...}}'
+        let depth = 1;
+        let j = i + 2;
+        while (j < len && depth > 0) {
+          if (body.charCodeAt(j) === 123 && j + 1 < len && body.charCodeAt(j + 1) === 123) {
+            depth++;
+            j += 2;
+          } else if (body.charCodeAt(j) === 125 && j + 1 < len && body.charCodeAt(j + 1) === 125) {
+            depth--;
+            if (depth === 0) break;
+            j += 2;
+          } else {
+            j++;
+          }
+        }
+        if (depth !== 0) {
+          balanced = false;
+          textBufStart = len;
+          break;
+        }
+        const inner = body.slice(i + 2, j);
+        const trimmed = inner.trimStart();
+        const curFrame = frameStack[frameStack.length - 1];
+        const curArr = curFrame.branches[curFrame.curBranchIdx];
+
+        if (trimmed.startsWith('//')) {
+          // comment: drop
+        } else if (trimmed.startsWith('#')) {
+          const openM = /^#([a-zA-Z0-9_]+)/.exec(trimmed);
+          const openTag = openM ? openM[1].toLowerCase() : '';
+          if (!openTag) {
+            balanced = false;
+          } else {
+            const firstBranch = [];
+            const blockNode = { type: 'block', tag: openTag, cond: trimmed, branches: [firstBranch] };
+            curArr.push(blockNode);
+            frameStack.push({ tag: openTag, branches: blockNode.branches, curBranchIdx: 0 });
+          }
+        } else if (trimmed.startsWith(':')) {
+          if (frameStack.length <= 1) {
+            balanced = false;
+          } else {
+            const nextBranch = [];
+            curFrame.branches.push(nextBranch);
+            curFrame.curBranchIdx = curFrame.branches.length - 1;
+          }
+        } else if (trimmed.startsWith('/')) {
+          const closeM = /^\/([a-zA-Z0-9_]*)/.exec(trimmed);
+          const closeTag = closeM ? closeM[1].toLowerCase() : '';
+          if (frameStack.length <= 1) {
+            balanced = false;
+          } else {
+            const popped = frameStack.pop();
+            if (!isMatchingCbsBlockClose(popped.tag, closeTag)) {
+              balanced = false;
+            }
+          }
+        } else {
+          curArr.push({ type: 'macro', raw: body.slice(i, j + 2), name: (trimmed.match(/^([^\s:{}\r\n]+)/) || [])[1]?.toLowerCase() || '' });
+        }
+
+        i = j + 2;
+        textBufStart = i;
+        continue;
+      }
+      i++;
+    }
+    if (textBufStart < len) pushText(len);
+    if (frameStack.length > 1) balanced = false;
+
+    return { balanced, nodes: rootNodes };
+  }
+
+  async function evaluateCbsLorebooksSafe(lorebookEntries, parseRisuChatFn, opts) {
+    const evaluatedMap = new Map();
+    const stats = {
+      evaluatedMap,
+      totalEntries: Array.isArray(lorebookEntries) ? lorebookEntries.length : 0,
+      cbsEntries: 0,
+      safeCount: 0,
+      blockedCount: 0,
+      nonDetCount: 0,
+      unbalancedCount: 0,
+      ctxMacroCount: 0,
+      chunkCalls: 0,
+      isolatedCalls: 0,
+      fallbackCount: 0,
+      supported: typeof parseRisuChatFn === 'function',
+    };
+    if (!Array.isArray(lorebookEntries) || lorebookEntries.length === 0) {
+      return stats;
+    }
+
+    const candidates = [];
+    const seenKeys = new Set();
+    const dupIds = collectDuplicateLoreIds(lorebookEntries);
+    for (const lb of lorebookEntries) {
+      if (!lb || lb.mode === 'folder' || lb.enabled === false || typeof lb.content !== 'string') continue;
+      if (hasDontActivateLoreDecorator(lb.content)) continue;
+      const body = stripLoreDecorators(lb.content);
+      if (!body || !body.includes('{{')) continue;
+      const scan = scanCbsTemplate(lb.content);
+      if (!scan.hasCbs) continue;
+      stats.cbsEntries++;
+      if (!scan.hasDynamicCbs) continue;
+      if (!scan.balanced) {
+        stats.unbalancedCount++;
+        stats.fallbackCount++;
+        continue;
+      }
+      if (scan.hasSideEffectOrAbort) {
+        stats.blockedCount++;
+        stats.fallbackCount++;
+        continue;
+      }
+      if (scan.hasNonDetCbs) {
+        stats.nonDetCount++;
+        stats.fallbackCount++;
+        continue;
+      }
+      if (scan.hasCtxMacro) {
+        stats.ctxMacroCount++;
+        stats.fallbackCount++;
+        continue;
+      }
+      if (!scan.safeForBatchEval) {
+        stats.fallbackCount++;
+        continue;
+      }
+      const key = buildLoreEntryStableKey(lb, dupIds);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      stats.safeCount++;
+      candidates.push({ key, body });
+    }
+
+    if (candidates.length === 0) return stats;
+    if (typeof parseRisuChatFn !== 'function') {
+      stats.fallbackCount += candidates.length;
+      return stats;
+    }
+
+    const maxItems = Math.max(1, Math.min(8, Number(opts?.chunkMaxItems) || CBS_EVAL_CHUNK_MAX_ITEMS));
+    const maxChars = Math.max(2048, Math.min(32768, Number(opts?.chunkMaxChars) || CBS_EVAL_CHUNK_MAX_CHARS));
+    const chunks = [];
+    let curChunk = [];
+    let curChars = 0;
+    for (const item of candidates) {
+      if (curChunk.length > 0 && (curChunk.length >= maxItems || curChars + item.body.length > maxChars)) {
+        chunks.push(curChunk);
+        curChunk = [];
+        curChars = 0;
+      }
+      curChunk.push(item);
+      curChars += item.body.length;
+    }
+    if (curChunk.length > 0) chunks.push(curChunk);
+
+    const makeSentinel = (chunkItems) => {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const rand = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}_${attempt}`;
+        const sep = `\n\x1e<<ANCHAN_CBS_${rand}>>\x1e\n`;
+        if (!chunkItems.some((it) => it.body.includes(sep) || it.body.includes(`ANCHAN_CBS_${rand}`))) {
+          return sep;
+        }
+      }
+      const fb = `\n\x1e<<ANCHAN_CBS_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}_FB>>\x1e\n`;
+      return chunkItems.some((it) => it.body.includes(fb)) ? null : fb;
+    };
+
+    const runIsolated = async (chunkItems) => {
+      for (const item of chunkItems) {
+        try {
+          stats.isolatedCalls++;
+          const out = await parseRisuChatFn(item.body, { processRegex: false });
+          if (typeof out === 'string') {
+            evaluatedMap.set(item.key, out.replace(/\r\n?/g, '\n').trim());
+          } else {
+            stats.fallbackCount++;
+          }
+        } catch {
+          stats.fallbackCount++;
+        }
+      }
+    };
+
+    for (const chunk of chunks) {
+      if (chunk.length === 1) {
+        try {
+          stats.chunkCalls++;
+          const out = await parseRisuChatFn(chunk[0].body, { processRegex: false });
+          if (typeof out === 'string') {
+            evaluatedMap.set(chunk[0].key, out.replace(/\r\n?/g, '\n').trim());
+          } else {
+            stats.fallbackCount++;
+          }
+        } catch {
+          stats.fallbackCount++;
+        }
+        continue;
+      }
+
+      const sep = makeSentinel(chunk);
+      if (!sep) {
+        await runIsolated(chunk);
+        continue;
+      }
+      const joined = chunk.map((it) => it.body).join(sep);
+      try {
+        stats.chunkCalls++;
+        const raw = await parseRisuChatFn(joined, { processRegex: false });
+        if (typeof raw !== 'string') {
+          await runIsolated(chunk);
+          continue;
+        }
+        const parts = raw.split(sep);
+        if (parts.length !== chunk.length) {
+          await runIsolated(chunk);
+          continue;
+        }
+        for (let idx = 0; idx < chunk.length; idx++) {
+          evaluatedMap.set(chunk[idx].key, parts[idx].replace(/\r\n?/g, '\n').trim());
+        }
+      } catch {
+        await runIsolated(chunk);
+      }
+    }
+
+    return stats;
+  }
+
+  const loreDiagCleanCache = new WeakMap();
+
+  function getCleanedLoreDiagEntry(lb) {
+    if (!lb || typeof lb.content !== 'string') return { cleaned: '', cleanedNoWs: '' };
+    const cached = loreDiagCleanCache.get(lb);
+    if (cached && cached.raw === lb.content) return cached;
+    const cleaned = stripCbsTagsKeepingBranches(lb.content);
+    const entry = { raw: lb.content, cleaned, cleanedNoWs: cleaned.replace(/\s+/g, '') };
+    loreDiagCleanCache.set(lb, entry);
+    return entry;
+  }
+
+  function getCleanedLoreForDiag(lb) {
+    return getCleanedLoreDiagEntry(lb).cleaned;
+  }
+
+  function matchLorebookWithMacros(needle, rawNoDeco) {
+    // {{char}}, {{user}}, 중첩 CBS 매크로가 렌더링되어 치환된 로어북도 고정 리터럴 청크로 매칭 (500자 절단 해제)
+    const src = String(rawNoDeco || '');
+    if (!src || !src.includes('{{')) return false;
+    // O(n) 스택으로 최상위 {{...}} 경계에서 리터럴 세그먼트 추출 (중첩 CBS 포함)
+    const staticParts = [];
+    const stack = [];
+    let segStart = 0;
+    const len = src.length;
+    for (let i = 0; i < len; i++) {
+      const c = src.charCodeAt(i);
+      if (c === 123 && i + 1 < len && src.charCodeAt(i + 1) === 123) {
+        if (stack.length === 0 && i > segStart) {
+          const part = src.slice(segStart, i).replace(/\s+/g, ' ').trim();
+          if (part.length >= 14) staticParts.push(part);
+        }
+        stack.push(i);
+        i++;
+      } else if (c === 125 && i + 1 < len && src.charCodeAt(i + 1) === 125 && stack.length > 0) {
+        stack.pop();
+        if (stack.length === 0) segStart = i + 2;
+        i++;
+      }
+    }
+    if (stack.length === 0 && segStart < len) {
+      const tailPart = src.slice(segStart).replace(/\s+/g, ' ').trim();
+      if (tailPart.length >= 14) staticParts.push(tailPart);
+    }
     if (staticParts.length === 0) return false;
     let hits = 0;
-    for (const part of staticParts.slice(0, 4)) {
-      if (needle.includes(part.slice(0, 44))) hits++;
+    for (const part of staticParts) {
+      if (needle.includes(part.slice(0, 44))) {
+        hits++;
+        if (hits >= 2) return true;
+      }
     }
-    if (hits >= 2) return true;
     if (hits === 1 && staticParts[0].length >= 22 && needle.includes(staticParts[0].slice(0, 44))) return true;
     return false;
   }
 
-  function identifyLorebookCulprit(diffText, lorebookEntries) {
+  function identifyLorebookCulpritDetailed(diffText, lorebookEntries) {
     if (!diffText || !Array.isArray(lorebookEntries) || lorebookEntries.length === 0) return null;
     const needle = String(diffText).replace(/\s+/g, ' ').trim();
     if (needle.length < 14) return null;
     const probeA = needle.slice(0, 48);
     const probeB = needle.length > 64 ? needle.slice(16, 64) : '';
+    const probeC = needle.length > 96 ? needle.slice(32, 80) : '';
 
+    let bestNonAlways = null;
+    let bestAlways = null;
     for (const lb of lorebookEntries) {
       if (!lb || lb.mode === 'folder' || typeof lb.content !== 'string') continue;
-      const normContent = lb.content.replace(/\s+/g, ' ').trim();
-      if (normContent.length < 14) continue;
-      const headLb = normContent.slice(0, 48);
-      if (
-        normContent.includes(probeA) ||
-        (probeB && normContent.includes(probeB)) ||
-        needle.includes(headLb) ||
-        matchLorebookWithMacros(needle, normContent)
-      ) {
-        const name = String(lb.comment || lb.key || '이름 없는 로어북').trim().slice(0, 48);
-        return name;
+      const cleaned = getCleanedLoreForDiag(lb);
+      if (cleaned.length < 14) continue;
+      const headLb = cleaned.slice(0, 48);
+      const hasCbs = lb.content.includes('{{');
+      let score = 0;
+      if (cleaned.includes(probeA)) score += 3;
+      if (probeB && cleaned.includes(probeB)) score += 2;
+      if (probeC && cleaned.includes(probeC)) score += 2;
+      if (headLb.length >= 16 && needle.includes(headLb)) score += 4;
+      if (score === 0 && hasCbs && matchLorebookWithMacros(needle, stripLoreDecorators(lb.content))) {
+        score += 1;
+      }
+      if (score === 0) continue;
+      const name = String(lb.comment || getLoreKeyString(lb) || '이름 없는 로어북').trim().slice(0, 48);
+      const isAlways = isAlwaysActiveLorebook(lb);
+      const hit = { name, lb, isAlways, hasCbs, cleanedLen: cleaned.length, score };
+      if (!isAlways) {
+        if (!bestNonAlways || hit.score > bestNonAlways.score) bestNonAlways = hit;
+      } else {
+        if (!bestAlways || hit.score > bestAlways.score) bestAlways = hit;
       }
     }
-    return null;
+    if (bestNonAlways && bestAlways) {
+      if (bestAlways.hasCbs && bestAlways.score > bestNonAlways.score) return bestAlways;
+      return bestNonAlways;
+    }
+    return bestNonAlways || bestAlways;
+  }
+
+  function identifyLorebookCulprit(diffText, lorebookEntries) {
+    return identifyLorebookCulpritDetailed(diffText, lorebookEntries)?.name || null;
   }
 
   function detectLorebookAction(prevText, currText, diffCharOffset, lorebookEntries) {
@@ -2609,35 +3344,114 @@
     const ctxStart = Math.max(0, diffCharOffset - 24);
     const currTail = cAll.slice(diffCharOffset, diffCharOffset + 240);
     const currAnchor = currTail.replace(/\s+/g, ' ').trim().slice(0, 32);
-    const normPrevFromDiff = pAll.slice(diffCharOffset).replace(/\s+/g, ' ');
+    const normPrevFromDiff = pAll.slice(diffCharOffset, diffCharOffset + 32768).replace(/\s+/g, ' ');
     const anchorPosInPrev = currAnchor.length >= 16 ? normPrevFromDiff.indexOf(currAnchor, 4) : -1;
+
+    const isSameAlwaysContext = (matched, textBeforeDiff, textAfterDiff) => {
+      if (!matched || !matched.isAlways || !matched.hasCbs) return false;
+      const { cleaned, cleanedNoWs } = getCleanedLoreDiagEntry(matched.lb);
+      if (cleaned.length < 32) return false;
+      const beforeNorm = String(textBeforeDiff || '').replace(/\s+/g, ' ').trim();
+      if (beforeNorm.length >= 20) {
+        const tailProbe = beforeNorm.slice(-48);
+        if (tailProbe.length >= 16 && cleaned.includes(tailProbe)) return true;
+        const shortTail = beforeNorm.slice(-28);
+        if (shortTail.length >= 16 && cleaned.includes(shortTail)) return true;
+        if (beforeNorm.length >= 64) {
+          const shiftedBefore = beforeNorm.slice(-96, -32);
+          if (shiftedBefore.length >= 16 && cleaned.includes(shiftedBefore)) return true;
+        }
+        const beforeNoWs = beforeNorm.replace(/\s+/g, '');
+        if (beforeNoWs.length >= 24) {
+          const bNoWsProbe = beforeNoWs.slice(-36);
+          if (bNoWsProbe.length >= 18 && cleanedNoWs.includes(bNoWsProbe)) return true;
+          if (beforeNoWs.length >= 56) {
+            const bNoWsShift = beforeNoWs.slice(-64, -20);
+            if (bNoWsShift.length >= 18 && cleanedNoWs.includes(bNoWsShift)) return true;
+          }
+        }
+      }
+      const afterNorm = String(textAfterDiff || '').replace(/\s+/g, ' ').trim();
+      if (afterNorm.length >= 20) {
+        const headProbe = afterNorm.slice(0, 48);
+        if (headProbe.length >= 16 && cleaned.includes(headProbe)) return true;
+        const shortHead = afterNorm.slice(0, 28);
+        if (shortHead.length >= 16 && cleaned.includes(shortHead)) return true;
+        if (afterNorm.length >= 64) {
+          const shiftedAfter = afterNorm.slice(32, 80);
+          if (shiftedAfter.length >= 16 && cleaned.includes(shiftedAfter)) return true;
+        }
+        const afterNoWs = afterNorm.replace(/\s+/g, '');
+        if (afterNoWs.length >= 24) {
+          const aNoWsProbe = afterNoWs.slice(0, 36);
+          if (aNoWsProbe.length >= 18 && cleanedNoWs.includes(aNoWsProbe)) return true;
+          if (afterNoWs.length >= 56) {
+            const aNoWsShift = afterNoWs.slice(16, 56);
+            if (aNoWsShift.length >= 18 && cleanedNoWs.includes(aNoWsShift)) return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const resolveActionForMatch = (matched, baseAction, spanLen) => {
+      if (
+        matched.isAlways &&
+        matched.hasCbs &&
+        ((spanLen > 0 && spanLen < matched.cleanedLen * 0.85) ||
+          isSameAlwaysContext(
+            matched,
+            pAll.slice(Math.max(0, diffCharOffset - 300), diffCharOffset),
+            cAll.slice(diffCharOffset, diffCharOffset + 300)
+          ))
+      ) {
+        return { name: matched.name, action: 'mutated_cbs' };
+      }
+      return { name: matched.name, action: baseAction };
+    };
 
     if (anchorPosInPrev >= 4) {
       // 제거된 정확한 구간만 잘라내어 뒤따르는 무고한 로어북이 오매칭되지 않게 격리!
       const prefixLead = pAll.slice(ctxStart, diffCharOffset);
-      const removedOnly = (prefixLead + normPrevFromDiff.slice(0, anchorPosInPrev)).slice(0, 260);
-      const removedName = identifyLorebookCulprit(removedOnly, lorebookEntries);
-      if (removedName) return { name: removedName, action: 'removed' };
+      const removedRaw = normPrevFromDiff.slice(0, anchorPosInPrev);
+      const removedWithLead = (prefixLead + removedRaw).slice(0, 260);
+      let matched = identifyLorebookCulpritDetailed(removedWithLead, lorebookEntries);
+      if (!matched) {
+        const removedPure = removedRaw.trim().slice(0, 260);
+        matched = identifyLorebookCulpritDetailed(removedPure, lorebookEntries);
+      }
+      if (matched) return resolveActionForMatch(matched, 'removed', removedRaw.trim().length);
     }
 
     const prevTail = pAll.slice(diffCharOffset, diffCharOffset + 240);
     const prevAnchor = prevTail.replace(/\s+/g, ' ').trim().slice(0, 32);
-    const normCurrFromDiff = cAll.slice(diffCharOffset).replace(/\s+/g, ' ');
+    const normCurrFromDiff = cAll.slice(diffCharOffset, diffCharOffset + 32768).replace(/\s+/g, ' ');
     const anchorPosInCurr = prevAnchor.length >= 16 ? normCurrFromDiff.indexOf(prevAnchor, 4) : -1;
     if (anchorPosInCurr >= 4) {
       const prefixLead = cAll.slice(ctxStart, diffCharOffset);
-      const insertedOnly = (prefixLead + normCurrFromDiff.slice(0, anchorPosInCurr)).slice(0, 260);
-      const insertedName = identifyLorebookCulprit(insertedOnly, lorebookEntries);
-      if (insertedName) return { name: insertedName, action: 'inserted' };
+      const insertedRaw = normCurrFromDiff.slice(0, anchorPosInCurr);
+      const insertedWithLead = (prefixLead + insertedRaw).slice(0, 260);
+      let matched = identifyLorebookCulpritDetailed(insertedWithLead, lorebookEntries);
+      if (!matched) {
+        const insertedPure = insertedRaw.trim().slice(0, 260);
+        matched = identifyLorebookCulpritDetailed(insertedPure, lorebookEntries);
+      }
+      if (matched) return resolveActionForMatch(matched, 'inserted', insertedRaw.trim().length);
     }
 
-    const currCtx = cAll.slice(ctxStart, diffCharOffset + 220);
-    const insertedName = identifyLorebookCulprit(currCtx, lorebookEntries);
-    if (insertedName) return { name: insertedName, action: 'inserted' };
+    const currCtx = cAll.slice(ctxStart, diffCharOffset + 260);
+    let insertedMatch = identifyLorebookCulpritDetailed(currCtx, lorebookEntries);
+    if (!insertedMatch) {
+      insertedMatch = identifyLorebookCulpritDetailed(cAll.slice(diffCharOffset, diffCharOffset + 260), lorebookEntries);
+    }
+    if (insertedMatch) return resolveActionForMatch(insertedMatch, 'inserted', 0);
 
-    const prevCtx = pAll.slice(ctxStart, diffCharOffset + 220);
-    const fallbackRemoved = identifyLorebookCulprit(prevCtx, lorebookEntries);
-    if (fallbackRemoved) return { name: fallbackRemoved, action: 'removed' };
+    const prevCtx = pAll.slice(ctxStart, diffCharOffset + 260);
+    let fallbackRemoved = identifyLorebookCulpritDetailed(prevCtx, lorebookEntries);
+    if (!fallbackRemoved) {
+      fallbackRemoved = identifyLorebookCulpritDetailed(pAll.slice(diffCharOffset, diffCharOffset + 260), lorebookEntries);
+    }
+    if (fallbackRemoved) return resolveActionForMatch(fallbackRemoved, 'removed', 0);
 
     return { name: null, action: null };
   }
@@ -2858,8 +3672,11 @@
       causeCode = 'rewind_or_reroll';
       causeLabel = '직전 응답 리롤·수정 또는 대화 되감기';
     }
-    // 3) 마지막 세그먼트 변경 (작가의 노트 이동·마지막 유저 메시지 수정 등; 단일 Squash 세그먼트 앞부분 파손 제외)
-    else if (diffSegIdx === prevSegs.length - 1 && (diffSegIdx > 0 || pct >= 85)) {
+    // 3) 마지막 세그먼트 변경 (작가의 노트 이동·마지막 유저 메시지 수정 등; 단일 Squash 세그먼트 앞부분 파손·상시 CBS 로어북 변동 제외)
+    else if (
+      diffSegIdx === prevSegs.length - 1 &&
+      (diffSegIdx > 0 || (pct >= 85 && !(detectedCulprit && detectedAction === 'mutated_cbs')))
+    ) {
       causeCode = 'tail_edit';
       causeLabel = '마지막 메시지·작가의 노트 변동 (앞쪽 캐시는 유지)';
     }
@@ -2873,8 +3690,12 @@
       causeCode = 'dynamic_memory';
       causeLabel = '시스템 프롬프트 앞쪽에 주입된 장기기억·동적 검색 블록이 매 턴 바뀜';
     }
-    // 5B) 동적 시간/날짜/랜덤 매크로 (System)
-    else if (diffSegIdx === 0 && looksLikeDynamicMacroDiff(prevSnip, currSnip)) {
+    // 5B) 동적 시간/날짜/랜덤 매크로 (System — 상시 CBS 로어북 내부 변동이 확정된 경우는 8번으로 넘겨 정확 지목!)
+    else if (
+      diffSegIdx === 0 &&
+      !(detectedCulprit && detectedAction === 'mutated_cbs') &&
+      looksLikeDynamicMacroDiff(prevSnip, currSnip)
+    ) {
       causeCode = 'dynamic_macro';
       causeLabel = '시스템 프롬프트 내 동적 시간·날짜·랜덤 매크로 변동 의심';
     }
@@ -2906,9 +3727,12 @@
         ? `로어북 [${remName}] 항목이 #${diffSegIdx + 1} 위치에서 비활성화(제거)됨`
         : `#${diffSegIdx + 1} 위치의 로어북·메시지 블록${hint ? ` [${hint}]` : ''}이 비활성화되며 뒤가 밀림`;
     }
-    // 8) System 내부 변경 (로어북 삽입·제거 구분!)
+    // 8) System 내부 변경 (상시 CBS 로어북 내부 변동 · 일반 로어북 삽입·제거 구분!)
     else if (diffSegIdx === 0) {
-      if (detectedCulprit && detectedAction === 'removed') {
+      if (detectedCulprit && detectedAction === 'mutated_cbs') {
+        causeCode = 'lorebook_cbs_mutated';
+        causeLabel = `상시 로어북 [${detectedCulprit}] 내부 CBS 동적 내용이 변동됨`;
+      } else if (detectedCulprit && detectedAction === 'removed') {
         causeCode = 'removed_block';
         causeLabel = `시스템 프롬프트 내부에서 로어북 [${detectedCulprit}] 항목이 비활성화(제거)됨`;
       } else if (detectedCulprit) {
@@ -2924,11 +3748,16 @@
       causeCode = 'dynamic_memory';
       causeLabel = `${currS.label} 내부의 장기기억·동적 검색 블록이 매 턴 바뀜`;
     } else if (detectedCulprit) {
-      causeCode = detectedAction === 'removed' ? 'removed_block' : 'injected_before_cache';
-      causeLabel =
-        detectedAction === 'removed'
-          ? `${currS.label} 내부에서 로어북 [${detectedCulprit}] 항목이 비활성화(제거)됨`
-          : `${currS.label} 내부에 로어북 [${detectedCulprit}] 항목이 새로 반영됨`;
+      if (detectedAction === 'mutated_cbs') {
+        causeCode = 'lorebook_cbs_mutated';
+        causeLabel = `상시 로어북 [${detectedCulprit}] 내부 CBS 동적 내용이 변동됨`;
+      } else {
+        causeCode = detectedAction === 'removed' ? 'removed_block' : 'injected_before_cache';
+        causeLabel =
+          detectedAction === 'removed'
+            ? `${currS.label} 내부에서 로어북 [${detectedCulprit}] 항목이 비활성화(제거)됨`
+            : `${currS.label} 내부에 로어북 [${detectedCulprit}] 항목이 새로 반영됨`;
+      }
     } else if (looksLikeDynamicMacroDiff(prevSnip, currSnip)) {
       causeCode = 'dynamic_macro';
       causeLabel = `${currS.label} 내부의 동적 매크로·숫자 변동 의심`;
@@ -6810,7 +7639,10 @@
 
     entry.diff.culpritLorebook = name;
     entry.diff.culpritAction = action;
-    if (action === 'removed') {
+    if (action === 'mutated_cbs') {
+      entry.diff.causeCode = 'lorebook_cbs_mutated';
+      entry.diff.causeLabel = `상시 로어북 [${name}] 내부 CBS 동적 내용이 변동됨`;
+    } else if (action === 'removed') {
       entry.diff.causeCode = 'removed_block';
       entry.diff.causeLabel = `로어북 [${name}] 항목이 #${fd.segIndex + 1} 위치에서 비활성화(제거)됨`;
     } else {
@@ -7557,8 +8389,11 @@
       systemPromotionState: null,
       baselinePreChatHashes: null,
       postChatSystemHashes: [],
+      postSystemBaselined: false,
       frozenSystemBlocks: null,
       ltmFrozenSlots: {},
+      alwaysLoreTracker: {},
+      frozenAlwaysLore: {},
       preSysSlotTracker: [],
       sys0SuffixTracker: null,
       lastObservedTurnId: null,
@@ -7604,6 +8439,80 @@
         },
       ]);
     return Object.fromEntries(entries);
+  }
+
+  function normalizeAlwaysLoreTracker(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const validStates = new Set(['observed', 'tail_stripped', 'delta_frozen']);
+    const entries = Object.entries(raw)
+      .filter(
+        ([k, v]) =>
+          typeof k === 'string' &&
+          k &&
+          v &&
+          typeof v === 'object' &&
+          typeof v.baselineHash === 'string' &&
+          v.baselineHash
+      )
+      .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0))
+      .slice(0, MAX_ALWAYS_TRACKER_SLOTS)
+      .map(([k, v]) => [
+        safeSlice(k, 80),
+        {
+          state: validStates.has(v.state) ? v.state : 'observed',
+          baselineHash: safeSlice(String(v.baselineHash), 64),
+          lastHash: typeof v.lastHash === 'string' && v.lastHash ? safeSlice(v.lastHash, 64) : safeSlice(String(v.baselineHash), 64),
+          label: safeSlice(redactSensitiveText(String(v.label || '상시 로어북')), 40),
+          turnsSinceBaseline:
+            Number.isInteger(v.turnsSinceBaseline) && v.turnsSinceBaseline >= 0
+              ? Math.min(999, v.turnsSinceBaseline)
+              : 0,
+          estTokens:
+            Number.isFinite(Number(v.estTokens)) && Number(v.estTokens) >= 0
+              ? Math.min(100000, Math.round(Number(v.estTokens)))
+              : 0,
+          updatedAt: Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+        },
+      ]);
+    return Object.fromEntries(entries);
+  }
+
+  function normalizeFrozenAlwaysLore(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const sorted = Object.entries(raw)
+      .filter(
+        ([k, v]) =>
+          typeof k === 'string' &&
+          k &&
+          v &&
+          typeof v === 'object' &&
+          typeof v.baselineText === 'string' &&
+          v.baselineText.length > 0 &&
+          utf8ByteLength(v.baselineText) <= MAX_FROZEN_ALWAYS_SLOT_BYTES
+      )
+      .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0));
+    const kept = [];
+    let totalBytes = 0;
+    for (const [k, v] of sorted) {
+      if (kept.length >= MAX_FROZEN_ALWAYS_SLOTS) break;
+      const bLen = utf8ByteLength(v.baselineText);
+      if (totalBytes + bLen > MAX_FROZEN_ALWAYS_TOTAL_BYTES) continue;
+      totalBytes += bLen;
+      kept.push([
+        safeSlice(k, 80),
+        {
+          baselineText: String(v.baselineText),
+          baselineHash: fullHashWithLen(v.baselineText),
+          label: safeSlice(redactSensitiveText(String(v.label || '상시 로어북')), 40),
+          turnsSinceBaseline:
+            Number.isInteger(v.turnsSinceBaseline) && v.turnsSinceBaseline >= 0
+              ? Math.min(999, v.turnsSinceBaseline)
+              : 0,
+          updatedAt: Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+        },
+      ]);
+    }
+    return Object.fromEntries(kept);
   }
 
   function normalizePreSysSlotTracker(raw) {
@@ -7815,8 +8724,12 @@
       systemPromotionState,
       baselinePreChatHashes,
       postChatSystemHashes,
+      postSystemBaselined:
+        typeof raw.postSystemBaselined === 'boolean' ? raw.postSystemBaselined : postChatSystemHashes.length > 0,
       frozenSystemBlocks: frozenSystemBlocks && frozenSystemBlocks.length > 0 ? frozenSystemBlocks : null,
       ltmFrozenSlots: normalizeLtmFrozenSlots(raw.ltmFrozenSlots),
+      alwaysLoreTracker: normalizeAlwaysLoreTracker(raw.alwaysLoreTracker),
+      frozenAlwaysLore: normalizeFrozenAlwaysLore(raw.frozenAlwaysLore),
       preSysSlotTracker: normalizePreSysSlotTracker(raw.preSysSlotTracker),
       sys0SuffixTracker: normalizeSys0SuffixTracker(raw.sys0SuffixTracker),
       lastObservedTurnId: typeof raw.lastObservedTurnId === 'string' && raw.lastObservedTurnId ? raw.lastObservedTurnId : null,
@@ -7852,6 +8765,14 @@
     for (const [k, v] of Object.entries(s.staticTailCandidates || {})) {
       staticCandCopy[k] = { ...v };
     }
+    const alwaysTrackerCopy = {};
+    for (const [k, v] of Object.entries(s.alwaysLoreTracker || {})) {
+      alwaysTrackerCopy[k] = { ...v };
+    }
+    const frozenAlwaysCopy = {};
+    for (const [k, v] of Object.entries(s.frozenAlwaysLore || {})) {
+      frozenAlwaysCopy[k] = { ...v };
+    }
     return {
       updatedAt: s.updatedAt,
       loreLedger: s.loreLedger.map((e) => ({ ...e })),
@@ -7869,8 +8790,11 @@
         : null,
       baselinePreChatHashes: s.baselinePreChatHashes ? [...s.baselinePreChatHashes] : null,
       postChatSystemHashes: s.postChatSystemHashes.map((p) => ({ ...p })),
+      postSystemBaselined: Boolean(s.postSystemBaselined),
       frozenSystemBlocks: s.frozenSystemBlocks ? s.frozenSystemBlocks.map((b) => ({ ...b })) : null,
       ltmFrozenSlots: ltmSlotsCopy,
+      alwaysLoreTracker: alwaysTrackerCopy,
+      frozenAlwaysLore: frozenAlwaysCopy,
       preSysSlotTracker: s.preSysSlotTracker.map((p) => ({ ...p })),
       sys0SuffixTracker: s.sys0SuffixTracker ? { ...s.sys0SuffixTracker } : null,
       lastObservedTurnId: s.lastObservedTurnId,
@@ -7933,11 +8857,29 @@
     const measure = () => utf8ByteLength(JSON.stringify(Object.fromEntries(ordered)));
     if (measure() <= capBytes) return Object.fromEntries(ordered);
 
-    // 0단계: 오래된 방의 대형 ltmFrozenSlots · sys0 prevText · staticTailCandidates 우선 정리 (캐시 TTL 상 재기준선 무해)
+    // Step 0: 다른 방의 frozenAlwaysLore / 초대형 frozenSystemBlocks(> 20 KB) 먼저 정리 후,
+    // 현재 방(index 0)의 초대형 frozenSystemBlocks(> 20 KB) · frozenAlwaysLore를 타 채팅·원장 삭제보다 최우선 정리!
     for (let i = ordered.length - 1; i >= 1 && measure() > capBytes; i--) {
+      ordered[i][1].frozenAlwaysLore = {};
+      if (Array.isArray(ordered[i][1].frozenSystemBlocks) && ordered[i][1].frozenSystemBlocks.length > 0) {
+        if (utf8ByteLength(JSON.stringify(ordered[i][1].frozenSystemBlocks)) > 20000) {
+          ordered[i][1].frozenSystemBlocks = null;
+        }
+      }
       ordered[i][1].ltmFrozenSlots = {};
       ordered[i][1].staticTailCandidates = {};
       if (ordered[i][1].sys0SuffixTracker) ordered[i][1].sys0SuffixTracker.prevText = null;
+    }
+    if (ordered.length >= 1 && measure() > capBytes && Array.isArray(ordered[0][1].frozenSystemBlocks)) {
+      if (utf8ByteLength(JSON.stringify(ordered[0][1].frozenSystemBlocks)) > 20000) {
+        ordered[0][1].frozenSystemBlocks = null;
+      }
+    }
+    if (ordered.length >= 1 && measure() > capBytes) {
+      ordered[0][1].frozenAlwaysLore = {};
+    }
+    if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].frozenSystemBlocks) {
+      ordered[0][1].frozenSystemBlocks = null;
     }
     if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].sys0SuffixTracker) {
       ordered[0][1].sys0SuffixTracker.prevText = null;
@@ -7983,6 +8925,13 @@
 
   function getAssistFixRecommendation(causeCode) {
     switch (String(causeCode || '')) {
+      case 'lorebook_cbs_mutated':
+        return {
+          moduleKey: 'lorebookAnchor',
+          moduleName: '턴-앵커 · 상시 동적 CBS 로어북 보정 (M1)',
+          experimental: false,
+          desc: '상시 로어북 내부의 CBS 변수 변동 구간을 크기에 따라 꼬리 분리 또는 스냅샷 델타로 자동 고정해 앞쪽 프리픽스 깨짐을 차단합니다.',
+        };
       case 'injected_before_cache':
       case 'removed_block':
         return {
@@ -8473,19 +9422,18 @@
       const { start, end } = merged[i];
       const before = out.slice(0, start);
       const after = out.slice(end);
-      const bTrim = before.replace(/(?:\r\n|\r|\n)+$/, '');
-      const aTrim = after.replace(/^(?:\r\n|\r|\n)+/, '');
+      // 줄바꿈과 함께 존재하는 들여쓰기 공백 전용 줄([ \t]*(?:\r\n|\r|\n))까지 일관되게 정리
+      const bTrim = before.replace(/(?:(?:\r\n|\r|\n)[ \t]*)+$/, '');
+      const aTrim = after.replace(/^(?:[ \t]*(?:\r\n|\r|\n))+/, '');
       const bNl = countLineBreaks(before.slice(bTrim.length));
       const aNl = countLineBreaks(after.slice(0, after.length - aTrim.length));
       if (!bTrim.trim()) {
         out = aTrim;
       } else if (!aTrim.trim()) {
         out = bTrim;
-      } else if (bNl > 0 && aNl > 0) {
-        // RisuAI 로어북 내부(\n)와 인접 섹션(\n\n) 경계 보존: max(bNl, aNl)를 2줄로 캡
-        out = bTrim + eol.repeat(Math.min(2, Math.max(bNl, aNl))) + aTrim;
       } else if (bNl > 0 || aNl > 0) {
-        out = bTrim + eol.repeat(Math.min(2, Math.max(bNl, aNl))) + aTrim;
+        // RisuAI 로어북 내부(\n)·인접 섹션(\n\n)·3줄 개행(\n\n\n) 경계 보존 (최대 3줄 캡)
+        out = bTrim + eol.repeat(Math.min(3, Math.max(bNl, aNl))) + aTrim;
       } else {
         out = bTrim + aTrim;
       }
@@ -9448,53 +10396,346 @@
     };
   }
 
-  function stripLoreDecorators(content) {
-    const lines = String(content || '')
-      .replace(/\r\n?/g, '\n')
-      .split('\n');
-    let i = 0;
-    while (i < lines.length && lines[i].trim().startsWith('@@')) i++;
-    return lines.slice(i).join('\n').trim();
+  function splitTextToIndexedNonEmptyLines(text) {
+    const s = String(text || '');
+    const lines = [];
+    let pos = 0;
+    const len = s.length;
+    while (pos < len) {
+      let nl = s.indexOf('\n', pos);
+      let rawEnd = nl >= 0 ? nl : len;
+      let lineStr = s.slice(pos, rawEnd);
+      if (lineStr.endsWith('\r')) {
+        lineStr = lineStr.slice(0, -1);
+        rawEnd--;
+      }
+      const trimmed = lineStr.trim();
+      if (trimmed.length > 0) {
+        lines.push({ rawStart: pos, rawEnd, trimmed });
+      }
+      if (nl < 0) break;
+      pos = nl + 1;
+    }
+    return lines;
   }
 
-  function hasAlwaysActivateLoreDecorator(content) {
-    const lines = String(content || '')
-      .replace(/\r\n?/g, '\n')
-      .split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const t = lines[i].trim();
-      if (!t.startsWith('@@')) break;
-      if (/^@@activate(?:\s|$)/i.test(t)) return true;
+  function findLineSequenceSpanInText(text, targetLines, occupiedSpans) {
+    if (!text || !Array.isArray(targetLines) || targetLines.length === 0) return null;
+    if (targetLines.length === 1 && targetLines[0].replace(/\s+/g, '').length < 16) return null;
+    const docLines = splitTextToIndexedNonEmptyLines(text);
+    if (docLines.length < targetLines.length) return null;
+    const isOccupied = (start, end) =>
+      Array.isArray(occupiedSpans) && occupiedSpans.some((sp) => start < sp.end && end > sp.start);
+
+    const tLen = targetLines.length;
+    const firstTarget = targetLines[0];
+    for (let i = 0; i <= docLines.length - tLen; i++) {
+      if (docLines[i].trimmed !== firstTarget) continue;
+      let ok = true;
+      for (let k = 1; k < tLen; k++) {
+        if (docLines[i + k].trimmed !== targetLines[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        const start = docLines[i].rawStart;
+        const end = docLines[i + tLen - 1].rawEnd;
+        if (!isOccupied(start, end)) {
+          return { start, end, text: text.slice(start, end) };
+        }
+      }
+    }
+    return null;
+  }
+
+  function matchAstLinePattern(trimmedLine, pat) {
+    if (!trimmedLine || !pat) return false;
+    if (pat.kind === 'exact') return trimmedLine === pat.text;
+    if (pat.kind === 'parts' && Array.isArray(pat.parts) && pat.parts.length > 0) {
+      let cur = 0;
+      for (const p of pat.parts) {
+        const idx = trimmedLine.indexOf(p, cur);
+        if (idx < 0) return false;
+        cur = idx + p.length;
+      }
+      return true;
     }
     return false;
   }
 
-  function hasDontActivateLoreDecorator(content) {
-    const lines = String(content || '')
-      .replace(/\r\n?/g, '\n')
-      .split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      const t = lines[i].trim();
-      if (!t.startsWith('@@')) break;
-      if (/^@@dont_activate(?:\s|$)/i.test(t)) return true;
+  function extractAstLinePatternsFromNodes(nodes, opts) {
+    // Converts an AST node list into linear line patterns:
+    // - mandatory: lines outside any nested conditional block (or top-level of this branch)
+    // - all: all possible lines including nested conditional branches (for safe extension/skipping)
+    const mandatory = [];
+    const all = [];
+    const prefixOpt = [];
+    const suffixOpt = [];
+    let seenMandatory = false;
+    let curLineParts = [];
+    let curLineHasDynamic = false;
+
+    const flushLine = (targetMandatory) => {
+      if (curLineParts.length === 0) {
+        curLineHasDynamic = false;
+        return;
+      }
+      const joined = curLineParts.join('');
+      const trimmed = joined.trim();
+      if (trimmed.length > 0) {
+        let pat = null;
+        if (!curLineHasDynamic) {
+          pat = { kind: 'exact', text: trimmed, len: trimmed.replace(/\s+/g, '').length };
+        } else {
+          const parts = curLineParts.map((p) => p.trim()).filter((p) => p.length > 0);
+          const staticLen = parts.reduce((acc, p) => acc + p.replace(/\s+/g, '').length, 0);
+          if (parts.length > 0 && staticLen >= 6) {
+            pat = { kind: 'parts', parts, len: staticLen };
+          }
+        }
+        if (pat) {
+          all.push(pat);
+          if (targetMandatory) {
+            mandatory.push(pat);
+            seenMandatory = true;
+            // F1: 이후 필수 줄이 플러시되면 중간 조건 블록 줄이 suffixOpt에 남지 않도록 초기화!
+            suffixOpt.length = 0;
+          }
+        }
+      }
+      curLineParts = [];
+      curLineHasDynamic = false;
+    };
+
+    const collectBranchAllLines = (bNodes, outArr, depth) => {
+      if (depth > 8 || !Array.isArray(bNodes)) return;
+      let partsBuf = [];
+      let dyn = false;
+      const flushB = () => {
+        if (partsBuf.length === 0) {
+          dyn = false;
+          return;
+        }
+        const joined = partsBuf.join('').trim();
+        if (joined.length > 0) {
+          if (!dyn) {
+            outArr.push({ kind: 'exact', text: joined, len: joined.replace(/\s+/g, '').length });
+          } else {
+            const pts = partsBuf.map((p) => p.trim()).filter((p) => p.length > 0);
+            const sLen = pts.reduce((acc, p) => acc + p.replace(/\s+/g, '').length, 0);
+            if (pts.length > 0 && sLen >= 6) {
+              outArr.push({ kind: 'parts', parts: pts, len: sLen });
+            }
+          }
+        }
+        partsBuf = [];
+        dyn = false;
+      };
+      for (const n of bNodes) {
+        if (n.type === 'text') {
+          const segs = n.value.replace(/\r\n?/g, '\n').split('\n');
+          for (let s = 0; s < segs.length; s++) {
+            if (segs[s].length > 0) partsBuf.push(segs[s]);
+            if (s < segs.length - 1) flushB();
+          }
+        } else if (n.type === 'macro') {
+          dyn = true;
+        } else if (n.type === 'block') {
+          const hasMultiLineBranch = n.branches.some((br) =>
+            br.some((cn) => (cn.type === 'text' && cn.value.includes('\n')) || cn.type === 'block')
+          );
+          if (hasMultiLineBranch) {
+            flushB();
+            for (const br of n.branches) collectBranchAllLines(br, outArr, depth + 1);
+          } else {
+            dyn = true;
+          }
+        }
+      }
+      flushB();
+    };
+
+    const nodeList = Array.isArray(nodes) ? nodes : [];
+    for (let ni = 0; ni < nodeList.length; ni++) {
+      const n = nodeList[ni];
+      if (n.type === 'text') {
+        const segs = n.value.replace(/\r\n?/g, '\n').split('\n');
+        for (let s = 0; s < segs.length; s++) {
+          if (segs[s].length > 0) curLineParts.push(segs[s]);
+          if (s < segs.length - 1) flushLine(true);
+        }
+      } else if (n.type === 'macro') {
+        curLineHasDynamic = true;
+      } else if (n.type === 'block') {
+        const hasMultiLineBranch = n.branches.some((br) =>
+          br.some((cn) => (cn.type === 'text' && cn.value.includes('\n')) || cn.type === 'block')
+        );
+        const isAtLineStart = curLineParts.length === 0;
+        const nextNode = nodeList[ni + 1] || null;
+        // F6+L1: col 0의 단일 줄 조건 블록이라도 같은 줄 텍스트(후행 수평 공백만 있는 개행 제외)/매크로/단일줄 블록이 바로 이어지면 인라인으로 처리!
+        const nextContinuesSameLine = Boolean(
+          nextNode &&
+            ((nextNode.type === 'text' && !/^[ \t]*(?:\r\n|\r|\n|$)/.test(nextNode.value)) ||
+              nextNode.type === 'macro' ||
+              (nextNode.type === 'block' &&
+                !nextNode.branches.some((br) =>
+                  br.some((cn) => (cn.type === 'text' && cn.value.includes('\n')) || cn.type === 'block')
+                )))
+        );
+        if (!hasMultiLineBranch && (!isAtLineStart || nextContinuesSameLine)) {
+          // Inline conditional inside a line (e.g. "{{#if ...}}[TAG] {{/if}}Line..." or "{{#if ...}}Field A, {{/if}}Field B...")
+          curLineHasDynamic = true;
+        } else {
+          if (!isAtLineStart) flushLine(true);
+          const brLines = [];
+          for (const br of n.branches) {
+            collectBranchAllLines(br, brLines, 0);
+          }
+          for (const p of brLines) {
+            all.push(p);
+            if (!seenMandatory) prefixOpt.push(p);
+            else suffixOpt.push(p);
+          }
+        }
+      }
     }
-    return false;
+    flushLine(true);
+
+    return { mandatory, all, prefixOpt, suffixOpt };
+  }
+
+  function buildCbsAstBranchCandidates(nodes, depth) {
+    if (depth > 4 || !Array.isArray(nodes) || nodes.length === 0) return [];
+    const candidates = [];
+    for (const n of nodes) {
+      if (n.type !== 'block') continue;
+      for (const br of n.branches) {
+        const info = extractAstLinePatternsFromNodes(br);
+        const mandLen = info.mandatory.reduce((acc, p) => acc + p.len, 0);
+        if (info.mandatory.length > 0 && mandLen >= 16) {
+          candidates.push(info);
+        } else {
+          const nested = buildCbsAstBranchCandidates(br, depth + 1);
+          for (const nc of nested) candidates.push(nc);
+        }
+      }
+    }
+    return candidates;
+  }
+
+  function findAstAnchoredLinesInDoc(docLines, spec, text, maxSpan, occupiedSpans) {
+    const mandatory = spec.mandatory;
+    if (!Array.isArray(mandatory) || mandatory.length === 0) return null;
+    const isOccupied = (start, end) =>
+      Array.isArray(occupiedSpans) && occupiedSpans.some((sp) => start < sp.end && end > sp.start);
+    const matchesAnyPattern = (lineTrim, patterns) => patterns.some((p) => matchAstLinePattern(lineTrim, p));
+
+    // Anchor search: find first mandatory line, then match remaining mandatory lines in order
+    const firstPat = mandatory[0];
+    for (let i = 0; i < docLines.length; i++) {
+      if (!matchAstLinePattern(docLines[i].trimmed, firstPat)) continue;
+      let curIdx = i;
+      let ok = true;
+      for (let m = 1; m < mandatory.length; m++) {
+        const target = mandatory[m];
+        let foundIdx = -1;
+        for (let k = curIdx + 1; k < docLines.length; k++) {
+          if (docLines[k].rawEnd - docLines[i].rawStart > maxSpan) break;
+          if (matchAstLinePattern(docLines[k].trimmed, target)) {
+            foundIdx = k;
+            break;
+          }
+          // Between mandatory lines, allow only lines that belong to this lorebook's known conditional branches
+          if (!matchesAnyPattern(docLines[k].trimmed, spec.all)) {
+            break;
+          }
+        }
+        if (foundIdx < 0) {
+          ok = false;
+          break;
+        }
+        curIdx = foundIdx;
+      }
+      if (!ok) continue;
+
+      let startIdx = i;
+      if (spec.prefixOpt && spec.prefixOpt.length > 0) {
+        while (
+          startIdx > 0 &&
+          docLines[curIdx].rawEnd - docLines[startIdx - 1].rawStart <= maxSpan &&
+          matchesAnyPattern(docLines[startIdx - 1].trimmed, spec.prefixOpt)
+        ) {
+          startIdx--;
+        }
+      }
+
+      let endIdx = curIdx;
+      // F1: anchored 모드에서는 마지막 필수 줄 뒤에 명시된 suffixOpt만 허용 (spec.all 폴백 제거로 인접 섹션 오삭제 차단)
+      const tailPatterns = Array.isArray(spec.suffixOpt) && spec.suffixOpt.length > 0 ? spec.suffixOpt : null;
+      if (tailPatterns) {
+        while (
+          endIdx + 1 < docLines.length &&
+          docLines[endIdx + 1].rawEnd - docLines[startIdx].rawStart <= maxSpan &&
+          matchesAnyPattern(docLines[endIdx + 1].trimmed, tailPatterns)
+        ) {
+          endIdx++;
+        }
+      }
+
+      const start = docLines[startIdx].rawStart;
+      const end = docLines[endIdx].rawEnd;
+      if (end - start <= maxSpan && !isOccupied(start, end)) {
+        return { start, end, startIdx, endIdx, text: text.slice(start, end) };
+      }
+    }
+    return null;
   }
 
   function buildLoreMatcher(lb, charName, userName, opts) {
     if (!lb || lb.mode === 'folder' || lb.enabled === false) return null;
     if (typeof lb.content !== 'string') return null;
     if (hasDontActivateLoreDecorator(lb.content)) return null;
-    const isAlways = lb.alwaysActive === true || lb.mode === 'constant' || hasAlwaysActivateLoreDecorator(lb.content);
+    const isAlways = isAlwaysActiveLorebook(lb);
+    const keyStr = getLoreKeyString(lb);
     if (opts?.onlyAlwaysActive) {
       if (!isAlways) return null;
     } else {
       if (isAlways) return null;
-      if (typeof lb.key === 'string' && !lb.key.trim()) return null;
+      const emptyKeyAllowed = lb.mode === 'child' || hasAdditionalKeysLoreDecorator(lb.content);
+      if (typeof lb.key === 'string' && !lb.key.trim() && !emptyKeyAllowed) return null;
     }
     let body = stripLoreDecorators(lb.content);
     if (!body) return null;
-    // CBS 주석 제거
+
+    const label = safeSlice(String(lb.comment || keyStr || '동적 로어북').trim(), 40) || '동적 로어북';
+    const key = buildLoreEntryStableKey(lb, opts?.duplicateIdSet);
+
+    // 1순위: 안전 청크 평가본 (evaluated_exact, standaloneOnly: false, 공백허용 라인 시퀀스 폴백)
+    const evalMap = opts?.evaluatedMap instanceof Map ? opts.evaluatedMap : null;
+    if (evalMap && evalMap.has(key)) {
+      const evalBody = String(evalMap.get(key) || '').replace(/\r\n?/g, '\n').trim();
+      if (!evalBody) return null;
+      if (!evalBody.includes('{{')) {
+        if (evalBody.replace(/\s+/g, '').length < 16) return null;
+        const lines = evalBody
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
+        return {
+          kind: 'evaluated_exact',
+          key,
+          label,
+          literal: evalBody,
+          lines,
+          standaloneOnly: false,
+          weight: evalBody.length,
+          isAlways,
+        };
+      }
+    }
+
+    // CBS 주석 제거 및 char/user 로컬 치환
     body = body.replace(/\{\{\/\/[\s\S]*?\}\}/g, '').trim();
     if (!body) return null;
     if (charName) {
@@ -9504,9 +10745,7 @@
       body = body.replace(/\{\{user\}\}|<user>/gi, () => userName);
     }
 
-    const label = safeSlice(String(lb.comment || lb.key || '동적 로어북').trim(), 40) || '동적 로어북';
-    const key = lb.id ? `lb:id:${lb.id}` : `lb:${fnv1aHex(`${label}|${lb.key || ''}|${stripLoreDecorators(lb.content).slice(0, 120)}`)}`;
-
+    // 2순위: 순수 정적 텍스트 (exact)
     if (!body.includes('{{')) {
       const lit = body.trim();
       if (lit.replace(/\s+/g, '').length < 16) return null;
@@ -9517,10 +10756,54 @@
         literal: lit,
         standaloneOnly: false,
         weight: lit.length,
+        isAlways,
       };
     }
 
-    // CBS 동적 매크로가 남은 로어북: 앞/뒤가 CBS 매크로로 시작·종료하면 인라인 부분 절단 시 고아 텍스트가 남으므로 단독 메시지에서만 추출 허용
+    // 3순위 (1B): 정적 균형 CBS AST 폴백 (조건 블록 {{#if_pure}}/{{#when}} 등 포함 시 병합 system[0] 추출 지원;
+    // 조건 블록 없는 단순 치환 매크로로 시작/끝나는 문장은 기존 parts standaloneOnly 고아 방지 가드로 위임!)
+    const ast = parseCbsToAst(body);
+    const hasBlockNode = ast.nodes.some((n) => n.type === 'block');
+    if (ast.balanced && ast.nodes.length > 0 && hasBlockNode) {
+      const topSpec = extractAstLinePatternsFromNodes(ast.nodes);
+      const mandLen = topSpec.mandatory.reduce((acc, p) => acc + p.len, 0);
+      const maxSpan = Math.max(body.length * 3, 2400);
+      if (topSpec.mandatory.length > 0 && mandLen >= 16) {
+        return {
+          kind: 'cbs_ast',
+          astMode: 'anchored',
+          key,
+          label,
+          spec: topSpec,
+          allPatterns: topSpec.all,
+          standaloneOnly: false,
+          maxSpan,
+          weight: mandLen,
+          isAlways,
+        };
+      }
+      const branches = buildCbsAstBranchCandidates(ast.nodes, 0);
+      if (branches.length > 0) {
+        const bestWeight = branches.reduce(
+          (mx, b) => Math.max(mx, b.mandatory.reduce((a, p) => a + p.len, 0)),
+          0
+        );
+        return {
+          kind: 'cbs_ast',
+          astMode: 'branches',
+          key,
+          label,
+          branches,
+          allPatterns: topSpec.all,
+          standaloneOnly: false,
+          maxSpan,
+          weight: bestWeight,
+          isAlways,
+        };
+      }
+    }
+
+    // 불균형 CBS 안전 폴백: 기존 parts + standaloneOnly 가드 유지
     const startsWithCbs = /^\{\{[^{}]{1,120}\}\}/.test(body);
     const endsWithCbs = /\{\{[^{}]{1,120}\}\}$/.test(body);
     const standaloneOnly = startsWithCbs || endsWithCbs;
@@ -9543,6 +10826,7 @@
       standaloneOnly,
       maxSpan: Math.max(body.length * 3, 2400),
       weight: staticLen,
+      isAlways,
     };
   }
 
@@ -9551,6 +10835,25 @@
     if (!s || !matcher) return null;
     const isOccupied = (start, end) =>
       Array.isArray(occupiedSpans) && occupiedSpans.some((sp) => start < sp.end && end > sp.start);
+
+    if (matcher.kind === 'evaluated_exact') {
+      let from = 0;
+      while (from < s.length) {
+        const idx = s.indexOf(matcher.literal, from);
+        if (idx < 0) break;
+        const end = idx + matcher.literal.length;
+        if (!isOccupied(idx, end)) {
+          return { start: idx, end, text: s.slice(idx, end) };
+        }
+        from = end;
+      }
+      // LF·공백허용 라인 시퀀스 폴백
+      if (Array.isArray(matcher.lines) && matcher.lines.length > 0) {
+        const lineHit = findLineSequenceSpanInText(s, matcher.lines, occupiedSpans);
+        if (lineHit) return lineHit;
+      }
+      return null;
+    }
 
     if (matcher.kind === 'exact') {
       let from = 0;
@@ -9562,6 +10865,50 @@
           return { start: idx, end, text: s.slice(idx, end) };
         }
         from = end;
+      }
+      return null;
+    }
+
+    if (matcher.kind === 'cbs_ast') {
+      const docLines = splitTextToIndexedNonEmptyLines(s);
+      if (docLines.length === 0) return null;
+      if (matcher.astMode === 'anchored' && matcher.spec) {
+        const hit = findAstAnchoredLinesInDoc(docLines, matcher.spec, s, matcher.maxSpan, occupiedSpans);
+        if (hit) return { start: hit.start, end: hit.end, text: hit.text };
+        return null;
+      }
+      if (matcher.astMode === 'branches' && Array.isArray(matcher.branches)) {
+        const isSafeBranchExtendLine = (lineTrim) => {
+          if (!lineTrim) return false;
+          const compact = lineTrim.replace(/\s+/g, '');
+          if (compact.length < 12) return false;
+          if (/^[-=*_~#|•·.+:;/\\]+$/.test(compact)) return false;
+          return true;
+        };
+        const safeExtendPats = Array.isArray(matcher.allPatterns)
+          ? matcher.allPatterns.filter((p) => p && p.len >= 12)
+          : [];
+        for (const brSpec of matcher.branches) {
+          const hit = findAstAnchoredLinesInDoc(docLines, brSpec, s, matcher.maxSpan, occupiedSpans);
+          if (!hit) continue;
+          let endIdx = hit.endIdx;
+          if (safeExtendPats.length > 0) {
+            while (
+              endIdx + 1 < docLines.length &&
+              docLines[endIdx + 1].rawEnd - docLines[hit.startIdx].rawStart <= matcher.maxSpan &&
+              isSafeBranchExtendLine(docLines[endIdx + 1].trimmed) &&
+              safeExtendPats.some((p) => matchAstLinePattern(docLines[endIdx + 1].trimmed, p))
+            ) {
+              endIdx++;
+            }
+          }
+          const start = docLines[hit.startIdx].rawStart;
+          const end = docLines[endIdx].rawEnd;
+          if (!isOccupied(start, end)) {
+            return { start, end, text: s.slice(start, end) };
+          }
+        }
+        return null;
       }
       return null;
     }
@@ -10346,29 +11693,69 @@
     return body.trim();
   }
 
-  function buildLoreMatchersList(lorebookEntries, charName, userName) {
+  function buildLoreMatchersList(lorebookEntries, charName, userName, opts) {
     const matchers = [];
+    const evaluatedMap = opts?.evaluatedMap instanceof Map ? opts.evaluatedMap : null;
+    const dupIds = collectDuplicateLoreIds(lorebookEntries);
     if (Array.isArray(lorebookEntries)) {
       const alwaysBodies = [];
       const alwaysMatchers = [];
       for (const lb of lorebookEntries) {
         if (!lb || lb.mode === 'folder' || lb.enabled === false || typeof lb.content !== 'string') continue;
         if (hasDontActivateLoreDecorator(lb.content)) continue;
-        const isAlways = lb.alwaysActive === true || lb.mode === 'constant' || hasAlwaysActivateLoreDecorator(lb.content);
-        if (!isAlways) continue;
+        if (!isAlwaysActiveLorebook(lb)) continue;
+        const lbKey = buildLoreEntryStableKey(lb, dupIds);
+        if (evaluatedMap && evaluatedMap.has(lbKey)) {
+          const evalBody = String(evaluatedMap.get(lbKey) || '').replace(/\r\n?/g, '\n').trim();
+          if (evalBody && evalBody.replace(/\s+/g, '').length >= 16) {
+            alwaysBodies.push(evalBody);
+          }
+        }
         const body = normalizeLoreBodyForOverlap(lb, charName, userName);
         if (body && body.replace(/\s+/g, '').length >= 16) alwaysBodies.push(body);
-        const am = buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true });
+        const am = buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true, evaluatedMap, duplicateIdSet: dupIds });
         if (am) alwaysMatchers.push(am);
       }
 
+      const collectMatcherPatternLines = (matcher) => {
+        if (!matcher) return [];
+        if (matcher.kind === 'cbs_ast') {
+          const pats =
+            matcher.astMode === 'anchored' && matcher.spec?.mandatory
+              ? matcher.spec.mandatory
+              : matcher.astMode === 'branches' && Array.isArray(matcher.branches) && matcher.branches[0]?.mandatory
+                ? matcher.branches[0].mandatory
+                : [];
+          return pats
+            .map((p) => (p.kind === 'exact' ? p.text : Array.isArray(p.parts) ? p.parts.join(' ') : ''))
+            .filter((s) => s.replace(/\s+/g, '').length >= 8);
+        }
+        if (matcher.kind === 'parts' && Array.isArray(matcher.parts)) {
+          return matcher.parts.filter((s) => s.replace(/\s+/g, '').length >= 8);
+        }
+        return [];
+      };
+
+      const matcherCoversLine = (am, line) => {
+        if (!am || !line) return false;
+        if (am.kind === 'exact' || am.kind === 'evaluated_exact') return am.literal.includes(line);
+        if (am.kind === 'parts' && Array.isArray(am.parts)) return am.parts.some((ap) => ap.includes(line) || line.includes(ap));
+        if (am.kind === 'cbs_ast' && Array.isArray(am.allPatterns)) {
+          return am.allPatterns.some((pat) => matchAstLinePattern(line, pat));
+        }
+        return false;
+      };
+
       const overlapsActiveAlways = (m) => {
-        if (m.kind === 'exact') {
+        if (m.kind === 'exact' || m.kind === 'evaluated_exact') {
           if (alwaysBodies.some((b) => b.includes(m.literal) || m.literal.includes(b))) return true;
           if (
-            alwaysMatchers.some(
-              (am) => am.kind === 'parts' && Boolean(findLoreSpanInText(m.literal, am, [], { isStandalone: true }))
-            )
+            alwaysMatchers.some((am) => {
+              if (am.kind === 'exact' || am.kind === 'evaluated_exact') {
+                return am.literal.includes(m.literal) || m.literal.includes(am.literal);
+              }
+              return Boolean(findLoreSpanInText(m.literal, am, [], { isStandalone: true }));
+            })
           ) {
             return true;
           }
@@ -10376,9 +11763,25 @@
         }
         if (alwaysBodies.some((b) => Boolean(findLoreSpanInText(b, m, [], { isStandalone: true })))) return true;
         if (
+          m.kind === 'parts' &&
           alwaysMatchers.some(
             (am) => am.kind === 'parts' && m.parts.every((mp) => am.parts.some((ap) => ap.includes(mp)))
           )
+        ) {
+          return true;
+        }
+        if (
+          m.kind === 'cbs_ast' &&
+          alwaysMatchers.some((am) => {
+            if (am.kind === 'exact' || am.kind === 'evaluated_exact') {
+              return Boolean(findLoreSpanInText(am.literal, m, [], { isStandalone: true }));
+            }
+            if (am.kind === 'cbs_ast' || am.kind === 'parts') {
+              const mLines = collectMatcherPatternLines(m);
+              if (mLines.length > 0 && mLines.every((ml) => matcherCoversLine(am, ml))) return true;
+            }
+            return false;
+          })
         ) {
           return true;
         }
@@ -10386,7 +11789,7 @@
       };
 
       for (const lb of lorebookEntries) {
-        const m = buildLoreMatcher(lb, charName, userName);
+        const m = buildLoreMatcher(lb, charName, userName, { evaluatedMap, duplicateIdSet: dupIds });
         if (m && !overlapsActiveAlways(m)) matchers.push(m);
       }
       matchers.sort((a, b) => b.weight - a.weight);
@@ -10609,6 +12012,9 @@
         .map((p) => (typeof p === 'string' ? p : p.hash))
         .filter(Boolean)
     );
+    const prevStaticBaselineCount = prevPostList.filter((p) => p && (typeof p === 'string' || !p.isDynamic)).length;
+    const hadPriorTurn = Boolean(opts?.hadPriorTurn || state.lastObservedTurnId);
+    const hasPostSystemBaseline = Boolean(state.postSystemBaselined || prevPostList.length > 0);
     const currPostSystemHashes = [];
     let postSysOrdinal = 0;
     const standaloneKindCounts = new Map();
@@ -10616,7 +12022,6 @@
 
     const survivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
     const currentTurnId = survivingChats.length > 0 ? survivingChats[survivingChats.length - 1].anchorId : null;
-    const isNewDistinctTurn = Boolean(currentTurnId && state.lastObservedTurnId && currentTurnId !== state.lastObservedTurnId);
 
     for (let i = 0; i < struct.items.length; i++) {
       const it = struct.items[i];
@@ -11073,7 +12478,9 @@
             ? Math.max(0, Math.floor(prevMeta.stableStreak))
             : 0;
         const mutatedFromPrev = Boolean(prevHash && prevHash !== h);
+        const newlyAppearedBeyondBaseline = hasPostSystemBaseline && hadPriorTurn && postSysOrdinal >= prevStaticBaselineCount;
         // 이전 턴의 정적 post system 해시와 바이트 동일하면 순서가 밀려도 납치 금지;
+        // Turn 2+에서 Turn-1 정적 베이스라인 개수를 넘어 새로 출현한 post system(@@depth 0 {{roll::500}} 등)은 즉시 꼬리 이관!
         // 1회 편집 후 1턴 유지(리롤 비플래핑) -> 연속 2턴 동일 해시 안정화 시 정적 system으로 자동 복귀!
         let isDynamicNow = false;
         let nextStableStreak = 0;
@@ -11094,15 +12501,15 @@
             nextStableStreak = 0;
           }
         } else {
-          isDynamicNow = mutatedFromPrev;
+          isDynamicNow = mutatedFromPrev || newlyAppearedBeyondBaseline;
           nextStableStreak = 0;
         }
         currPostSystemHashes.push({ hash: h, isDynamic: isDynamicNow, stableStreak: nextStableStreak });
         postSysOrdinal++;
         if (isDynamicNow && body) {
           dynamicTailItems.push({
-            kind: 'post_note',
-            label: '동적 후위 지시',
+            kind: newlyAppearedBeyondBaseline ? 'depth' : 'post_note',
+            label: newlyAppearedBeyondBaseline ? '동적 후위 시스템 (신규 출현)' : '동적 후위 지시',
             text: body,
           });
           propagateCachePointBackward(struct, it);
@@ -11150,254 +12557,8 @@
       }
     }
 
-    // 2B-auto) 미등록·커스텀 LTM 플러그인 제로설정 자동 감지 (config.autoDetectUnknownLtm ON 시)
-    if (config.autoDetectUnknownLtm !== false && struct.items.length >= 2) {
-      // (a) system[0] 맨 끝에 빈 줄(\n\n) 경계로 매 턴 덧붙여지는 동적 LTM 접미사 감지
-      const sys0 = struct.items[0];
-      if (
-        sys0 &&
-        !sys0.removed &&
-        !sys0.ltmManaged &&
-        !sys0HadExplicitLtm &&
-        sys0.region === 'pre' &&
-        sys0.role === 'system' &&
-        typeof sys0.msg.content === 'string' &&
-        !sys0.hasMultimodals &&
-        !isCachePinnedStaticText(sys0.msg.content) &&
-        !hasAc2PdfTransportMarker(sys0.msg.content)
-      ) {
-        const curr0 = sys0.msg.content;
-        const tr = state.sys0SuffixTracker;
-        const SYS0_TAIL_WIN = 16000;
-        const makeSeedTracker = (txt) => {
-          if (txt.length <= 40000) {
-            return { prefixLen: 0, prefixHash: '', prevSuffixHash: '', confirmCount: 0, tailBaseLen: 0, tailBaseHash: '', prevText: txt };
-          }
-          const baseLen = txt.length - SYS0_TAIL_WIN;
-          return {
-            prefixLen: 0,
-            prefixHash: '',
-            prevSuffixHash: '',
-            confirmCount: 0,
-            tailBaseLen: baseLen,
-            tailBaseHash: fullHashWithLen(txt.slice(0, baseLen)),
-            prevText: txt.slice(baseLen),
-          };
-        };
-        const matchesAnyKnownLore = (txt) => {
-          if (!txt || loreMatchers.length === 0) return false;
-          const norm = txt.replace(/\r\n?/g, '\n');
-          return loreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })));
-        };
-        if (tr && tr.confirmCount >= 2 && tr.prefixLen >= 200 && tr.prefixHash) {
-          if (curr0.length >= tr.prefixLen && fullHashWithLen(curr0.slice(0, tr.prefixLen)) === tr.prefixHash) {
-            const suffixRaw = curr0.slice(tr.prefixLen).trim();
-            if (
-              suffixRaw.length >= 24 &&
-              !isLikelySystemDirectiveParagraph(suffixRaw) &&
-              !isCachePinnedStaticText(suffixRaw) &&
-              !hasAc2PdfTransportMarker(suffixRaw) &&
-              !matchesAnyKnownLore(suffixRaw)
-            ) {
-              const cleanPrefix = curr0.slice(0, tr.prefixLen).replace(/(?:\r\n|\r|\n)+$/, '');
-              sys0.msg.content = cleanPrefix;
-              sys0.contentStr = cleanPrefix;
-              tr.prevSuffixHash = fullHashWithLen(suffixRaw);
-              dynamicTailItems.push({
-                kind: 'memory',
-                label: '자동 감지 장기기억 (System 후미)',
-                text: suffixRaw,
-              });
-              relocatedCount++;
-              autoDetectedLtmCount++;
-            }
-          } else {
-            // 프리셋/캐릭터 카드 편집 등으로 선두 프리픽스가 바뀜 -> 즉시 안전 초기화!
-            state.sys0SuffixTracker = makeSeedTracker(curr0);
-          }
-        } else if (!tr || !tr.prevText) {
-          state.sys0SuffixTracker = makeSeedTracker(curr0);
-        } else if (isNewDistinctTurn) {
-          const baseLen = Number.isInteger(tr.tailBaseLen) && tr.tailBaseLen > 0 ? tr.tailBaseLen : 0;
-          const baseStillIntact =
-            baseLen === 0 || (curr0.length >= baseLen && fullHashWithLen(curr0.slice(0, baseLen)) === tr.tailBaseHash);
-          if (!baseStillIntact) {
-            state.sys0SuffixTracker = makeSeedTracker(curr0);
-          } else {
-            const prevSlice = tr.prevText;
-            const currSlice = baseLen > 0 ? curr0.slice(baseLen) : curr0;
-            if (prevSlice !== currSlice) {
-              let lcp = 0;
-              const minLen = Math.min(prevSlice.length, currSlice.length);
-              while (lcp < minLen && prevSlice.charCodeAt(lcp) === currSlice.charCodeAt(lcp)) lcp++;
-              // diff 앞의 가장 가까운 빈 줄(\n\n 또는 \r\n\r\n) 경계 탐색
-              const headSlice = prevSlice.slice(0, lcp);
-              const blankMatches = [...headSlice.matchAll(/(?:\r\n|\n)[ \t]*(?:\r\n|\n)+/g)];
-              const lastBlank = blankMatches.length > 0 ? blankMatches[blankMatches.length - 1] : null;
-              const localBoundaryEnd = lastBlank ? lastBlank.index + lastBlank[0].length : 0;
-              const boundaryEnd = localBoundaryEnd > 0 ? baseLen + localBoundaryEnd : 0;
-              const minRequired = Math.max(200, Math.floor(Math.min(baseLen + prevSlice.length, curr0.length) * 0.4));
-              const prevSuffix = boundaryEnd >= minRequired ? prevSlice.slice(localBoundaryEnd).trim() : '';
-              const currSuffix = boundaryEnd >= minRequired ? curr0.slice(boundaryEnd).trim() : '';
-
-              const validSuffixCandidate =
-                boundaryEnd >= minRequired &&
-                prevSuffix.length >= 48 &&
-                currSuffix.length >= 48 &&
-                !isLikelySystemDirectiveParagraph(currSuffix) &&
-                !isLikelyStaticCardBlock(currSuffix) &&
-                !isCachePinnedStaticText(currSuffix) &&
-                !hasAc2PdfTransportMarker(currSuffix) &&
-                !hasAc2PdfTransportMarker(prevSuffix) &&
-                !matchesAnyKnownLore(currSuffix) &&
-                !matchesAnyKnownLore(prevSuffix);
-
-              if (validSuffixCandidate) {
-                const candPrefixHash = fullHashWithLen(curr0.slice(0, boundaryEnd));
-                const currSuffixHash = fullHashWithLen(currSuffix);
-                if (
-                  tr.confirmCount >= 1 &&
-                  tr.prefixLen === boundaryEnd &&
-                  tr.prefixHash === candPrefixHash &&
-                  tr.prevSuffixHash !== currSuffixHash
-                ) {
-                  // 2연속 서로 다른 턴에서 동일 정적 프리픽스 + 변동 접미사 입증 -> 확정 분리!
-                  const cleanPrefix = curr0.slice(0, boundaryEnd).replace(/(?:\r\n|\r|\n)+$/, '');
-                  sys0.msg.content = cleanPrefix;
-                  sys0.contentStr = cleanPrefix;
-                  state.sys0SuffixTracker = {
-                    prefixLen: boundaryEnd,
-                    prefixHash: candPrefixHash,
-                    prevSuffixHash: currSuffixHash,
-                    confirmCount: 2,
-                    tailBaseLen: 0,
-                    tailBaseHash: '',
-                    prevText: null,
-                  };
-                  dynamicTailItems.push({
-                    kind: 'memory',
-                    label: '자동 감지 장기기억 (System 후미)',
-                    text: currSuffix,
-                  });
-                  relocatedCount++;
-                  autoDetectedLtmCount++;
-                } else {
-                  const seed = makeSeedTracker(curr0);
-                  state.sys0SuffixTracker = {
-                    ...seed,
-                    prefixLen: boundaryEnd,
-                    prefixHash: candPrefixHash,
-                    prevSuffixHash: currSuffixHash,
-                    confirmCount: 1,
-                  };
-                }
-              } else {
-                state.sys0SuffixTracker = makeSeedTracker(curr0);
-              }
-            }
-          }
-        }
-      }
-
-      // (b) 미등록 단독 보조 pre system 슬롯(origIdx > 0)이 서로 다른 턴마다 대폭 교체되는 동적 LTM 자동 감지
-      const eligibleAutoPre = struct.items.filter((it) => {
-        if (
-          it.removed ||
-          it.ltmManaged ||
-          it.region !== 'pre' ||
-          it.role !== 'system' ||
-          it.origIdx <= 0 ||
-          it.isNewChat ||
-          it.isGreeting ||
-          it.isExample ||
-          it.hasMultimodals ||
-          typeof it.msg.content !== 'string'
-        ) {
-          return false;
-        }
-        const body = it.contentStr.trim();
-        if (body.length < 32) return false;
-        if (isLikelyStaticCardBlock(body) || isCachePinnedStaticText(body) || hasAc2PdfTransportMarker(body)) return false;
-        if (loreMatchers.length > 0) {
-          const norm = body.replace(/\r\n?/g, '\n');
-          if (loreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })))) {
-            return false;
-          }
-        }
-        return true;
-      });
-
-      const prevSlots = Array.isArray(state.preSysSlotTracker) ? state.preSysSlotTracker : [];
-      const nextSlots = [];
-      const slotsAligned = prevSlots.length === eligibleAutoPre.length;
-      for (let k = 0; k < eligibleAutoPre.length; k++) {
-        const it = eligibleAutoPre[k];
-        const body = it.contentStr.trim();
-        const currHash = fullHashWithLen(body);
-        const currHead = safeSlice(body.replace(/\s+/g, ' '), 120);
-        const prevSlot = slotsAligned ? prevSlots[k] : null;
-        let mutCount = prevSlot ? prevSlot.mutCount || 0 : 0;
-        let stableStreak = prevSlot ? prevSlot.stableStreak || 0 : 0;
-        let promoted = prevSlot ? Boolean(prevSlot.promoted) : false;
-
-        if (prevSlot && isNewDistinctTurn) {
-          if (prevSlot.hash !== currHash) {
-            // 소폭 1줄 변수 틱과 구분: 길이 20%+ 또는 48자+ 변동, 또는 앞 120자 본문 상당 변동
-            const lenDiff = Math.abs(body.length - (prevSlot.prevLen || 0));
-            let sameHeadChars = 0;
-            const minH = Math.min(currHead.length, (prevSlot.prevHead || '').length);
-            for (let c = 0; c < minH; c++) {
-              if (currHead.charCodeAt(c) === prevSlot.prevHead.charCodeAt(c)) sameHeadChars++;
-            }
-            const headChangedRatio = minH > 0 ? 1 - sameHeadChars / minH : 1;
-            const substantialChange =
-              lenDiff >= 48 ||
-              lenDiff / Math.max(1, prevSlot.prevLen || 1) >= 0.18 ||
-              headChangedRatio >= 0.25;
-            if (substantialChange) {
-              mutCount = Math.min(50, mutCount + 1);
-              stableStreak = 0;
-              if (mutCount >= 2) promoted = true;
-            }
-          } else if (promoted) {
-            stableStreak++;
-            if (stableStreak >= 3) {
-              promoted = false;
-              mutCount = 0;
-              stableStreak = 0;
-            }
-          }
-        }
-
-        nextSlots.push({
-          hash: currHash,
-          prevLen: body.length,
-          prevHead: currHead,
-          mutCount,
-          stableStreak,
-          promoted,
-        });
-
-        if (promoted) {
-          const hdr = extractHeaderHint(body) || '자동 감지 동적 블록';
-          dynamicTailItems.push({
-            kind: 'memory',
-            label: `자동 감지 LTM (${safeSlice(redactSensitiveText(hdr), 28)})`,
-            text: body,
-          });
-          propagateCachePointBackward(struct, it);
-          it.removed = true;
-          relocatedCount++;
-          autoDetectedLtmCount++;
-        }
-      }
-      state.preSysSlotTracker = nextSlots;
-    }
-
-    if (currentTurnId) {
-      state.lastObservedTurnId = currentTurnId;
-    }
     state.postChatSystemHashes = currPostSystemHashes;
+    state.postSystemBaselined = true;
     return {
       relocatedCount,
       ltmSplitStatus,
@@ -11406,6 +12567,858 @@
       ltmRebaselinedInPreSystem,
       autoDetectedLtmCount,
       lastUserLtmRelocatedCount,
+      sys0HadExplicitLtm,
+    };
+  }
+
+  // Step 6.2: 2B-auto 미등록·커스텀 LTM 플러그인 제로설정 자동 감지 (M1 후행 실행 + alwaysActive 로어북 제외)
+  function applyAutoDetectUnknownLtm(struct, state, dynamicTailItems, opts) {
+    const config = opts?.config || createDefaultAssistConfig();
+    if (config.autoDetectUnknownLtm === false || struct.items.length < 2) {
+      return { relocatedCount: 0, autoDetectedLtmCount: 0 };
+    }
+    const loreMatchers = Array.isArray(opts?.loreMatchers) ? opts.loreMatchers : [];
+    const staticLoreMatchers = Array.isArray(opts?.staticLoreMatchers) ? opts.staticLoreMatchers : [];
+    const allKnownLoreMatchers = [...loreMatchers, ...staticLoreMatchers];
+    const sys0HadExplicitLtm = Boolean(opts?.sys0HadExplicitLtm);
+    const prevObservedTurnId = opts?.prevObservedTurnId ?? state.lastObservedTurnId;
+    const survivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
+    const currentTurnId = survivingChats.length > 0 ? survivingChats[survivingChats.length - 1].anchorId : null;
+    const isNewDistinctTurn = Boolean(currentTurnId && prevObservedTurnId && currentTurnId !== prevObservedTurnId);
+
+    let relocatedCount = 0;
+    let autoDetectedLtmCount = 0;
+
+    // GLM M2: Step 6b 상시 로어북 항목이 이미 꼬리에 들어간 경우 누적 꼬리 예산(1,400 tok) 초과 여부 확인
+    const hasAlwaysLoreInTail = dynamicTailItems.some((x) => x && (x.kind === 'lore_delta' || x.fromAlwaysLore === true));
+    const postNonSysEstTokens = struct.items.reduce(
+      (acc, it) => (it.removed || it.region !== 'post' || it.role === 'system' ? acc : acc + estimateTokens(it.contentStr)),
+      0
+    );
+    const existingAutoTailMsg = formatDynamicTailMessage(dynamicTailItems);
+    let autoProjectedTailEstTokens = postNonSysEstTokens + (existingAutoTailMsg ? estimateTokens(existingAutoTailMsg.content) : 0);
+    const fitsAutoTailBudget = (txt) => {
+      if (!hasAlwaysLoreInTail) return true;
+      return autoProjectedTailEstTokens + estimateTokens(txt) + 16 <= GEMINI4_TAIL_SAFE_BUDGET_TOKENS;
+    };
+
+    // (a) system[0] 맨 끝에 빈 줄(\n\n) 경계로 매 턴 덧붙여지는 동적 LTM 접미사 감지
+    const sys0 = struct.items[0];
+    if (
+      sys0 &&
+      !sys0.removed &&
+      !sys0.ltmManaged &&
+      !sys0HadExplicitLtm &&
+      sys0.region === 'pre' &&
+      sys0.role === 'system' &&
+      typeof sys0.msg.content === 'string' &&
+      !sys0.hasMultimodals &&
+      !isCachePinnedStaticText(sys0.msg.content) &&
+      !hasAc2PdfTransportMarker(sys0.msg.content)
+    ) {
+      const curr0 = sys0.msg.content;
+      const tr = state.sys0SuffixTracker;
+      const SYS0_TAIL_WIN = 16000;
+      const makeSeedTracker = (txt) => {
+        if (txt.length <= 40000) {
+          return { prefixLen: 0, prefixHash: '', prevSuffixHash: '', confirmCount: 0, tailBaseLen: 0, tailBaseHash: '', prevText: txt };
+        }
+        const baseLen = txt.length - SYS0_TAIL_WIN;
+        return {
+          prefixLen: 0,
+          prefixHash: '',
+          prevSuffixHash: '',
+          confirmCount: 0,
+          tailBaseLen: baseLen,
+          tailBaseHash: fullHashWithLen(txt.slice(0, baseLen)),
+          prevText: txt.slice(baseLen),
+        };
+      };
+      const matchesAnyKnownLore = (txt) => {
+        if (!txt || allKnownLoreMatchers.length === 0) return false;
+        const norm = txt.replace(/\r\n?/g, '\n');
+        return allKnownLoreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })));
+      };
+      if (tr && tr.confirmCount >= 2 && tr.prefixLen >= 200 && tr.prefixHash) {
+        if (curr0.length >= tr.prefixLen && fullHashWithLen(curr0.slice(0, tr.prefixLen)) === tr.prefixHash) {
+          const suffixRaw = curr0.slice(tr.prefixLen).trim();
+          if (
+            suffixRaw.length >= 24 &&
+            !isLikelySystemDirectiveParagraph(suffixRaw) &&
+            !isCachePinnedStaticText(suffixRaw) &&
+            !hasAc2PdfTransportMarker(suffixRaw) &&
+            !matchesAnyKnownLore(suffixRaw) &&
+            fitsAutoTailBudget(suffixRaw)
+          ) {
+            const cleanPrefix = curr0.slice(0, tr.prefixLen).replace(/(?:\r\n|\r|\n)+$/, '');
+            sys0.msg.content = cleanPrefix;
+            sys0.contentStr = cleanPrefix;
+            tr.prevSuffixHash = fullHashWithLen(suffixRaw);
+            dynamicTailItems.push({
+              kind: 'memory',
+              label: '자동 감지 장기기억 (System 후미)',
+              text: suffixRaw,
+            });
+            autoProjectedTailEstTokens += estimateTokens(suffixRaw) + 16;
+            relocatedCount++;
+            autoDetectedLtmCount++;
+          }
+        } else {
+          // 프리셋/캐릭터 카드 편집 등으로 선두 프리픽스가 바뀜 -> 즉시 안전 초기화!
+          state.sys0SuffixTracker = makeSeedTracker(curr0);
+        }
+      } else if (!tr || !tr.prevText) {
+        state.sys0SuffixTracker = makeSeedTracker(curr0);
+      } else if (isNewDistinctTurn) {
+        const baseLen = Number.isInteger(tr.tailBaseLen) && tr.tailBaseLen > 0 ? tr.tailBaseLen : 0;
+        const baseStillIntact =
+          baseLen === 0 || (curr0.length >= baseLen && fullHashWithLen(curr0.slice(0, baseLen)) === tr.tailBaseHash);
+        if (!baseStillIntact) {
+          state.sys0SuffixTracker = makeSeedTracker(curr0);
+        } else {
+          const prevSlice = tr.prevText;
+          const currSlice = baseLen > 0 ? curr0.slice(baseLen) : curr0;
+          if (prevSlice !== currSlice) {
+            let lcp = 0;
+            const minLen = Math.min(prevSlice.length, currSlice.length);
+            while (lcp < minLen && prevSlice.charCodeAt(lcp) === currSlice.charCodeAt(lcp)) lcp++;
+            // diff 앞의 가장 가까운 빈 줄(\n\n 또는 \r\n\r\n) 경계 탐색
+            const headSlice = prevSlice.slice(0, lcp);
+            const blankMatches = [...headSlice.matchAll(/(?:\r\n|\n)[ \t]*(?:\r\n|\n)+/g)];
+            const lastBlank = blankMatches.length > 0 ? blankMatches[blankMatches.length - 1] : null;
+            const localBoundaryEnd = lastBlank ? lastBlank.index + lastBlank[0].length : 0;
+            const boundaryEnd = localBoundaryEnd > 0 ? baseLen + localBoundaryEnd : 0;
+            const minRequired = Math.max(200, Math.floor(Math.min(baseLen + prevSlice.length, curr0.length) * 0.4));
+            const prevSuffix = boundaryEnd >= minRequired ? prevSlice.slice(localBoundaryEnd).trim() : '';
+            const currSuffix = boundaryEnd >= minRequired ? curr0.slice(boundaryEnd).trim() : '';
+
+            const validSuffixCandidate =
+              boundaryEnd >= minRequired &&
+              prevSuffix.length >= 48 &&
+              currSuffix.length >= 48 &&
+              !isLikelySystemDirectiveParagraph(currSuffix) &&
+              !isLikelyStaticCardBlock(currSuffix) &&
+              !isCachePinnedStaticText(currSuffix) &&
+              !hasAc2PdfTransportMarker(currSuffix) &&
+              !hasAc2PdfTransportMarker(prevSuffix) &&
+              !matchesAnyKnownLore(currSuffix) &&
+              !matchesAnyKnownLore(prevSuffix);
+
+            if (validSuffixCandidate) {
+              const candPrefixHash = fullHashWithLen(curr0.slice(0, boundaryEnd));
+              const currSuffixHash = fullHashWithLen(currSuffix);
+              if (
+                tr.confirmCount >= 1 &&
+                tr.prefixLen === boundaryEnd &&
+                tr.prefixHash === candPrefixHash &&
+                tr.prevSuffixHash !== currSuffixHash &&
+                fitsAutoTailBudget(currSuffix)
+              ) {
+                // 2연속 서로 다른 턴에서 동일 정적 프리픽스 + 변동 접미사 입증 -> 확정 분리!
+                const cleanPrefix = curr0.slice(0, boundaryEnd).replace(/(?:\r\n|\r|\n)+$/, '');
+                sys0.msg.content = cleanPrefix;
+                sys0.contentStr = cleanPrefix;
+                state.sys0SuffixTracker = {
+                  prefixLen: boundaryEnd,
+                  prefixHash: candPrefixHash,
+                  prevSuffixHash: currSuffixHash,
+                  confirmCount: 2,
+                  tailBaseLen: 0,
+                  tailBaseHash: '',
+                  prevText: null,
+                };
+                dynamicTailItems.push({
+                  kind: 'memory',
+                  label: '자동 감지 장기기억 (System 후미)',
+                  text: currSuffix,
+                });
+                autoProjectedTailEstTokens += estimateTokens(currSuffix) + 16;
+                relocatedCount++;
+                autoDetectedLtmCount++;
+              } else {
+                const seed = makeSeedTracker(curr0);
+                state.sys0SuffixTracker = {
+                  ...seed,
+                  prefixLen: boundaryEnd,
+                  prefixHash: candPrefixHash,
+                  prevSuffixHash: currSuffixHash,
+                  confirmCount: 1,
+                };
+              }
+            } else {
+              state.sys0SuffixTracker = makeSeedTracker(curr0);
+            }
+          }
+        }
+      }
+    }
+
+    // (b) 미등록 단독 보조 pre system 슬롯(origIdx > 0)이 서로 다른 턴마다 대폭 교체되는 동적 LTM 자동 감지
+    const eligibleAutoPre = struct.items.filter((it) => {
+      if (
+        it.removed ||
+        it.ltmManaged ||
+        it.region !== 'pre' ||
+        it.role !== 'system' ||
+        it.origIdx <= 0 ||
+        it.isNewChat ||
+        it.isGreeting ||
+        it.isExample ||
+        it.hasMultimodals ||
+        typeof it.msg.content !== 'string'
+      ) {
+        return false;
+      }
+      const body = it.contentStr.trim();
+      if (body.length < 32) return false;
+      if (isLikelyStaticCardBlock(body) || isCachePinnedStaticText(body) || hasAc2PdfTransportMarker(body)) return false;
+      if (allKnownLoreMatchers.length > 0) {
+        const norm = body.replace(/\r\n?/g, '\n');
+        if (allKnownLoreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })))) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const prevSlots = Array.isArray(state.preSysSlotTracker) ? state.preSysSlotTracker : [];
+    const nextSlots = [];
+    const slotsAligned = prevSlots.length === eligibleAutoPre.length;
+    for (let k = 0; k < eligibleAutoPre.length; k++) {
+      const it = eligibleAutoPre[k];
+      const body = it.contentStr.trim();
+      const currHash = fullHashWithLen(body);
+      const currHead = safeSlice(body.replace(/\s+/g, ' '), 120);
+      const prevSlot = slotsAligned ? prevSlots[k] : null;
+      let mutCount = prevSlot ? prevSlot.mutCount || 0 : 0;
+      let stableStreak = prevSlot ? prevSlot.stableStreak || 0 : 0;
+      let promoted = prevSlot ? Boolean(prevSlot.promoted) : false;
+
+      if (prevSlot && isNewDistinctTurn) {
+        if (prevSlot.hash !== currHash) {
+          // 소폭 1줄 변수 틱과 구분: 길이 20%+ 또는 48자+ 변동, 또는 앞 120자 본문 상당 변동
+          const lenDiff = Math.abs(body.length - (prevSlot.prevLen || 0));
+          let sameHeadChars = 0;
+          const minH = Math.min(currHead.length, (prevSlot.prevHead || '').length);
+          for (let c = 0; c < minH; c++) {
+            if (currHead.charCodeAt(c) === prevSlot.prevHead.charCodeAt(c)) sameHeadChars++;
+          }
+          const headChangedRatio = minH > 0 ? 1 - sameHeadChars / minH : 1;
+          const substantialChange =
+            lenDiff >= 48 ||
+            lenDiff / Math.max(1, prevSlot.prevLen || 1) >= 0.18 ||
+            headChangedRatio >= 0.25;
+          if (substantialChange) {
+            mutCount = Math.min(50, mutCount + 1);
+            stableStreak = 0;
+            if (mutCount >= 2) promoted = true;
+          }
+        } else if (promoted) {
+          stableStreak++;
+          if (stableStreak >= 3) {
+            promoted = false;
+            mutCount = 0;
+            stableStreak = 0;
+          }
+        }
+      }
+
+      nextSlots.push({
+        hash: currHash,
+        prevLen: body.length,
+        prevHead: currHead,
+        mutCount,
+        stableStreak,
+        promoted,
+      });
+
+      if (promoted && fitsAutoTailBudget(body)) {
+        const hdr = extractHeaderHint(body) || '자동 감지 동적 블록';
+        dynamicTailItems.push({
+          kind: 'memory',
+          label: `자동 감지 LTM (${safeSlice(redactSensitiveText(hdr), 28)})`,
+          text: body,
+        });
+        autoProjectedTailEstTokens += estimateTokens(body) + 16;
+        propagateCachePointBackward(struct, it);
+        it.removed = true;
+        relocatedCount++;
+        autoDetectedLtmCount++;
+      }
+    }
+    state.preSysSlotTracker = nextSlots;
+
+    return { relocatedCount, autoDetectedLtmCount };
+  }
+
+  const observedAlwaysLoreRamCache = new Map();
+
+  function clearObservedAlwaysLoreRamCache() {
+    observedAlwaysLoreRamCache.clear();
+  }
+
+  function getRamAlwaysLoreMap(cacheRoot, chatKey) {
+    const root = cacheRoot instanceof Map ? cacheRoot : observedAlwaysLoreRamCache;
+    const ck = String(chatKey || 'default');
+    let m = root.get(ck);
+    if (!m) return null;
+    // LRU touch
+    root.delete(ck);
+    root.set(ck, m);
+    return m;
+  }
+
+  function setRamAlwaysLoreEntry(cacheRoot, chatKey, loreKey, text, hash, nowMs) {
+    const root = cacheRoot instanceof Map ? cacheRoot : observedAlwaysLoreRamCache;
+    const ck = String(chatKey || 'default');
+    const normText = String(text || '');
+    const entryBytes = utf8ByteLength(normText);
+    if (!normText || entryBytes > MAX_RAM_ALWAYS_LORE_CHAT_BYTES) return false;
+
+    let chatMap = root.get(ck);
+    if (!chatMap) {
+      chatMap = new Map();
+    } else {
+      root.delete(ck);
+    }
+    chatMap.delete(loreKey);
+    chatMap.set(loreKey, { text: normText, hash, bytes: entryBytes, updatedAt: Number(nowMs) || Date.now() });
+
+    let totalBytes = 0;
+    for (const v of chatMap.values()) totalBytes += v.bytes || utf8ByteLength(v.text);
+    while (totalBytes > MAX_RAM_ALWAYS_LORE_CHAT_BYTES && chatMap.size > 1) {
+      const oldestKey = chatMap.keys().next().value;
+      const oldestVal = chatMap.get(oldestKey);
+      totalBytes -= oldestVal?.bytes || utf8ByteLength(oldestVal?.text || '');
+      chatMap.delete(oldestKey);
+    }
+
+    root.set(ck, chatMap);
+    while (root.size > MAX_RAM_ALWAYS_LORE_CHATS) {
+      const oldestChat = root.keys().next().value;
+      root.delete(oldestChat);
+    }
+    return true;
+  }
+
+  function deleteRamAlwaysLoreEntry(cacheRoot, chatKey, loreKey) {
+    const root = cacheRoot instanceof Map ? cacheRoot : observedAlwaysLoreRamCache;
+    const ck = String(chatKey || 'default');
+    const chatMap = root.get(ck);
+    if (chatMap) {
+      chatMap.delete(loreKey);
+      if (chatMap.size === 0) root.delete(ck);
+    }
+  }
+
+  function formatLoreDeltaLines(label, changes) {
+    const safeLabel = String(label || 'Lorebook').trim() || 'Lorebook';
+    const added = [];
+    const omitted = [];
+    const updated = [];
+    for (const ch of Array.isArray(changes) ? changes : []) {
+      if (!ch || typeof ch !== 'object') continue;
+      if (ch.type === 'add' && ch.newText) {
+        added.push(`- ${ch.newText}`);
+      } else if (ch.type === 'remove' && ch.oldText) {
+        omitted.push(`- ${ch.oldText}`);
+      } else if (ch.type === 'replace' && (ch.oldText || ch.newText)) {
+        updated.push(`- ${ch.oldText} -> ${ch.newText}`);
+      }
+    }
+    if (added.length === 0 && omitted.length === 0 && updated.length === 0) return [];
+    const lines = [`[Lorebook Snapshot Delta: ${safeLabel}]`];
+    if (added.length > 0) {
+      lines.push('Added to current snapshot:');
+      for (const l of added) lines.push(l);
+    }
+    if (omitted.length > 0) {
+      lines.push('Omitted from current snapshot (refer to active scene/profiles if superseded):');
+      for (const l of omitted) lines.push(l);
+    }
+    if (updated.length > 0) {
+      lines.push('Updated in current snapshot:');
+      for (const l of updated) lines.push(l);
+    }
+    return lines;
+  }
+
+  function applyAlwaysDynamicLoreEngine(struct, state, lorebookEntries, dynamicTailItems, opts) {
+    const emptyRes = {
+      observedCount: 0,
+      strippedCount: 0,
+      deltaFrozenCount: 0,
+      blankRestoredCount: 0,
+      rebaselinedCount: 0,
+      clearedCount: 0,
+      m1StructuralAlwaysChanged: false,
+    };
+    if (!Array.isArray(lorebookEntries) || lorebookEntries.length === 0) return emptyRes;
+    const survivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
+    if (survivingChats.length === 0) return emptyRes;
+
+    const charName = opts?.charName || '';
+    const userName = opts?.userName || '';
+    const chatKey = opts?.chatKey || 'default';
+    const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
+    const evaluatedMap = opts?.evaluatedMap instanceof Map ? opts.evaluatedMap : null;
+    const ramCacheRoot = opts?.ramAlwaysLoreCache instanceof Map ? opts.ramAlwaysLoreCache : observedAlwaysLoreRamCache;
+    const prevObservedTurnId = opts?.prevObservedTurnId ?? state.lastObservedTurnId;
+    const currentTurnId = survivingChats[survivingChats.length - 1].anchorId;
+    const isNewDistinctTurn = Boolean(currentTurnId && prevObservedTurnId && currentTurnId !== prevObservedTurnId);
+
+    if (!state.alwaysLoreTracker || typeof state.alwaysLoreTracker !== 'object' || Array.isArray(state.alwaysLoreTracker)) {
+      state.alwaysLoreTracker = {};
+    }
+    if (!state.frozenAlwaysLore || typeof state.frozenAlwaysLore !== 'object' || Array.isArray(state.frozenAlwaysLore)) {
+      state.frozenAlwaysLore = {};
+    }
+
+    const preSysItems = struct.items.filter(
+      (it) =>
+        !it.removed &&
+        !it.ltmManaged &&
+        it.region === 'pre' &&
+        it.role === 'system' &&
+        !it.isNewChat &&
+        !it.isGreeting &&
+        !it.isExample &&
+        !it.hasMultimodals &&
+        typeof it.msg.content === 'string' &&
+        it.msg.content.trim().length > 0
+    );
+
+    const alwaysCbsEntries = [];
+    const seenKeys = new Set();
+    const dupIds = collectDuplicateLoreIds(lorebookEntries);
+    for (const lb of lorebookEntries) {
+      if (!lb || lb.mode === 'folder' || lb.enabled === false || typeof lb.content !== 'string') continue;
+      if (hasDontActivateLoreDecorator(lb.content)) continue;
+      if (!isAlwaysActiveLorebook(lb)) continue;
+      const key = buildLoreEntryStableKey(lb, dupIds);
+      if (seenKeys.has(key)) continue;
+      const scan = scanCbsTemplate(lb.content);
+      const alreadyTracked = Boolean(state.alwaysLoreTracker[key] || state.frozenAlwaysLore[key]);
+      if (!scan.hasDynamicCbs && !alreadyTracked) continue;
+      seenKeys.add(key);
+      alwaysCbsEntries.push({ lb, key, scan });
+    }
+
+    if (alwaysCbsEntries.length === 0) return emptyRes;
+
+    // 각 pre system 메시지의 정규화 텍스트 및 점유 스팬 추적
+    const itemNormMap = new Map();
+    const occupiedByItem = new Map();
+    for (const it of preSysItems) {
+      itemNormMap.set(it, it.msg.content.replace(/\r\n?/g, '\n'));
+      occupiedByItem.set(it, []);
+    }
+
+    let observedCount = 0;
+    let strippedCount = 0;
+    let deltaFrozenCount = 0;
+    let blankRestoredCount = 0;
+    let rebaselinedCount = 0;
+    let clearedCount = 0;
+    let m1StructuralAlwaysChanged = false;
+
+    const matchedItems = [];
+    const activeKeysThisTurn = new Set();
+
+    for (const entry of alwaysCbsEntries) {
+      const { lb, key } = entry;
+      const isExplicitEmptyEval =
+        Boolean(evaluatedMap && evaluatedMap.has(key)) && !String(evaluatedMap.get(key) || '').trim();
+      if (isExplicitEmptyEval) {
+        const prevTr = state.alwaysLoreTracker[key];
+        const hadFrozen = Boolean(state.frozenAlwaysLore[key]);
+        if (prevTr || hadFrozen) {
+          if (prevTr?.state === 'delta_frozen' || prevTr?.state === 'tail_stripped' || hadFrozen) {
+            m1StructuralAlwaysChanged = true;
+          }
+          delete state.frozenAlwaysLore[key];
+          delete state.alwaysLoreTracker[key];
+          deleteRamAlwaysLoreEntry(ramCacheRoot, chatKey, key);
+          clearedCount++;
+        }
+        continue;
+      }
+
+      const matcher = buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true, evaluatedMap, duplicateIdSet: dupIds });
+      if (!matcher) continue;
+
+      let foundItem = null;
+      let foundHit = null;
+      for (const it of preSysItems) {
+        const normText = itemNormMap.get(it);
+        const occ = occupiedByItem.get(it);
+        const hit = findLoreSpanInText(normText, matcher, occ, { isStandalone: it.origIdx > 0 });
+        if (hit && hit.text && hit.text.trim().length > 0) {
+          foundItem = it;
+          foundHit = hit;
+          occ.push({ start: hit.start, end: hit.end });
+          break;
+        }
+      }
+
+      if (foundItem && foundHit) {
+        const currText = foundHit.text;
+        activeKeysThisTurn.add(key);
+        matchedItems.push({
+          key,
+          label: matcher.label,
+          item: foundItem,
+          start: foundHit.start,
+          end: foundHit.end,
+          currText,
+          currHash: fullHashWithLen(currText),
+          currEstTokens: estimateTokens(currText),
+        });
+      }
+    }
+
+    // 이전 턴에 추적/동결 중이던 상시 CBS 로어북이 pre system에서 완전히 사라진 경우(빈 평가/조건 OFF) 자동 해제
+    if (preSysItems.length > 0) {
+      for (const key of Object.keys(state.alwaysLoreTracker)) {
+        if (activeKeysThisTurn.has(key)) continue;
+        if (!seenKeys.has(key)) continue;
+        const prevTr = state.alwaysLoreTracker[key];
+        const hadFrozen = Boolean(state.frozenAlwaysLore[key]);
+        if (prevTr?.state === 'delta_frozen' || prevTr?.state === 'tail_stripped' || hadFrozen) {
+          m1StructuralAlwaysChanged = true;
+        }
+        delete state.frozenAlwaysLore[key];
+        delete state.alwaysLoreTracker[key];
+        deleteRamAlwaysLoreEntry(ramCacheRoot, chatKey, key);
+        clearedCount++;
+      }
+    }
+
+    // 소형 로어북을 먼저 처리해 꼬리 예산(1,400 tok) 내 TAIL_STRIPPED 우선 배정, 초대형은 DELTA_FROZEN 분기
+    matchedItems.sort((a, b) => a.currEstTokens - b.currEstTokens);
+
+    // Gemini에서 post 구간의 정적 role:'system'(@@depth 0 상태창 등)은 systemInstruction으로 호이스트되므로
+    // 꼬리 예산(1,400 tok) 계산은 실제 contents 꼬리(비-system post + dynamicTailItems)만 합산!
+    const postNonSysEstTokens = struct.items.reduce(
+      (acc, it) => (it.removed || it.region !== 'post' || it.role === 'system' ? acc : acc + estimateTokens(it.contentStr)),
+      0
+    );
+    const existingTailMsg = formatDynamicTailMessage(dynamicTailItems);
+    let projectedTailEstTokens = postNonSysEstTokens + (existingTailMsg ? estimateTokens(existingTailMsg.content) : 0);
+
+    const opsByItem = new Map();
+    const pushOp = (item, op) => {
+      if (!opsByItem.has(item)) opsByItem.set(item, []);
+      opsByItem.get(item).push(op);
+    };
+
+    const canStoreFrozenAlways = (loreKey, text) => {
+      const bLen = utf8ByteLength(text);
+      if (bLen <= 0 || bLen > MAX_FROZEN_ALWAYS_SLOT_BYTES) return false;
+      // 고아 슬롯 정리
+      for (const fk of Object.keys(state.frozenAlwaysLore)) {
+        if (fk !== loreKey && !state.alwaysLoreTracker[fk]) {
+          delete state.frozenAlwaysLore[fk];
+        }
+      }
+      let otherCount = 0;
+      let otherBytes = 0;
+      for (const [fk, fv] of Object.entries(state.frozenAlwaysLore)) {
+        if (fk === loreKey) continue;
+        otherCount++;
+        otherBytes += utf8ByteLength(fv?.baselineText || '');
+      }
+      return otherCount < MAX_FROZEN_ALWAYS_SLOTS && otherBytes + bLen <= MAX_FROZEN_ALWAYS_TOTAL_BYTES;
+    };
+
+    for (const m of matchedItems) {
+      const { key, label, item, start, end, currText, currHash, currEstTokens } = m;
+      const tr = state.alwaysLoreTracker[key] || null;
+      const ramMap = getRamAlwaysLoreMap(ramCacheRoot, chatKey);
+      const ramSeed = ramMap ? ramMap.get(key) : null;
+
+      if (!tr) {
+        // Turn 1: OBSERVED — system[0] 무변조, 소형 메타만 저장, 원문은 RAM LRU 시드
+        state.alwaysLoreTracker[key] = {
+          state: 'observed',
+          baselineHash: currHash,
+          lastHash: currHash,
+          label,
+          turnsSinceBaseline: 0,
+          estTokens: currEstTokens,
+          updatedAt: nowMs,
+        };
+        setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+        observedCount++;
+        continue;
+      }
+
+      if (tr.state === 'observed') {
+        if (currHash === tr.baselineHash) {
+          // 정적 상시 로어북(변화 없음): 무변조 유지, RAM 시드 미존재 시 보강 (64KB 초과 시 무한 재시드 방지)
+          if ((!ramSeed || ramSeed.hash !== currHash) && utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+            setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+          }
+          tr.lastHash = currHash;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          observedCount++;
+          continue;
+        }
+
+        // 첫 변이 감지! 크기 분기 2-트랙
+        const fitsTailStrip =
+          currEstTokens <= ALWAYS_TAIL_STRIP_MAX_TOKENS &&
+          projectedTailEstTokens + currEstTokens + 16 <= GEMINI4_TAIL_SAFE_BUDGET_TOKENS;
+
+        if (fitsTailStrip) {
+          pushOp(item, { start, end, mode: 'strip' });
+          dynamicTailItems.push({
+            kind: 'depth',
+            label,
+            text: currText,
+            fromAlwaysLore: true,
+          });
+          projectedTailEstTokens += currEstTokens + 16;
+          tr.state = 'tail_stripped';
+          tr.lastHash = currHash;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          delete state.frozenAlwaysLore[key];
+          deleteRamAlwaysLoreEntry(ramCacheRoot, chatKey, key);
+          strippedCount++;
+          m1StructuralAlwaysChanged = true;
+          continue;
+        }
+
+        // 초대형(> 600 tok) 또는 꼬리 예산(1,400 tok) 초과 -> DELTA_FROZEN (기본 ON)
+        if (ramSeed && ramSeed.hash === tr.baselineHash && canStoreFrozenAlways(key, ramSeed.text)) {
+          const delta = computeSystemDelta(ramSeed.text, currText, { maxLineLen: 600 });
+          const deltaLines = formatLoreDeltaLines(label, delta.changes);
+          const deltaEstTokens = deltaLines.length > 0 ? estimateTokens(deltaLines.join('\n')) : 0;
+          const isMajorReorg =
+            delta.diffPct > ALWAYS_DELTA_MAX_DIFF_PCT ||
+            deltaEstTokens > ALWAYS_DELTA_MAX_TOKENS ||
+            delta.changes.length > ALWAYS_DELTA_MAX_CHANGES ||
+            Boolean(delta.truncated) ||
+            (deltaEstTokens > 0 && projectedTailEstTokens + deltaEstTokens + 16 > GEMINI4_TAIL_SAFE_BUDGET_TOKENS);
+
+          if (isMajorReorg) {
+            // 단발 전면 개편(> 25%) 또는 누적 꼬리 예산(1,400 tok) 초과 -> 1회 리베이스라인으로 안전 종료
+            tr.baselineHash = currHash;
+            tr.lastHash = currHash;
+            tr.turnsSinceBaseline = 0;
+            tr.estTokens = currEstTokens;
+            tr.updatedAt = nowMs;
+            if (utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+              setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+            }
+            rebaselinedCount++;
+            continue;
+          }
+
+          if (delta.identical || deltaLines.length === 0) {
+            // F9: 빈 줄/공백 줄만 달라진 경우 Turn-1 원문을 인플레이스 복원해 system[0] 바이트 100% 일관성 유지 (빈 델타 미주입)
+            pushOp(item, { start, end, mode: 'replace', replacement: ramSeed.text });
+            tr.lastHash = tr.baselineHash;
+            tr.updatedAt = nowMs;
+            blankRestoredCount++;
+            observedCount++;
+            continue;
+          }
+
+          // DELTA_FROZEN 진입: Turn-1 원문 인플레이스 복원 + 중립 사실형 lore_delta 꼬리 주입
+          pushOp(item, { start, end, mode: 'replace', replacement: ramSeed.text });
+          state.frozenAlwaysLore[key] = {
+            baselineText: ramSeed.text,
+            baselineHash: tr.baselineHash,
+            label,
+            turnsSinceBaseline: 1,
+            updatedAt: nowMs,
+          };
+          tr.state = 'delta_frozen';
+          tr.lastHash = currHash;
+          tr.turnsSinceBaseline = 1;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          dynamicTailItems.push({
+            kind: 'lore_delta',
+            label,
+            changes: delta.changes,
+          });
+          projectedTailEstTokens += deltaEstTokens + 16;
+          deltaFrozenCount++;
+          continue;
+        }
+
+        // RAM 시드 없음(새로고침 직후) 또는 16KB/24KB/64KB 한도 초과 -> 안전 리시드
+        tr.baselineHash = currHash;
+        tr.lastHash = currHash;
+        tr.turnsSinceBaseline = 0;
+        tr.estTokens = currEstTokens;
+        tr.updatedAt = nowMs;
+        if (utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+          setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+        }
+        observedCount++;
+        continue;
+      }
+
+      if (tr.state === 'tail_stripped') {
+        const stillFitsTailStrip =
+          currEstTokens <= ALWAYS_TAIL_STRIP_MAX_TOKENS &&
+          projectedTailEstTokens + currEstTokens + 16 <= GEMINI4_TAIL_SAFE_BUDGET_TOKENS;
+        if (stillFitsTailStrip) {
+          pushOp(item, { start, end, mode: 'strip' });
+          dynamicTailItems.push({
+            kind: 'depth',
+            label,
+            text: currText,
+            fromAlwaysLore: true,
+          });
+          projectedTailEstTokens += currEstTokens + 16;
+          tr.lastHash = currHash;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          strippedCount++;
+        } else {
+          // 본문이 커져 꼬리 예산 초과 -> OBSERVED 리베이스라인(다음 변이 시 DELTA_FROZEN 승격)
+          tr.state = 'observed';
+          tr.baselineHash = currHash;
+          tr.lastHash = currHash;
+          tr.turnsSinceBaseline = 0;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          if (utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+            setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+          }
+          rebaselinedCount++;
+          m1StructuralAlwaysChanged = true;
+        }
+        continue;
+      }
+
+      if (tr.state === 'delta_frozen') {
+        const frozen = state.frozenAlwaysLore[key];
+        if (!frozen || typeof frozen.baselineText !== 'string' || !frozen.baselineText) {
+          // 스토리지 Step 0 정리 등으로 동결 원문이 비워진 경우 -> OBSERVED 안전 리시드
+          tr.state = 'observed';
+          tr.baselineHash = currHash;
+          tr.lastHash = currHash;
+          tr.turnsSinceBaseline = 0;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          if (utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+            setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+          }
+          rebaselinedCount++;
+          m1StructuralAlwaysChanged = true;
+          continue;
+        }
+
+        const nextTurns = isNewDistinctTurn ? (frozen.turnsSinceBaseline || 0) + 1 : frozen.turnsSinceBaseline || 1;
+        if (currHash === frozen.baselineHash) {
+          if (nextTurns >= ALWAYS_DELTA_MAX_TURNS) {
+            frozen.turnsSinceBaseline = 0;
+            tr.turnsSinceBaseline = 0;
+          } else {
+            frozen.turnsSinceBaseline = nextTurns;
+            tr.turnsSinceBaseline = nextTurns;
+          }
+          frozen.updatedAt = nowMs;
+          tr.lastHash = currHash;
+          tr.estTokens = currEstTokens;
+          tr.updatedAt = nowMs;
+          continue;
+        }
+
+        const delta = computeSystemDelta(frozen.baselineText, currText, { maxLineLen: 600 });
+        const deltaLines = formatLoreDeltaLines(label, delta.changes);
+        const deltaEstTokens = deltaLines.length > 0 ? estimateTokens(deltaLines.join('\n')) : 0;
+        const driftExceeded =
+          delta.diffPct > ALWAYS_DELTA_MAX_DIFF_PCT ||
+          deltaEstTokens > ALWAYS_DELTA_MAX_TOKENS ||
+          delta.changes.length > ALWAYS_DELTA_MAX_CHANGES ||
+          Boolean(delta.truncated) ||
+          nextTurns >= ALWAYS_DELTA_MAX_TURNS ||
+          (deltaEstTokens > 0 && projectedTailEstTokens + deltaEstTokens + 16 > GEMINI4_TAIL_SAFE_BUDGET_TOKENS);
+
+        if (driftExceeded) {
+          // 누적 드리프트 상한, 25턴 도달, 또는 누적 꼬리 예산(1,400 tok) 초과 -> 자동 리베이스라인!
+          delete state.frozenAlwaysLore[key];
+          state.alwaysLoreTracker[key] = {
+            state: 'observed',
+            baselineHash: currHash,
+            lastHash: currHash,
+            label,
+            turnsSinceBaseline: 0,
+            estTokens: currEstTokens,
+            updatedAt: nowMs,
+          };
+          if (utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+            setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
+          }
+          rebaselinedCount++;
+          m1StructuralAlwaysChanged = true;
+          continue;
+        }
+
+        // Turn-1 원문 인플레이스 복원 + 중립 스냅샷 델타 주입
+        pushOp(item, { start, end, mode: 'replace', replacement: frozen.baselineText });
+        frozen.turnsSinceBaseline = nextTurns;
+        frozen.updatedAt = nowMs;
+        tr.turnsSinceBaseline = nextTurns;
+        tr.lastHash = currHash;
+        tr.estTokens = currEstTokens;
+        tr.updatedAt = nowMs;
+        if (deltaLines.length > 0) {
+          dynamicTailItems.push({
+            kind: 'lore_delta',
+            label,
+            changes: delta.changes,
+          });
+          projectedTailEstTokens += deltaEstTokens + 16;
+        }
+        deltaFrozenCount++;
+      }
+    }
+
+    // 수집된 스트립/인플레이스 복원을 각 메시지별 역순(인덱스 내림차순)으로 안전 적용
+    for (const [item, ops] of opsByItem.entries()) {
+      ops.sort((a, b) => b.start - a.start);
+      const hadCrlf = item.msg.content.includes('\r\n');
+      let cur = itemNormMap.get(item);
+      for (const op of ops) {
+        if (op.mode === 'strip') {
+          cur = removeSpansPreservingSeam(cur, [{ start: op.start, end: op.end }]);
+        } else if (op.mode === 'replace') {
+          cur = cur.slice(0, op.start) + op.replacement + cur.slice(op.end);
+        }
+      }
+      const restored = hadCrlf ? cur.replace(/\n/g, '\r\n') : cur;
+      item.msg.content = restored;
+      item.contentStr = restored;
+      if (!restored.trim()) {
+        propagateCachePointBackward(struct, item);
+        item.removed = true;
+      }
+    }
+
+    // alwaysLoreTracker 크기 상한 유지
+    const trackerEntries = Object.entries(state.alwaysLoreTracker);
+    if (trackerEntries.length > MAX_ALWAYS_TRACKER_SLOTS) {
+      trackerEntries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      state.alwaysLoreTracker = Object.fromEntries(trackerEntries.slice(0, MAX_ALWAYS_TRACKER_SLOTS));
+    }
+
+    return {
+      observedCount,
+      strippedCount,
+      deltaFrozenCount,
+      blankRestoredCount,
+      rebaselinedCount,
+      clearedCount,
+      m1StructuralAlwaysChanged,
     };
   }
 
@@ -11697,7 +13710,11 @@
     };
   }
 
-  function computeInlineSpanChange(oldLine, newLine) {
+  function computeInlineSpanChange(oldLine, newLine, maxLineLenOpt) {
+    const lineCap =
+      Number.isFinite(Number(maxLineLenOpt)) && Number(maxLineLenOpt) >= 80
+        ? Math.min(2000, Math.floor(Number(maxLineLenOpt)))
+        : 220;
     const a = String(oldLine ?? '');
     const b = String(newLine ?? '');
     let s = 0;
@@ -11715,7 +13732,7 @@
     eB = adjustSurrogateEnd(b, eB);
     const diffLen = Math.max(eA - s, eB - s);
 
-    if (a.length <= 220 && b.length <= 220) {
+    if (a.length <= lineCap && b.length <= lineCap) {
       return { diffChars: diffLen, oldText: a.trim(), newText: b.trim() };
     }
     // 긴 단일 문단 줄은 변경 지점 ±36자 스니펫으로 압축
@@ -11823,7 +13840,11 @@
     return revOps;
   }
 
-  function computeSystemDelta(frozenText, currText) {
+  function computeSystemDelta(frozenText, currText, opts) {
+    const maxLineLen =
+      Number.isFinite(Number(opts?.maxLineLen)) && Number(opts.maxLineLen) >= 80
+        ? Math.min(2000, Math.floor(Number(opts.maxLineLen)))
+        : 220;
     const fStr = String(frozenText ?? '').replace(/\r\n?/g, '\n');
     const cStr = String(currText ?? '').replace(/\r\n?/g, '\n');
     if (fStr === cStr) {
@@ -11858,18 +13879,18 @@
       if (!oldTrim && !newTrim) return;
       if (oldTrim === newTrim) return;
       if (!oldTrim) {
-        if (newTrim.length > 220) anyLineTruncated = true;
+        if (newTrim.length > maxLineLen) anyLineTruncated = true;
         changedChars += String(newLine ?? '').length;
-        changes.push({ type: 'add', oldText: '', newText: safeSlice(newTrim, 220), rawLen: String(newLine ?? '').length });
+        changes.push({ type: 'add', oldText: '', newText: safeSlice(newTrim, maxLineLen), rawLen: String(newLine ?? '').length });
         return;
       }
       if (!newTrim) {
-        if (oldTrim.length > 220) anyLineTruncated = true;
+        if (oldTrim.length > maxLineLen) anyLineTruncated = true;
         changedChars += String(oldLine ?? '').length;
-        changes.push({ type: 'remove', oldText: safeSlice(oldTrim, 220), newText: '', rawLen: String(oldLine ?? '').length });
+        changes.push({ type: 'remove', oldText: safeSlice(oldTrim, maxLineLen), newText: '', rawLen: String(oldLine ?? '').length });
         return;
       }
-      const sc = computeInlineSpanChange(oldLine, newLine);
+      const sc = computeInlineSpanChange(oldLine, newLine, maxLineLen);
       if (sc.oldText === sc.newText) return;
       changedChars += sc.diffChars;
       changes.push({ type: 'replace', oldText: sc.oldText, newText: sc.newText, rawLen: sc.diffChars });
@@ -12851,12 +14872,15 @@
 
   function formatDynamicTailMessage(tailItems) {
     if (!Array.isArray(tailItems) || tailItems.length === 0) return null;
-    const order = { memory: 1, memory_delta: 1.5, depth: 2, post_note: 3, system_delta: 4 };
+    const order = { memory: 1, memory_delta: 1.5, depth: 2, lore_delta: 2.5, post_note: 3, system_delta: 4 };
     const sorted = [...tailItems].sort((a, b) => (order[a.kind] || 9) - (order[b.kind] || 9));
     const sections = [];
 
     for (const item of sorted) {
-      if (item.kind === 'system_delta' && Array.isArray(item.changes) && item.changes.length > 0) {
+      if (item.kind === 'lore_delta' && Array.isArray(item.changes) && item.changes.length > 0) {
+        const lines = formatLoreDeltaLines(item.label, item.changes);
+        if (lines.length > 0) sections.push(lines.join('\n'));
+      } else if (item.kind === 'system_delta' && Array.isArray(item.changes) && item.changes.length > 0) {
         const lines = [
           '[Updated System Values — these supersede earlier system prompt values for this turn]',
         ];
@@ -13157,6 +15181,12 @@
       appliedModules: [],
       promotedLoreCount: 0,
       replayedLoreCount: 0,
+      alwaysObservedCount: 0,
+      alwaysStrippedCount: 0,
+      alwaysDeltaFrozenCount: 0,
+      alwaysRebaselinedCount: 0,
+      cbsEvaluatedCount: ctx?.cbsEvalStats?.evaluatedMap ? ctx.cbsEvalStats.evaluatedMap.size : ctx?.evaluatedLoreMap instanceof Map ? ctx.evaluatedLoreMap.size : 0,
+      cbsChunkCalls: Number(ctx?.cbsEvalStats?.chunkCalls) || 0,
       relocatedTailCount: 0,
       staticAnchorPromotedCount: 0,
       staticAnchorReplayedCount: 0,
@@ -13241,14 +15271,21 @@
       const appliedModules = [];
       const charName = ctx?.charName || '';
       const userName = ctx?.userName || '';
+      const evaluatedLoreMap =
+        ctx?.evaluatedLoreMap instanceof Map
+          ? ctx.evaluatedLoreMap
+          : ctx?.cbsEvalStats?.evaluatedMap instanceof Map
+            ? ctx.cbsEvalStats.evaluatedMap
+            : null;
       const loreMatchers =
         (config.modules.lorebookAnchor || config.modules.tailRelocation) && Array.isArray(ctx?.lorebookEntries)
-          ? buildLoreMatchersList(ctx.lorebookEntries, charName, userName)
+          ? buildLoreMatchersList(ctx.lorebookEntries, charName, userName, { evaluatedMap: evaluatedLoreMap })
           : [];
+      const dupIds = collectDuplicateLoreIds(ctx?.lorebookEntries);
       const staticLoreMatchers =
-        config.modules.tailRelocation && Array.isArray(ctx?.lorebookEntries)
+        (config.modules.tailRelocation || config.modules.lorebookAnchor) && Array.isArray(ctx?.lorebookEntries)
           ? ctx.lorebookEntries
-              .map((lb) => buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true }))
+              .map((lb) => buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true, evaluatedMap: evaluatedLoreMap, duplicateIdSet: dupIds }))
               .filter(Boolean)
           : [];
 
@@ -13261,7 +15298,7 @@
         }
       }
 
-      // 5) Module 2: Depth 고정 주입 & 범용 장기기억 꼬리 재배치 / 스마트 분할
+      // 5) Module 2: Depth 고정 주입 & 범용 장기기억 꼬리 재배치 / 스마트 분할 (2B-auto는 Step 6.2로 후행 이동!)
       let tailRes = {
         relocatedCount: 0,
         ltmSplitStatus: '',
@@ -13270,6 +15307,7 @@
         ltmRebaselinedInPreSystem: false,
         autoDetectedLtmCount: 0,
         lastUserLtmRelocatedCount: 0,
+        sys0HadExplicitLtm: false,
       };
       if (config.modules.tailRelocation) {
         tailRes = applyTailRelocation(struct, nextState, dynamicTailItems, {
@@ -13278,6 +15316,7 @@
           loreMatchers,
           staticLoreMatchers,
           deferLoreToModule1: config.modules.lorebookAnchor,
+          hadPriorTurn,
           config,
           nowMs,
         });
@@ -13295,6 +15334,15 @@
         replayBeforeMap: new Map(),
         replayAfterMap: new Map(),
       };
+      let alwaysLoreRes = {
+        observedCount: 0,
+        strippedCount: 0,
+        deltaFrozenCount: 0,
+        blankRestoredCount: 0,
+        rebaselinedCount: 0,
+        clearedCount: 0,
+        m1StructuralAlwaysChanged: false,
+      };
       if (config.modules.lorebookAnchor) {
         loreRes = applyLorebookAnchorPromotion(
           struct,
@@ -13305,13 +15353,50 @@
           loreMatchers,
           dynamicTailItems
         );
+        // 6b) 상시 동적 CBS 로어북 3-상태 머신 (OBSERVED / TAIL_STRIPPED / DELTA_FROZEN)
+        alwaysLoreRes = applyAlwaysDynamicLoreEngine(
+          struct,
+          nextState,
+          ctx?.lorebookEntries || null,
+          dynamicTailItems,
+          {
+            charName,
+            userName,
+            chatKey,
+            nowMs,
+            evaluatedMap: evaluatedLoreMap,
+            ramAlwaysLoreCache: ctx?.ramAlwaysLoreCache || null,
+            prevObservedTurnId,
+          }
+        );
         if (
           loreRes.promotedCount > 0 ||
           loreRes.replayedCount > 0 ||
           loreRes.strippedCount > 0 ||
-          loreRes.volatileTailCount > 0
+          loreRes.volatileTailCount > 0 ||
+          alwaysLoreRes.strippedCount > 0 ||
+          alwaysLoreRes.deltaFrozenCount > 0 ||
+          alwaysLoreRes.blankRestoredCount > 0
         ) {
           appliedModules.push('lorebookAnchor');
+        }
+      }
+
+      // 6.2) M2 2B-auto 미등록·커스텀 LTM 자동 감지 (M1 후행 실행 + alwaysActive 로어북 보호!)
+      if (config.modules.tailRelocation && config.autoDetectUnknownLtm !== false) {
+        const autoRes = applyAutoDetectUnknownLtm(struct, nextState, dynamicTailItems, {
+          config,
+          loreMatchers,
+          staticLoreMatchers,
+          sys0HadExplicitLtm: tailRes.sys0HadExplicitLtm,
+          prevObservedTurnId,
+        });
+        if (autoRes.relocatedCount > 0 || autoRes.autoDetectedLtmCount > 0) {
+          tailRes.relocatedCount += autoRes.relocatedCount;
+          tailRes.autoDetectedLtmCount += autoRes.autoDetectedLtmCount;
+          if (!appliedModules.includes('tailRelocation')) {
+            appliedModules.push('tailRelocation');
+          }
         }
       }
 
@@ -13373,8 +15458,8 @@
       }
 
       // 7) Module 3: [실험적] 시스템 선두 미세변동 동결 + 꼬리 델타 패치
-      // M2 스마트 분할 재기준선 또는 체크포인트 #1 신규 자동 롤백 턴에만 M3 동결 기준선 동기화!
-      if (tailRes.ltmRebaselinedInPreSystem || sysPromoRes.newlyRolledBack) {
+      // M2 스마트 분할 재기준선, M1 상시 로어북 구조 변경(스트립/리베이스라인), 또는 체크포인트 #1 신규 자동 롤백 시 M3 기준선 동기화!
+      if (tailRes.ltmRebaselinedInPreSystem || sysPromoRes.newlyRolledBack || alwaysLoreRes.m1StructuralAlwaysChanged) {
         nextState.frozenSystemBlocks = null;
       }
       let sysRes = { status: '', frozenDiffChars: 0, frozenDiffPct: 0 };
@@ -13524,6 +15609,15 @@
       if (loreRes.promotedCount > 0 || loreRes.replayedCount > 0) {
         summaryParts.push(`로어북 앵커 ${loreRes.replayedCount}건${loreRes.promotedCount > 0 ? `(+${loreRes.promotedCount})` : ''}`);
       }
+      if (alwaysLoreRes.strippedCount > 0) {
+        summaryParts.push(`상시 동적 꼬리 분리 ${alwaysLoreRes.strippedCount}건`);
+      }
+      if (alwaysLoreRes.deltaFrozenCount > 0) {
+        summaryParts.push(`상시 로어북 스냅샷 델타 ${alwaysLoreRes.deltaFrozenCount}건`);
+      }
+      if (alwaysLoreRes.rebaselinedCount > 0) {
+        summaryParts.push(`상시 로어북 자동 리베이스라인 ${alwaysLoreRes.rebaselinedCount}건`);
+      }
       if (staticRes.replayedCount > 0 || staticRes.promotedCount > 0) {
         summaryParts.push(
           `정적 앵커 ${staticRes.replayedCount}건${staticRes.promotedCount > 0 ? `(+${staticRes.promotedCount})` : ''} · 꼬리 ~${formatNumber(finalTrailingPostEstTokens)} tok`
@@ -13576,6 +15670,10 @@
           appliedModules,
           promotedLoreCount: loreRes.promotedCount,
           replayedLoreCount: loreRes.replayedCount,
+          alwaysObservedCount: alwaysLoreRes.observedCount,
+          alwaysStrippedCount: alwaysLoreRes.strippedCount,
+          alwaysDeltaFrozenCount: alwaysLoreRes.deltaFrozenCount,
+          alwaysRebaselinedCount: alwaysLoreRes.rebaselinedCount,
           relocatedTailCount: tailRes.relocatedCount,
           staticAnchorPromotedCount: staticRes.promotedCount,
           staticAnchorReplayedCount: staticRes.replayedCount,
@@ -13661,6 +15759,9 @@
       appliedModules: Array.isArray(tel.appliedModules) ? tel.appliedModules.slice(0, 8) : [],
       promotedLoreCount: Number(tel.promotedLoreCount) || 0,
       replayedLoreCount: Number(tel.replayedLoreCount) || 0,
+      alwaysStrippedCount: Number(tel.alwaysStrippedCount) || 0,
+      alwaysDeltaFrozenCount: Number(tel.alwaysDeltaFrozenCount) || 0,
+      alwaysRebaselinedCount: Number(tel.alwaysRebaselinedCount) || 0,
       relocatedTailCount: Number(tel.relocatedTailCount) || 0,
       staticAnchorPromotedCount: Number(tel.staticAnchorPromotedCount) || 0,
       staticAnchorReplayedCount: Number(tel.staticAnchorReplayedCount) || 0,
@@ -13893,6 +15994,18 @@
     isRescuableOrphanLlmResponse,
     isRescueModelCompatible,
     matchPipeFetchLogOrphans,
+    // v0.8.0 하이브리드 CBS 매처 · 상시 동적 3-상태 엔진 · 동기 진단 Pure API
+    stripLoreDecorators,
+    scanCbsTemplate,
+    stripCbsTagsKeepingBranches,
+    parseCbsToAst,
+    evaluateCbsLorebooksSafe,
+    buildLoreMatchersList,
+    findLoreSpanInText,
+    identifyLorebookCulprit,
+    detectLorebookAction,
+    formatLoreDeltaLines,
+    clearObservedAlwaysLoreRamCache,
   };
   CoreAPI.__TEST_EXPORTS__ = CoreAPI;
   if (typeof module !== 'undefined' && module.exports) {
@@ -14671,6 +16784,7 @@
         systemPromotionState: s.systemPromotionState || null,
         baselinePreChatHashes: s.baselinePreChatHashes || null,
         postChatSystemHashes: s.postChatSystemHashes || [],
+        postSystemBaselined: Boolean(s.postSystemBaselined),
         frozenSystemBlocks: s.frozenSystemBlocks || null,
         ltmFrozenSlots: Object.fromEntries(
           Object.entries(s.ltmFrozenSlots || {}).map(([k, v]) => [
@@ -14678,6 +16792,27 @@
             {
               baselineHash: fullHashWithLen(v?.baselineText || ''),
               itemCount: v?.itemCount || 0,
+              turnsSinceBaseline: v?.turnsSinceBaseline || 0,
+            },
+          ])
+        ),
+        alwaysLoreTracker: Object.fromEntries(
+          Object.entries(s.alwaysLoreTracker || {}).map(([k, v]) => [
+            k,
+            {
+              state: v?.state || 'observed',
+              baselineHash: v?.baselineHash || '',
+              lastHash: v?.lastHash || '',
+              turnsSinceBaseline: v?.turnsSinceBaseline || 0,
+              estTokens: v?.estTokens || 0,
+            },
+          ])
+        ),
+        frozenAlwaysLore: Object.fromEntries(
+          Object.entries(s.frozenAlwaysLore || {}).map(([k, v]) => [
+            k,
+            {
+              baselineHash: v?.baselineHash || fullHashWithLen(v?.baselineText || ''),
               turnsSinceBaseline: v?.turnsSinceBaseline || 0,
             },
           ])
@@ -15222,6 +17357,16 @@
         const needLore = Boolean(assistConfig.modules.lorebookAnchor || assistConfig.modules.tailRelocation);
         const lorebookEntries = needLore ? await fetchLorebookEntriesSafe() : null;
         if (isUnloaded || !assistConfig.enabled) return messages;
+        const parseRisuChatBound =
+          typeof Risu.parseRisuChat === 'function' ? (t, o) => Risu.parseRisuChat(t, o) : null;
+        const cbsEvalStats =
+          needLore && Array.isArray(lorebookEntries) && lorebookEntries.length > 0
+            ? await evaluateCbsLorebooksSafe(lorebookEntries, parseRisuChatBound, {
+                charName: reqCharName,
+                userName: cbsHints.userName || '',
+              })
+            : null;
+        if (isUnloaded || !assistConfig.enabled) return messages;
 
         prevHadState = assistChatStates.has(reqChatKey);
         prevChatState = prevHadState ? assistChatStates.get(reqChatKey) : createEmptyChatAssistState();
@@ -15233,6 +17378,8 @@
           modelCtx,
           chatObj,
           lorebookEntries,
+          evaluatedLoreMap: cbsEvalStats?.evaluatedMap || null,
+          cbsEvalStats,
           charName: reqCharName,
           userName: cbsHints.userName || '',
           luchanLeaseActive,
@@ -17652,6 +19799,10 @@
           if (staticAnchorCount > 0) stateStatsParts.push(`정적 규칙 앵커 ${staticAnchorCount}개`);
           const frozenLtmCount = Object.keys(curChatState.ltmFrozenSlots || {}).length;
           if (frozenLtmCount > 0) stateStatsParts.push(`LTM 스마트 분할 ${frozenLtmCount}슬롯`);
+          const alwaysFrozenCount = Object.keys(curChatState.frozenAlwaysLore || {}).length;
+          if (alwaysFrozenCount > 0) stateStatsParts.push(`상시 로어북 스냅샷 델타 ${alwaysFrozenCount}개`);
+          const alwaysTrackedCount = Object.keys(curChatState.alwaysLoreTracker || {}).length;
+          if (alwaysTrackedCount > 0) stateStatsParts.push(`상시 CBS 감시 ${alwaysTrackedCount}개`);
           if (curChatState.sys0SuffixTracker?.confirmCount >= 2) stateStatsParts.push(`미등록 LTM 후미 감지 활성`);
           if (curChatState.windowStartChatId) stateStatsParts.push(`윈도우 핀 활성`);
           if (curChatState.frozenSystemBlocks) stateStatsParts.push(`시스템 기준선 동결 중`);
@@ -17788,12 +19939,13 @@
             <div class="ag-assist-row">
               <div style="flex:1;min-width:200px;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
-                  <span>1. 턴-앵커 기반 동적 로어북 Append-Only 승격</span>
+                  <span>1. 턴-앵커 기반 동적 로어북 Append-Only 승격 · 상시 CBS 보호</span>
                   <span class="ag-badge ag-badge-info">injected_before_cache</span>
                   <span class="ag-badge ag-badge-info">removed_block</span>
+                  <span class="ag-badge ag-badge-info">lorebook_cbs_mutated</span>
                 </div>
                 <div class="ag-setting-desc">
-                  상시 활성(<code>alwaysActive</code>) 로어북은 선두에 유지하고, 키워드·조건부 동적 로어북만 처음 발동한 턴 앵커에 <code>role: 'user'</code>로 영구 고정합니다. 비활성화되거나 재발동해도 앞쪽 프리픽스가 깨지지 않습니다.
+                  키워드·조건부 동적 로어북(중첩 CBS 포함)은 처음 발동한 턴 앵커에 <code>role: 'user'</code>로 영구 고정하고, 내부 CBS 변수가 매 턴 바뀌는 상시 활성(<code>alwaysActive</code>) 로어북은 크기와 꼬리 예산에 따라 꼬리 분리 또는 중립 스냅샷 델타로 자동 보호합니다.
                 </div>
               </div>
               <input type="checkbox" id="ag-assist-mod-lorebook" ${assistConfig.modules.lorebookAnchor ? 'checked' : ''} ${disabledAttr} />
