@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.0` | 오프라인 KV 캐시 감시관 + 하이브리드 CBS 로어북 매처(`1C` 안전 청크 평가·`1B` 정적 AST 폴백·RisuAI 176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`·중립 사실형 스냅샷 델타·25턴/25% 자동 리베이스라인) + `@@depth 0` 랜덤 이벤트 즉시 꼬리 이관 + `mutated_cbs` 정밀 진단 + 공식 RisuAI Tauri `pipeFetchLog` 밀림 고아 응답 5중 가드 자동 회수(`밀림 복구`) + 웹·Node 로컬리스 `nativeFetch` `프리픽스 감시 모드` UX + 화이트리스트 2중 메인 채팅 판별 + PocketRisu 2MB 로그 절단 2단계 자동 복구 + Gemini 암시적 캐싱 보정(전체 해시·LTM 중첩/경계 보호·2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·Step 0 저장소 보호·외부 LTM 이중 절삭 회피) + 프라이버시 전 경로 마스킹 및 범용 장기기억(LTM) 호환 엔진 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.1` | 오프라인 KV 캐시 감시관 + 하이브리드 CBS 로어북 매처(`1C` 안전 청크 평가·`1B` 정적 AST 폴백·RisuAI 176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`·중립 사실형 스냅샷 델타·25턴/25% 자동 리베이스라인) + `@@depth 0` 랜덤 이벤트 즉시 꼬리 이관 + `mutated_cbs` 정밀 진단 + 대형 로어북 앵커 200건 앞단 불변 보호 및 512KB 2단계 폴백 저장(`v0.8.1`) + 공식 RisuAI Tauri `pipeFetchLog` 밀림 고아 응답 5중 가드 자동 회수(`밀림 복구`) + 웹·Node 로컬리스 `nativeFetch` `프리픽스 감시 모드` UX + 화이트리스트 2중 메인 채팅 판별 + PocketRisu 2MB 로그 절단 2단계 자동 복구 + Gemini 암시적 캐싱 보정(전체 해시·LTM 중첩/경계 보호·2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·Step 0 저장소 보호·외부 LTM 이중 절삭 회피) + 프라이버시 전 경로 마스킹 및 범용 장기기억(LTM) 호환 엔진 |
 
 ---
 
@@ -32,6 +32,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
   - **공식 RisuAI Tauri 밀림 자동 회수 & 웹·Node 프리픽스 감시 모드 (`v0.7.10`)**: Tauri 데스크톱 앱에서 `pipeFetchLog` 인덱스 `0` 고정 버그로 앞쪽 비채팅·빈바디 슬롯에 잘못 덮어쓰인 고아 LLM 응답을 방향·유일성·토큰 규모(`0.35x..2.8x`)·포맷·모델 티어 5중 가드로 검증해 뒤쪽 `Streamed Fetch` 턴으로 자동 복구(`밀림 복구` 배지)합니다. 또한 공식 RisuAI 웹·Node 로컬리스 `nativeFetch`처럼 서버 실측이 0건인 환경에서는 `프리픽스 감시 모드`로 전환해 로컬 프리픽스 일치율·유지 프리픽스(추정)·최근 분기 지점·캐시 보정 상태를 전면 KPI로 표시합니다.
   - **대규모 무결성·정확도·저장소 안정화 (`v0.7.11`)**: `beforeRequest` 캐시 보정의 인라인 LTM 중첩·줄 시작 경계 보호 및 전체 해시(`fullHashWithLen`) 전환으로 1KB 초과 로어북·LTM·상태창 편집 반영 누락과 안내 태그 캐릭터 카드 오추출을 원천 차단했습니다. 플로팅 위젯 드래그 `epoch` 격리, 이중·삼중 이스케이프 JSON URL·`\"` 시크릿 선형 마스킹, 장치 설정 저장소 손상 시 보호 모드 복구 배너·초기화 버튼 신설, Anthropic + `total_tokens` 게이트웨이 및 장기 RP 말미 감정 지침·PocketRisu 2MB 비-SSE 응답 정확도까지 보강했습니다.
   - **동적 CBS · 상시 가변 로어북 완전 자동 보정 (`v0.8.0`)**: 선두 `@@` 제거 + O(n) 균형 CBS 스캐너(RisuAI 공식 대소문자·`_`·`-`·공백 무시 정규화 및 인라인·블록형 위험 매크로 차단)와 소형 청크 난수 센티넬 평가(`1C`) + 정적 AST 폴백(`1B`)으로 중첩 CBS 키워드 로어북과 `mode: 'child'`/`@@additional_keys`를 구출합니다. Turn 1 무변조 관측으로 정적 설정 로어북 오탐을 `0%`로 막은 뒤 실제 변동이 감지된 상시(`alwaysActive`) CBS 로어북을 크기·누적 꼬리 예산(`<= 1,400 tok`)에 따라 `TAIL_STRIPPED` 또는 `DELTA_FROZEN`(Turn-1 인플레이스 복원 + 중립 사실형 스냅샷 델타 + 25턴/25% 자동 리베이스라인)으로 자동 보호하고, Turn 2+ 신규 `post` `role: 'system'`(`@@depth 0` `{{roll}}` 등)은 즉시 꼬리로 이관합니다. 보정 OFF 상태에서도 `WeakMap` 기반 32KB 앵커 진단으로 상시 CBS 내부 변동(`mutated_cbs`)을 정확히 지목하며, 저장소 Step 0 우선 정리·`2B-auto` Step 6.2 재배치·M3 동기화까지 함께 봉합했습니다.
+  - **대형 로어북 앵커 앞단 불변 보호 · 512KB 2단계 저장 핫픽스 (`v0.8.1`)**: 동적 로어북이 60건을 초과할 때 앞단 앵커를 `slice(-60)`으로 잘라내며 매 턴 첫 앵커가 밀려나던 무한 회전초밥 버그를 근본 수정했습니다. `MAX_LORE_ANCHORS`를 `200`건으로 상향하고, 상한 도달 시에도 기존 앞단 앵커를 절대 삭제하지 않고 초과 항목만 꼬리로 무유실 우회합니다. 또한 보정 저장소 한도를 `512 KB`로 확장(`QuotaExceededError` 시 `60 KB` 안전 폴백 1회 재시도)하고, 용량 축소 시 타 채팅방을 우선 정리하며 단일 방 축소에서도 `pop()`으로 뒤쪽부터 줄여 앞단 캐시 프리픽스를 보호합니다. 키워드 로어북을 나중에 상시(`alwaysActive`)로 전환했을 때 기존 `loreLedger`와 중복 주입되는 문제도 함께 정리했습니다.
 - **옵트인 Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
   - 동적 로어북 턴-앵커 승격(M1), Depth·장기기억 꼬리 재배치 및 대형 LTM 스마트 프리픽스+델타 분할(M2), 시스템 선두 미세변동 동결(M3, 실험), 올인원 청크 단위 슬라이딩 윈도우(M4 · `15~30%` · 자동 감지 및 수동 상한 `8,000~2,000,000 tok` · `assistant` 고아 정렬 · `cachePoint` 승계 · LTM 요약 컷 이중 절삭 자동 회피).
   - M1/M2 정적 꼬리·Depth 카드 1회 앞단 고정 앵커링으로 Gemini 4 `2,049` 토큰 데드존 자동 억제.
@@ -58,7 +59,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`224/224 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`228/228 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs

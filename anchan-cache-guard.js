@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.8.0
+//@version 0.8.1
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.0
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.1
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,14 +40,14 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.8.0';
+  const PLUGIN_VERSION = '0.8.1';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
   const LUCHAN_LEASE_TTL_MS = 15000; // Lu-chan 12,000ms lease + 3,000ms grace
   const MAX_ASSIST_CHATS = 12;
   const MAX_ASSIST_TELEMETRY_HISTORY = 10;
-  const MAX_LORE_ANCHORS = 60;
+  const MAX_LORE_ANCHORS = 200;
   const MAX_STATIC_ANCHORS = 40;
   const GEMINI4_DEADZONE_TOKENS = 2049;
   const GEMINI4_TAIL_SAFE_BUDGET_TOKENS = 1400;
@@ -66,7 +66,8 @@
   const CBS_EVAL_CHUNK_MAX_ITEMS = 6;
   const CBS_EVAL_CHUNK_MAX_CHARS = 20000;
   const MAX_ASSIST_ROOM_OVERRIDES = 30;
-  const MAX_ASSIST_STORAGE_BYTES = 60000;
+  const MAX_ASSIST_STORAGE_BYTES = 512000;
+  const FALLBACK_ASSIST_STORAGE_BYTES = 60000;
   const MAX_CUSTOM_LTM_RULES = 20;
   const MAX_LTM_FROZEN_SLOTS = 4;
   const MAX_PRIORITY_PROMOTIONS_PER_SESSION = 12;
@@ -8571,7 +8572,7 @@
               typeof e.text === 'string' &&
               e.text
           )
-          .slice(-MAX_LORE_ANCHORS)
+          .slice(0, MAX_LORE_ANCHORS)
           .map((e) => ({
             anchorId: String(e.anchorId),
             position: e.position === 'after' ? 'after' : 'before',
@@ -8888,14 +8889,14 @@
       ordered[0][1].ltmFrozenSlots = {};
       ordered[0][1].staticTailCandidates = {};
     }
-    // 1단계: 오래된 방부터 loreLedger / staticAnchorLedger 축소
+    // 1단계: 오래된 방(i >= 1)부터 loreLedger / staticAnchorLedger 축소 (현재 방 index 0 원장 보호 + 앞단 앵커 보존)
     for (let i = ordered.length - 1; i >= 1 && measure() > capBytes; i--) {
       ordered[i][1].staticAnchorLedger = [];
     }
-    for (let i = ordered.length - 1; i >= 0 && measure() > capBytes; i--) {
+    for (let i = ordered.length - 1; i >= 1 && measure() > capBytes; i--) {
       const st = ordered[i][1];
       if (st.loreLedger.length > 10) {
-        st.loreLedger = st.loreLedger.slice(-10);
+        st.loreLedger = st.loreLedger.slice(0, 10);
       }
     }
     // 2단계: 오래된 방의 frozenSystemBlocks 정리 (최신 1개 방은 보존 시도)
@@ -8907,14 +8908,14 @@
     while (ordered.length > 1 && measure() > capBytes) {
       ordered.pop();
     }
-    // 4단계: 단일 방이 한도를 초과하면 loreLedger / staticAnchorLedger 오래된 항목부터 축소
+    // 4단계: 단일 방이 한도를 초과하면 loreLedger / staticAnchorLedger 뒤쪽(최신) 항목부터 pop() 축소해 앞단 프리픽스 보존
     if (ordered.length === 1 && measure() > capBytes) {
       const st = ordered[0][1];
       while (st.loreLedger.length > 0 && measure() > capBytes) {
-        st.loreLedger.shift();
+        st.loreLedger.pop();
       }
       while (Array.isArray(st.staticAnchorLedger) && st.staticAnchorLedger.length > 0 && measure() > capBytes) {
-        st.staticAnchorLedger.shift();
+        st.staticAnchorLedger.pop();
       }
       if (measure() > capBytes) {
         st.frozenSystemBlocks = null;
@@ -13443,6 +13444,25 @@
     // 생존한 앵커에 속한 기존 레저만 유지 (되감기·윈도우 절삭 턴 자동 정리)
     state.loreLedger = (state.loreLedger || []).filter((e) => survivingIdSet.has(e.anchorId));
 
+    // 키워드 -> 상시(alwaysActive) 전환된 로어북은 #1(system) 상시 경로 및 Step 6b로 이관되므로 기존 loreLedger 중복 주입 정리
+    if (Array.isArray(lorebookEntries) && lorebookEntries.length > 0 && state.loreLedger.length > 0) {
+      const dupIds = collectDuplicateLoreIds(lorebookEntries);
+      const activeAlwaysKeySet = new Set();
+      for (const lb of lorebookEntries) {
+        if (!lb || lb.mode === 'folder' || lb.enabled === false) continue;
+        if (typeof lb.content === 'string' && hasDontActivateLoreDecorator(lb.content)) continue;
+        if (!isAlwaysActiveLorebook(lb)) continue;
+        activeAlwaysKeySet.add(buildLoreEntryStableKey(lb, dupIds));
+      }
+      if (activeAlwaysKeySet.size > 0) {
+        state.loreLedger = state.loreLedger.filter((e) => !activeAlwaysKeySet.has(e.key));
+      }
+    }
+
+    if (state.loreLedger.length > MAX_LORE_ANCHORS) {
+      state.loreLedger = state.loreLedger.slice(0, MAX_LORE_ANCHORS);
+    }
+
     // 동적 로어북 매처 구축 (긴 항목 우선)
     const matchers = Array.isArray(prebuiltMatchers) ? prebuiltMatchers : buildLoreMatchersList(lorebookEntries, charName, userName);
 
@@ -13670,6 +13690,18 @@
           continue;
         }
       }
+      if (state.loreLedger.length >= MAX_LORE_ANCHORS) {
+        // 상한 도달 시 앞단 캐시 앵커는 절대 축출하지 않고 초과 항목만 동적 꼬리로 우회 (무한 회전초밥 차단)
+        if (Array.isArray(dynamicTailItems)) {
+          dynamicTailItems.push({
+            kind: 'depth',
+            label: ex.label || '초과 로어북',
+            text: ex.text,
+          });
+        }
+        volatileTailCount++;
+        continue;
+      }
       const newEntry = {
         anchorId: currentAnchorId,
         position: currentAnchorPos,
@@ -13685,7 +13717,7 @@
     }
 
     if (state.loreLedger.length > MAX_LORE_ANCHORS) {
-      state.loreLedger = state.loreLedger.slice(-MAX_LORE_ANCHORS);
+      state.loreLedger = state.loreLedger.slice(0, MAX_LORE_ANCHORS);
     }
 
     // 4) 생존 레저를 각 (anchorId, position)별로 결정론적 재생 맵으로 구축
@@ -16962,13 +16994,23 @@
               persistableStates.set(k, v);
             }
           }
-          const payload = {
-            schemaVersion: 1,
-            config: normalizeAssistConfig(assistConfig),
-            chatStates: trimAssistStateMapForStorage(persistableStates, MAX_ASSIST_STORAGE_BYTES),
-          };
-          const written = await stg.setItem(STORAGE_KEY_ASSIST, JSON.stringify(payload));
-          if (written === false) return false;
+          const normalizedCfg = normalizeAssistConfig(assistConfig);
+          const overheadBytes = utf8ByteLength(
+            JSON.stringify({ schemaVersion: 1, config: normalizedCfg, chatStates: {} })
+          );
+          let ok = false;
+          for (const capBytes of [MAX_ASSIST_STORAGE_BYTES, FALLBACK_ASSIST_STORAGE_BYTES]) {
+            const payload = {
+              schemaVersion: 1,
+              config: normalizedCfg,
+              chatStates: trimAssistStateMapForStorage(persistableStates, Math.max(8192, capBytes - overheadBytes)),
+            };
+            try {
+              const written = await stg.setItem(STORAGE_KEY_ASSIST, JSON.stringify(payload));
+              if (written !== false) { ok = true; break; }
+            } catch {}
+          }
+          if (!ok) return false;
           if (opts?.forceReset) {
             assistStorageLoadFailed = false;
             assistStorageError = '';

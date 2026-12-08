@@ -18982,4 +18982,357 @@ test('T224: v0.8.0 B1+B2+L1 blocks branch separator over-absorption, normalizes 
   assert.ok(hitL1.text.includes('Mandatory Header Line Below') && !hitL1.text.includes('[Post]'));
 });
 
+// =========================================================================
+// v0.8.1 실전 핫픽스 회귀 테스트 (T225 ~ T228)
+// =========================================================================
+
+// T225. [MAX_LORE_ANCHORS=200 + Keep-Front + Overflow-to-Tail] 202개 동적 로어북 3턴 연속 시 앞단 200건 바이트 100% 불변 + 초과 2건 꼬리 우회 (무한 회전초밥 차단)
+test('T225: v0.8.1 keeps first 200 loreLedger anchors byte-immutable across 3 turns with 202 active lorebooks and routes overflow 2 to tail with promotedLoreCount=0', () => {
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+  };
+  const loreEntries = Array.from({ length: 202 }, (_, i) => {
+    const num = String(i).padStart(3, '0');
+    return {
+      id: `t225_lb_${num}`,
+      comment: `DynLore_${num}`,
+      key: `kw_${num}`,
+      alwaysActive: false,
+      mode: 'normal',
+      content: `[LoreEntry_${num}] Detailed historical chronicle record number ${num} for kingdom archive verification.`,
+    };
+  });
+  const sysWith202 = `Base System Directive.\n\n${loreEntries.map((lb) => lb.content).join('\n\n')}`;
+
+  // Turn 1: 200건 앵커 승격 + 초과 2건(200, 201) 꼬리 우회
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: sysWith202 },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 user message' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't225:202',
+      assistConfig: cfg,
+      chatState: core.createEmptyChatAssistState(),
+      modelCtx: gem,
+      lorebookEntries: loreEntries,
+    }
+  );
+  assert.equal(r1.nextChatState.loreLedger.length, 200, 'loreLedger must cap at 200 entries');
+  assert.equal(r1.telemetry.promotedLoreCount, 200, 'Turn 1 should promote first 200 lorebooks');
+  assert.equal(r1.nextChatState.loreLedger[0].key, 'lb:id:t225_lb_000', 'Index 0 must be oldest front anchor');
+  assert.equal(r1.nextChatState.loreLedger[199].key, 'lb:id:t225_lb_199', 'Index 199 must be 200th anchor');
+  assert.ok(r1.telemetry.appliedModules.includes('lorebookAnchor'), 'lorebookAnchor must be recorded in appliedModules');
+  assert.equal(r1.messages[0].content.includes('[LoreEntry_200]'), false, 'Overflow lore 200 must be stripped from pre system');
+  assert.equal(r1.messages[0].content.includes('[LoreEntry_201]'), false, 'Overflow lore 201 must be stripped from pre system');
+  const r1TailText = r1.messages[r1.messages.length - 1].content;
+  assert.ok(
+    r1TailText.includes('[LoreEntry_200]') && r1TailText.includes('[LoreEntry_201]'),
+    'Overflow 2 lorebooks must be preserved in dynamic tail without data loss'
+  );
+
+  // Turn 2: 동일 202건 유지 -> promotedLoreCount === 0, 앞단 200건 바이트 100% 불변, 초과 2건 꼬리 우회
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: sysWith202 },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 user message' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 assistant reply' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 user message' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't225:202',
+      assistConfig: cfg,
+      chatState: r1.nextChatState,
+      modelCtx: gem,
+      lorebookEntries: loreEntries,
+    }
+  );
+  assert.equal(r2.telemetry.promotedLoreCount, 0, 'Turn 2 must have promotedLoreCount === 0 (no 200(+2) conveyor belt loop)');
+  assert.deepEqual(r2.nextChatState.loreLedger, r1.nextChatState.loreLedger, 'Turn 2 loreLedger must be 100% identical to Turn 1');
+  assert.equal(r2.messages[0].content, r1.messages[0].content, 'Turn 2 system[0] prefix must be byte-identical to Turn 1');
+  const r1U1Idx = r1.messages.findIndex((m) => m.memo === 'u1');
+  const r2U1Idx = r2.messages.findIndex((m) => m.memo === 'u1');
+  assert.equal(r2U1Idx, r1U1Idx, 'u1 anchor index must remain identical on Turn 2');
+  for (let i = 0; i <= r1U1Idx; i++) {
+    assert.equal(r2.messages[i].content, r1.messages[i].content, `Prefix message[${i}] must be byte-identical on Turn 2`);
+  }
+  const r2TailText = r2.messages[r2.messages.length - 1].content;
+  assert.ok(
+    r2TailText.includes('[LoreEntry_200]') && r2TailText.includes('[LoreEntry_201]'),
+    'Turn 2 overflow 2 lorebooks must remain preserved in dynamic tail'
+  );
+
+  // Turn 3: 연속 3턴에서도 동일 불변식 유지
+  const r3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: sysWith202 },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 user message' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 assistant reply' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 user message' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Turn 2 assistant reply' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Turn 3 user message' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't225:202',
+      assistConfig: cfg,
+      chatState: r2.nextChatState,
+      modelCtx: gem,
+      lorebookEntries: loreEntries,
+    }
+  );
+  assert.equal(r3.telemetry.promotedLoreCount, 0, 'Turn 3 must have promotedLoreCount === 0');
+  assert.deepEqual(r3.nextChatState.loreLedger, r1.nextChatState.loreLedger, 'Turn 3 loreLedger must stay 100% immutable');
+  for (let i = 0; i <= r1U1Idx; i++) {
+    assert.equal(r3.messages[i].content, r1.messages[i].content, `Prefix message[${i}] must be byte-identical on Turn 3`);
+  }
+  const r3TailText = r3.messages[r3.messages.length - 1].content;
+  assert.ok(
+    r3TailText.includes('[LoreEntry_200]') && r3TailText.includes('[LoreEntry_201]'),
+    'Turn 3 overflow 2 lorebooks must remain preserved in dynamic tail'
+  );
+
+  // normalizeChatAssistState also keeps front 200 entries (slice(0, 200), not slice(-200))
+  const oversizedRaw = {
+    loreLedger: Array.from({ length: 205 }, (_, i) => ({
+      anchorId: 'u1',
+      position: 'before',
+      key: `lb:norm_${i}`,
+      label: `N${i}`,
+      text: `Norm lore body ${i}`,
+    })),
+  };
+  const norm = core.normalizeChatAssistState(oversizedRaw);
+  assert.equal(norm.loreLedger.length, 200);
+  assert.equal(norm.loreLedger[0].key, 'lb:norm_0', 'normalizeChatAssistState must preserve front anchor index 0');
+  assert.equal(norm.loreLedger[199].key, 'lb:norm_199', 'normalizeChatAssistState must keep indices 0..199');
+});
+
+// T226. [512KB Storage Budget + Front-Preserving Trim] 기본 512KB 대형 방 무손실 보존 + 강제 초과 시 타 방 우선 정리 + 단일 방 pop() 앞단 앵커 보존
+test('T226: v0.8.1 preserves large room (80 lore + frozenAlwaysLore) under 512KB default budget and trims older rooms first / current room via pop() keeping front index 0', () => {
+  const bigCur = core.normalizeChatAssistState({
+    updatedAt: 5000,
+    loreLedger: Array.from({ length: 80 }, (_, i) => ({
+      anchorId: `u_${i}`,
+      position: 'before',
+      key: `lb:big_${i}`,
+      label: `BigLore_${i}`,
+      text: `Lore_${String(i).padStart(2, '0')}: ` + 'A'.repeat(1150),
+    })),
+    frozenAlwaysLore: {
+      'lb:always_1': { baselineText: 'F'.repeat(12000), label: 'BigAlways', turnsSinceBaseline: 2, updatedAt: 5000 },
+    },
+  });
+  const trimmedDefault = core.trimAssistStateMapForStorage({ cur: bigCur });
+  const defaultBytes = Buffer.byteLength(JSON.stringify(trimmedDefault), 'utf8');
+  assert.ok(defaultBytes > 90000 && defaultBytes <= 512000, `Large room (~110KB) must fit cleanly under 512KB default budget (got ${defaultBytes}B)`);
+  assert.equal(trimmedDefault.cur.loreLedger.length, 80, 'All 80 loreLedger anchors must be preserved losslessly under 512KB default');
+  assert.equal(Object.keys(trimmedDefault.cur.frozenAlwaysLore).length, 1, 'frozenAlwaysLore must be preserved losslessly under 512KB default');
+
+  // 작은 capBytes 강제 초과: 타 방(old) 우선 정리해 현재 방(cur) loreLedger 전체 보호
+  const curRoom = core.normalizeChatAssistState({
+    updatedAt: 2000,
+    loreLedger: Array.from({ length: 20 }, (_, i) => ({
+      anchorId: `u_${i}`,
+      position: 'before',
+      key: `lb:cur_${i}`,
+      label: `Cur_${i}`,
+      text: `CurBody_${i}_` + 'C'.repeat(900),
+    })),
+  });
+  const oldRoom = core.normalizeChatAssistState({
+    updatedAt: 1000,
+    loreLedger: Array.from({ length: 15 }, (_, i) => ({
+      anchorId: `ou_${i}`,
+      position: 'before',
+      key: `lb:old_${i}`,
+      label: `Old_${i}`,
+      text: `OldBody_${i}_` + 'O'.repeat(900),
+    })),
+  });
+  const trimmedMulti = core.trimAssistStateMapForStorage({ cur: curRoom, old: oldRoom }, 28000);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmedMulti), 'utf8') <= 28000);
+  assert.equal(trimmedMulti.cur.loreLedger.length, 20, 'Older rooms must be trimmed/evicted before cutting current room loreLedger');
+  assert.equal(trimmedMulti.cur.loreLedger[0].key, 'lb:cur_0');
+
+  // 단일 방 자체도 capBytes 초과 시 뒤쪽(최신)부터 pop()하여 앞단 index 0..k-1 끝까지 보존
+  const trimmedTight = core.trimAssistStateMapForStorage({ cur: curRoom, old: oldRoom }, 12000);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmedTight), 'utf8') <= 12000, 'Tight cap must be strictly enforced');
+  assert.equal(trimmedTight.old, undefined, 'Old room must be evicted before trimming current room');
+  assert.ok(
+    trimmedTight.cur.loreLedger.length > 0 && trimmedTight.cur.loreLedger.length < 20,
+    `Expected partial front-preserved loreLedger, got ${trimmedTight.cur.loreLedger.length}`
+  );
+  for (let i = 0; i < trimmedTight.cur.loreLedger.length; i++) {
+    assert.equal(
+      trimmedTight.cur.loreLedger[i].key,
+      `lb:cur_${i}`,
+      `pop() trimming must preserve front anchor index ${i} in order`
+    );
+  }
+});
+
+// T227. [2-Stage Storage Fallback] 512KB 1차 저장이 QuotaExceededError를 던질 때 60KB 안전 폴백 1회 재시도로 저장 성공 및 <=60,000B 준수
+await asyncTest('T227: v0.8.1 saveAssistStorage retries once with 60KB fallback when 512KB setItem throws QuotaExceededError', async () => {
+  const loreEntries = Array.from({ length: 85 }, (_, i) => {
+    const num = String(i).padStart(2, '0');
+    return {
+      id: `t227_lb_${num}`,
+      comment: `QuotaLore_${num}`,
+      key: `qk_${num}`,
+      alwaysActive: false,
+      mode: 'normal',
+      content: `[QuotaLore_${num}] ` + 'Q'.repeat(1050),
+    };
+  });
+  const sysContent = `System Root.\n\n${loreEntries.map((lb) => lb.content).join('\n\n')}`;
+  const h = createMockRuntimeHarness({
+    startNow: 1766300000000,
+    chatObj: {
+      id: 'chat_t227',
+      note: '',
+      message: [{ role: 'user', chatId: 'u1', data: 'quota test', generationInfo: { model: 'gemini-4-carbon' } }],
+    },
+    lorebookEntries: loreEntries,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        schemaVersion: 1,
+        config: { ...core.createDefaultAssistConfig(), enabled: true, modelScope: 'all' },
+        chatStates: {},
+      }),
+    },
+  });
+  try {
+    await h.bootSettle();
+    const risu = h.sandbox.Risuai;
+    const origSet = risu.pluginStorage.setItem.bind(risu.pluginStorage);
+    const attemptSizes = [];
+    let quotaThrownCount = 0;
+    risu.pluginStorage.setItem = async (k, v) => {
+      if (k === 'anchan_cache_guard_assist_v1') {
+        const bytes = Buffer.byteLength(String(v), 'utf8');
+        attemptSizes.push(bytes);
+        if (bytes > 60000) {
+          quotaThrownCount++;
+          const err = new Error('QuotaExceededError: storage quota exceeded');
+          err.name = 'QuotaExceededError';
+          throw err;
+        }
+      }
+      return origSet(k, v);
+    };
+
+    const msgs = [
+      { role: 'system', content: sysContent },
+      { role: 'user', memo: 'u1', removable: true, content: 'quota test' },
+    ];
+    await h.runBeforeRequest(msgs, 'model');
+
+    assert.equal(quotaThrownCount, 1, 'First 512KB write attempt (>60KB) should hit QuotaExceededError once');
+    assert.equal(attemptSizes.length, 2, 'saveAssistStorage must retry exactly once with 60KB fallback');
+    assert.ok(attemptSizes[0] > 60000, `First attempt should exceed 60KB (got ${attemptSizes[0]}B)`);
+    assert.ok(attemptSizes[1] <= 60000, `Fallback retry payload must strictly stay <= 60,000B (got ${attemptSizes[1]}B)`);
+
+    const persistedRaw = await risu.pluginStorage.getItem('anchan_cache_guard_assist_v1');
+    assert.ok(persistedRaw && Buffer.byteLength(persistedRaw, 'utf8') <= 60000, 'Persisted fallback payload must be saved and <= 60,000B');
+    const persisted = JSON.parse(persistedRaw);
+    const savedRoomKey = Object.keys(persisted.chatStates)[0];
+    assert.ok(savedRoomKey && persisted.chatStates[savedRoomKey].loreLedger.length > 0, 'Fallback save must retain front loreLedger anchors');
+    assert.equal(
+      persisted.chatStates[savedRoomKey].loreLedger[0].key,
+      'lb:id:t227_lb_00',
+      'Fallback pop() trim must keep oldest front anchor index 0 intact'
+    );
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// T228. [Keyword -> AlwaysActive Transition] Turn 1 키워드 앵커 고정 후 Turn 2 alwaysActive 전환 시 loreLedger 정리 및 중복 주입 0건 검증
+test('T228: v0.8.1 purges loreLedger entry when a keyword lorebook transitions to alwaysActive, preventing duplicate injection alongside system[0]', () => {
+  const gem = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+  const cfg = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+  };
+  const heroBody = '[용사 전설] 고대 왕국의 첫 번째 용사는 은빛 검으로 어둠의 탑을 봉인하고 성문을 지켰다.';
+  const guildBody = '[길드 헌장] 모든 정회원은 의뢰 보수의 십분의 일을 협회 공용 금고에 납부해야 한다.';
+  const lbHeroKw = {
+    id: 't228_hero',
+    comment: 'HeroLegend',
+    key: '용사',
+    alwaysActive: false,
+    mode: 'normal',
+    content: heroBody,
+  };
+  const lbGuildKw = {
+    id: 't228_guild',
+    comment: 'GuildCharter',
+    key: '길드',
+    alwaysActive: false,
+    mode: 'normal',
+    content: guildBody,
+  };
+
+  // Turn 1: 두 키워드 로어북 모두 loreLedger에 고정
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Base World.\n\n${heroBody}\n\n${guildBody}` },
+      { role: 'user', memo: 'u1', removable: true, content: '용사와 길드에 대해 알려줘' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't228:trans',
+      assistConfig: cfg,
+      chatState: core.createEmptyChatAssistState(),
+      modelCtx: gem,
+      lorebookEntries: [lbHeroKw, lbGuildKw],
+    }
+  );
+  assert.equal(r1.nextChatState.loreLedger.length, 2, 'Turn 1 must anchor both keyword lorebooks');
+  assert.equal(r1.messages[0].content.includes('[용사 전설]'), false, 'Turn 1 keyword lore must be stripped from system[0]');
+
+  // Turn 2: lbHero를 alwaysActive: true로 전환!
+  const lbHeroAlways = { ...lbHeroKw, alwaysActive: true, mode: 'constant' };
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: `Base World.\n\n${heroBody}\n\n${guildBody}` },
+      { role: 'user', memo: 'u1', removable: true, content: '용사와 길드에 대해 알려줘' },
+      { role: 'assistant', memo: 'a1', removable: true, content: '옛날에 용사가 있었습니다.' },
+      { role: 'user', memo: 'u2', removable: true, content: '계속 이야기해줘' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't228:trans',
+      assistConfig: cfg,
+      chatState: r1.nextChatState,
+      modelCtx: gem,
+      lorebookEntries: [lbHeroAlways, lbGuildKw],
+    }
+  );
+  assert.equal(
+    r2.nextChatState.loreLedger.some((e) => e.key === 'lb:id:t228_hero'),
+    false,
+    'Transitioned alwaysActive lorebook must be purged from loreLedger'
+  );
+  assert.equal(
+    r2.nextChatState.loreLedger.some((e) => e.key === 'lb:id:t228_guild'),
+    true,
+    'Unchanged keyword lorebook must remain anchored in loreLedger'
+  );
+  assert.ok(r2.messages[0].content.includes('[용사 전설]'), 'Transitioned alwaysActive lorebook must stay in system[0]');
+  const heroOccurrences = r2.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('[용사 전설]') ? 1 : 0),
+    0
+  );
+  assert.equal(heroOccurrences, 1, 'Transitioned alwaysActive lorebook must appear exactly once (zero duplicate injection)');
+});
+
 console.log(`\nALL ${passed} TESTS PASSED!`);
