@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.8.1
+//@version 0.8.2
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.1
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.2
  *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
@@ -40,7 +40,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.8.1';
+  const PLUGIN_VERSION = '0.8.2';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
@@ -69,7 +69,9 @@
   const MAX_ASSIST_STORAGE_BYTES = 512000;
   const FALLBACK_ASSIST_STORAGE_BYTES = 60000;
   const MAX_CUSTOM_LTM_RULES = 20;
-  const MAX_LTM_FROZEN_SLOTS = 4;
+  const MAX_LTM_FROZEN_SLOTS = 6;
+  const MAX_LTM_FROZEN_SLOT_BYTES = 96000;
+  const MAX_LTM_FROZEN_ROOM_BYTES = 128000;
   const MAX_PRIORITY_PROMOTIONS_PER_SESSION = 12;
   const PRIORITY_PROMOTE_COOLDOWN_MS = 8000;
   const MAX_HISTORY_ITEMS = 30;
@@ -1513,6 +1515,9 @@
     };
   }
 
+  const STD_LLM_URL_RE =
+    /(?::(?:stream)?generateContent\b|\/v1(?:beta)?\/(?:chat\/completions|messages|responses|interactions)\b|\/models\/[^/?#]+:(?:stream)?generateContent\b)/i;
+
   function detectNonChatMediaType(parsed0, bodyCandidate, urlStr, model) {
     const u = String(urlStr || '');
     const m = String(model || '');
@@ -1578,10 +1583,13 @@
       return 'rerank';
     }
     if (
-      /^plugin:\/\//i.test(u) &&
       Array.isArray(b.prompt_chat) &&
       !Array.isArray(b.contents) &&
-      !Array.isArray(b.messages)
+      !Array.isArray(b.messages) &&
+      b.input === undefined &&
+      (/^plugin:\/\//i.test(u) ||
+        (!STD_LLM_URL_RE.test(u) &&
+          (b.mode !== undefined || b.structured_output !== undefined || b.max_tokens !== undefined)))
     ) {
       return 'plugin_bridge';
     }
@@ -1620,7 +1628,13 @@
 
     // 헤드 기반 비채팅 구조 배제 (프록시 경유 시 URL이 일반 릴레이여도 오수용 차단)
     if (!hasContentsKey && !hasMessagesKey) {
-      if (/^plugin:\/\//i.test(urlStr) && /"prompt_chat"\s*:\s*\[/.test(head)) {
+      if (
+        !hasInputKey &&
+        /"prompt_chat"\s*:\s*\[/.test(head) &&
+        (/^plugin:\/\//i.test(urlStr) ||
+          (!STD_LLM_URL_RE.test(urlStr) &&
+            /"(?:mode|structured_output|max_tokens)"\s*:/.test(`${head}\n${tail}`)))
+      ) {
         return { kind: 'ignored_media', mediaType: 'plugin_bridge' };
       }
       if (/"query"\s*:\s*"/.test(head) && /"documents"\s*:\s*\[/.test(head)) {
@@ -1638,10 +1652,7 @@
       }
     }
 
-    const isStdLlmUrl =
-      /(?::(?:stream)?generateContent\b|\/v1(?:beta)?\/(?:chat\/completions|messages|responses|interactions)\b|\/models\/[^/?#]+:(?:stream)?generateContent\b)/i.test(
-        urlStr
-      );
+    const isStdLlmUrl = STD_LLM_URL_RE.test(urlStr);
     const hasLlmModelHint = Boolean(
       modelHint &&
         /(?:gemini|claude|opus|sonnet|haiku|gpt-|o[134]-|deepseek|qwen|llama|mistral|grok|kimi|glm|minimax)/i.test(modelHint)
@@ -2362,7 +2373,7 @@
   function looksLikeDynamicMemoryDiff(prevChunk, currChunk, customRules) {
     const combined = `${prevChunk} ${currChunk}`;
     if (
-      /archive\s*center|earlier\s+turns\s+of\s+this\s+story|hypamemory|supamemory|past\s+events\s+(?:summary|details)|previous\s+conversation|<사건(?:\s|>)|<사실(?:\s|>)|\[기억:\s*time=|\[사실:\s*time=|\[memory\]|\[\/memory\]|\[flashback\s+evidence|\[active\s+continuity\s+evidence|\[vector\s+rag\s+memory|\[verbatim\s+past\s+evidence|\[hayaku\s+(?:continuity|active\s+scene|활성\s*장면|packet|raw\s+source|side-write)|hayaku_state_packet_|\[libra\s+(?:long-term|장기기억|turn\s+planner|classic\s+recall|sga\s+draft|current\s+stage|lens\s+memory)|<libra_(?:classic_recall|current_turn_brief)|<gradia_external_evidence|\[gradia\s+npc\/world\s+candidate|\b[0-9a-f]{12,}\b.*(?:fact|memory|event)|\bfact\/|\(T\d+,\s*20\d{2}/i.test(
+      /archive\s*center|earlier\s+turns\s+of\s+this\s+story|hypamemory|supamemory|past\s+events\s+(?:summary|details)|previous\s+conversation|<사건(?:\s|>)|<사실(?:\s|>)|\[기억:\s*time=|\[사실:\s*time=|\[memory\]|\[\/memory\]|\[flashback\s+evidence|\[active\s+continuity\s+evidence|\[vector\s+rag\s+memory|\[verbatim\s+past\s+evidence|\[hayaku\s+(?:continuity|active\s+scene|활성\s*장면|packet|raw\s+source|side-write)|hayaku_state_packet_|\[libra\s+(?:long-term|장기기억|turn\s+planner|classic\s+recall|sga\s+draft|current\s+stage|lens\s+memory)|<libra_(?:classic_recall|current_turn_brief)|<gradia_external_evidence|\[gradia\s+npc\/world\s+candidate|narrative\s+continuity:|relevant\s+narrative\s+memory:|current\s+narrative\s+baseline:|wiki\s+preset\s+response\s+guidance:|\[source\s+"narrative-memory:|\b[0-9a-f]{12,}\b.*(?:fact|memory|event)|\bfact\/|\(T\d+,\s*20\d{2}/i.test(
         combined
       )
     ) {
@@ -2550,6 +2561,8 @@
     return sanitizeStructuralHeaderHint(hint, seg.role);
   }
 
+  const ANCHAN_DYNAMIC_TAIL_LINE_RE = /(?:^|\n)\[An-chan Context Reference\s+—\s+apply\b/;
+
   function buildSegmentMapSummary(currSegs, diffSegIdx, isPluginLane) {
     return (currSegs || []).map((s, idx) => {
       let state = 'ok';
@@ -2557,13 +2570,20 @@
         if (idx === diffSegIdx) state = 'broken';
         else if (idx > diffSegIdx) state = 'after';
       }
+      const txt = typeof s.text === 'string' ? s.text : '';
+      const dynTailMatch = ANCHAN_DYNAMIC_TAIL_LINE_RE.exec(txt);
+      const hasDynamicTail = Boolean(dynTailMatch);
+      const tailOffset = dynTailMatch ? dynTailMatch.index + (dynTailMatch[0].startsWith('\n') ? 1 : 0) : -1;
+      const dynamicTailEstTokens = hasDynamicTail && tailOffset >= 0 ? estimateTokens(txt.slice(tailOffset)) : 0;
       return {
         idx,
         role: s.role,
         label: s.label,
-        chars: s.text.length,
-        estTokens: estimateTokens(s.text),
+        chars: txt.length,
+        estTokens: estimateTokens(txt),
         hasCachePoint: Boolean(s.hasCachePoint),
+        hasDynamicTail,
+        dynamicTailEstTokens,
         headerHint: extractStructuralHeaderHint(s, Boolean(isPluginLane)),
         state,
       };
@@ -3691,6 +3711,17 @@
       causeCode = 'dynamic_memory';
       causeLabel = '시스템 프롬프트 앞쪽에 주입된 장기기억·동적 검색 블록이 매 턴 바뀜';
     }
+    // 5A-2) 시스템 프롬프트 맨 끝 순수 적층 (접두사 100% 일치 + 끝단 추가)
+    else if (
+      diffSegIdx === 0 &&
+      diffCharOffset === prevS.text.length &&
+      currS.text.length > prevS.text.length &&
+      !detectedCulprit
+    ) {
+      causeCode = 'system_appended';
+      causeLabel =
+        '시스템 프롬프트 맨 끝에 새 내용이 적층됨 — 정적 시스템과 분리하지 않으면 Gemini 체크포인트 #1이 매 턴 갱신됨';
+    }
     // 5B) 동적 시간/날짜/랜덤 매크로 (System — 상시 CBS 로어북 내부 변동이 확정된 경우는 8번으로 넘겨 정확 지목!)
     else if (
       diffSegIdx === 0 &&
@@ -3797,7 +3828,10 @@
   function computeGemini4DeadzoneDiag(entry, prevPromptTokens) {
     if (!entry || entry.isError || entry.laneKind !== 'main' || entry.isReroll) return null;
     const isGemini4Fmt =
-      entry.format === 'gemini' || entry.format === 'gemini_interactions' || entry.format === 'openai';
+      entry.format === 'gemini' ||
+      entry.format === 'gemini_interactions' ||
+      entry.format === 'openai' ||
+      entry.format === 'openai_responses';
     const isGemini4Model = /(?:^|[/:_\- ])gemini[-_. ]?4(?=$|[-_. /])/i.test(String(entry.model || ''));
     if (!isGemini4Fmt || !isGemini4Model) return null;
 
@@ -7765,9 +7799,20 @@
       lines.push(`- 캐시 보정(안쨩): ${redactSensitiveText(opts.assistSummary)}`);
     }
     if (!isPluginLaneScope && Array.isArray(opts?.assistHistory) && opts.assistHistory.length > 0) {
-      const histLines = formatAssistHistoryLines(opts.assistHistory, { limit: 5 });
+      const histLines = formatAssistHistoryLines(opts.assistHistory, {
+        limit: 5,
+        activeChatKey,
+        fallbackScopeNote: opts?.assistHistoryFallbackNote || '',
+      });
       if (histLines.length > 0) {
-        lines.push(`- 최근 보정 실행 이력 (최신순 ${histLines.length}건):`);
+        const hasFallbackScope =
+          Boolean(opts?.assistHistoryFallbackNote) ||
+          opts.assistHistory.some((h) => Boolean(h?.scopeFallbackLabel)) ||
+          (Boolean(activeChatKey) &&
+            opts.assistHistory.some((h) => h?.chatKey && h.chatKey !== activeChatKey));
+        lines.push(
+          `- 최근 보정 실행 이력 (최신순 ${histLines.length}건${hasFallbackScope ? ' · 다른 채팅 이력 폴백 포함' : ''}):`
+        );
         for (const hl of histLines) lines.push(`  ${hl}`);
       }
     }
@@ -7836,10 +7881,16 @@
     for (const s of segMap) {
       const idx1 = (s.idx ?? 0) + 1;
       const est = s.estTokens ?? Math.max(1, Math.round((s.chars || 0) / 2.5));
-      const safeHeaderHint = s.headerHint ? sanitizeStructuralHeaderHint(s.headerHint, s.role) : '';
+      const safeHeaderHint =
+        s.hasDynamicTail && s.role === 'user'
+          ? ''
+          : s.headerHint
+            ? sanitizeStructuralHeaderHint(s.headerHint, s.role)
+            : '';
       const isPlainChat =
         s.state !== 'broken' &&
         !s.hasCachePoint &&
+        !s.hasDynamicTail &&
         !safeHeaderHint &&
         s.role !== 'system' &&
         s.role !== 'explicit_cache';
@@ -7869,6 +7920,13 @@
       if (s.state === 'broken') flags.push('최초 분기');
       else if (s.state === 'after') flags.push('깨짐 이후');
       if (s.hasCachePoint) flags.push('cache_control BP');
+      if (s.hasDynamicTail) {
+        flags.push(
+          Number(s.dynamicTailEstTokens) > 0
+            ? `Dynamic Tail ~${formatNumber(s.dynamicTailEstTokens)} tok`
+            : 'Dynamic Tail'
+        );
+      }
       const flagStr = flags.length > 0 ? ` [${flags.join(' · ')}]` : '';
       const hdrStr = safeHeaderHint ? ` | 헤더: ${formatMdInlineCode(safeSlice(safeHeaderHint, 64))}` : '';
       out.push(
@@ -8041,9 +8099,20 @@
       lines.push(`- 캐시 보정(안쨩): ${redactSensitiveText(opts.assistSummary)}`);
     }
     if (!isPluginLaneScope && Array.isArray(opts?.assistHistory) && opts.assistHistory.length > 0) {
-      const histLines = formatAssistHistoryLines(opts.assistHistory, { limit: 5 });
+      const histLines = formatAssistHistoryLines(opts.assistHistory, {
+        limit: 5,
+        activeChatKey,
+        fallbackScopeNote: opts?.assistHistoryFallbackNote || '',
+      });
       if (histLines.length > 0) {
-        lines.push(`- 최근 보정 실행 이력 (최신순 ${histLines.length}건):`);
+        const hasFallbackScope =
+          Boolean(opts?.assistHistoryFallbackNote) ||
+          opts.assistHistory.some((h) => Boolean(h?.scopeFallbackLabel)) ||
+          (Boolean(activeChatKey) &&
+            opts.assistHistory.some((h) => h?.chatKey && h.chatKey !== activeChatKey));
+        lines.push(
+          `- 최근 보정 실행 이력 (최신순 ${histLines.length}건${hasFallbackScope ? ' · 다른 채팅 이력 폴백 포함' : ''}):`
+        );
         for (const hl of histLines) lines.push(`  ${hl}`);
       }
     }
@@ -8170,7 +8239,9 @@
         lines.push(
           `- 최초 분기 지점: 세그먼트 #${fd.segIndex + 1} (${redactSensitiveText(fd.label || fd.role)}, role=${fd.role}) · 오프셋 ${formatNumber(fd.charOffset)}자${typeof fd.shiftTo === 'number' && fd.shiftTo >= 0 ? ` · 이동 위치 #${fd.shiftTo + 1}` : ''}`
         );
-        if (isPluginEntry) {
+        if (t.diff?.causeCode === 'system_appended') {
+          lines.push('  - *(시스템 후미 적층 구간 보호를 위해 스니펫 생략)*');
+        } else if (isPluginEntry) {
           if (includePluginDiffSnippets && !benignNoSnippetCauses.has(t.diff.causeCode)) {
             const prevSafe = safeSlice(redactSensitiveText(fd.prevSnippet || ''), 180);
             const currSafe = safeSlice(redactSensitiveText(fd.currSnippet || ''), 180);
@@ -8395,8 +8466,10 @@
       ltmFrozenSlots: {},
       alwaysLoreTracker: {},
       frozenAlwaysLore: {},
+      bardWikiStability: {},
       preSysSlotTracker: [],
       sys0SuffixTracker: null,
+      preUserSuffixTracker: null,
       lastObservedTurnId: null,
       windowStartChatId: null,
       windowStartChatIndex: null,
@@ -8413,7 +8486,7 @@
 
   function normalizeLtmFrozenSlots(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    const entries = Object.entries(raw)
+    const sorted = Object.entries(raw)
       .filter(
         ([k, v]) =>
           typeof k === 'string' &&
@@ -8424,18 +8497,59 @@
           v.baselineText.length > 0 &&
           Array.isArray(v.itemHashes)
       )
+      .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0));
+
+    const kept = [];
+    let totalRoomBytes = 0;
+    for (const [k, v] of sorted) {
+      if (kept.length >= MAX_LTM_FROZEN_SLOTS) break;
+      const baseText = String(v.baselineText);
+      const bLen = utf8ByteLength(baseText);
+      if (bLen <= 0 || bLen > MAX_LTM_FROZEN_SLOT_BYTES) continue;
+      if (totalRoomBytes + bLen > MAX_LTM_FROZEN_ROOM_BYTES) continue;
+      totalRoomBytes += bLen;
+      const entry = {
+        baselineText: baseText,
+        itemHashes: v.itemHashes.filter((h) => typeof h === 'string' && h).slice(0, MAX_SMART_SPLIT_ITEMS),
+        itemCount: Number.isInteger(v.itemCount) && v.itemCount > 0 ? v.itemCount : v.itemHashes.length,
+        turnsSinceBaseline:
+          Number.isInteger(v.turnsSinceBaseline) && v.turnsSinceBaseline >= 0
+            ? Math.min(999, v.turnsSinceBaseline)
+            : 0,
+        updatedAt: Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+      };
+      if (typeof v.promotedToPre === 'boolean') entry.promotedToPre = v.promotedToPre;
+      if (Number.isInteger(v.missCount) && v.missCount >= 0) entry.missCount = Math.min(99, v.missCount);
+      if (typeof v.label === 'string' && v.label) entry.label = safeSlice(redactSensitiveText(v.label), 64);
+      if (Number.isInteger(v.stableStreak) && v.stableStreak >= 0) entry.stableStreak = Math.min(99, v.stableStreak);
+      if (typeof v.lastSeenHash === 'string' && v.lastSeenHash) entry.lastSeenHash = safeSlice(v.lastSeenHash, 64);
+      kept.push([safeSlice(k, 64), entry]);
+    }
+    return Object.fromEntries(kept);
+  }
+
+  function normalizeBardWikiStability(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const entries = Object.entries(raw)
+      .filter(
+        ([k, v]) =>
+          typeof k === 'string' &&
+          k &&
+          v &&
+          typeof v === 'object' &&
+          typeof v.hash === 'string' &&
+          v.hash
+      )
       .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0))
-      .slice(0, MAX_LTM_FROZEN_SLOTS)
+      .slice(0, 8)
       .map(([k, v]) => [
         safeSlice(k, 64),
         {
-          baselineText: String(v.baselineText),
-          itemHashes: v.itemHashes.filter((h) => typeof h === 'string' && h).slice(0, MAX_SMART_SPLIT_ITEMS),
-          itemCount: Number.isInteger(v.itemCount) && v.itemCount > 0 ? v.itemCount : v.itemHashes.length,
-          turnsSinceBaseline:
-            Number.isInteger(v.turnsSinceBaseline) && v.turnsSinceBaseline >= 0
-              ? Math.min(999, v.turnsSinceBaseline)
-              : 0,
+          hash: safeSlice(String(v.hash), 64),
+          stableStreak:
+            Number.isFinite(Number(v.stableStreak)) && Number(v.stableStreak) >= 0
+              ? Math.min(99, Math.floor(Number(v.stableStreak)))
+              : 1,
           updatedAt: Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
         },
       ]);
@@ -8555,6 +8669,17 @@
     };
   }
 
+  function normalizePreUserSuffixTracker(raw) {
+    const base = normalizeSys0SuffixTracker(raw);
+    if (!base) return null;
+    const targetOrigIdx =
+      Number.isInteger(raw.targetOrigIdx) && raw.targetOrigIdx >= 0 ? Math.min(1000, raw.targetOrigIdx) : -1;
+    return {
+      ...base,
+      targetOrigIdx,
+    };
+  }
+
   function normalizeChatAssistState(raw) {
     const base = createEmptyChatAssistState();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
@@ -8621,6 +8746,8 @@
           .map((b) => ({
             hash: isFullHash(b.hash) ? b.hash : fullHashWithLen(b.text),
             text: String(b.text),
+            ...(b.role === 'user' || b.role === 'system' ? { role: b.role } : {}),
+            ...(Number.isInteger(b.origIdx) && b.origIdx >= 0 ? { origIdx: b.origIdx } : {}),
           }))
       : null;
     const staticAnchorLedger = Array.isArray(raw.staticAnchorLedger)
@@ -8711,6 +8838,18 @@
           autoRolledBack: Boolean(rawSysPromo.autoRolledBack),
           rollbackReason:
             typeof rawSysPromo.rollbackReason === 'string' ? safeSlice(redactSensitiveText(rawSysPromo.rollbackReason), 120) : '',
+          ...(Array.isArray(rawSysPromo.promotedOrigIndices)
+            ? {
+                promotedOrigIndices: rawSysPromo.promotedOrigIndices
+                  .filter((n) => Number.isInteger(n) && n >= 0)
+                  .slice(0, 8),
+              }
+            : {}),
+          ...(Number.isFinite(Number(rawSysPromo.stabilizeResyncCount)) && Number(rawSysPromo.stabilizeResyncCount) > 0
+            ? {
+                stabilizeResyncCount: Math.max(0, Math.min(10, Math.floor(Number(rawSysPromo.stabilizeResyncCount)))),
+              }
+            : {}),
         }
       : null;
     return {
@@ -8731,8 +8870,10 @@
       ltmFrozenSlots: normalizeLtmFrozenSlots(raw.ltmFrozenSlots),
       alwaysLoreTracker: normalizeAlwaysLoreTracker(raw.alwaysLoreTracker),
       frozenAlwaysLore: normalizeFrozenAlwaysLore(raw.frozenAlwaysLore),
+      bardWikiStability: normalizeBardWikiStability(raw.bardWikiStability),
       preSysSlotTracker: normalizePreSysSlotTracker(raw.preSysSlotTracker),
       sys0SuffixTracker: normalizeSys0SuffixTracker(raw.sys0SuffixTracker),
+      preUserSuffixTracker: normalizePreUserSuffixTracker(raw.preUserSuffixTracker),
       lastObservedTurnId: typeof raw.lastObservedTurnId === 'string' && raw.lastObservedTurnId ? raw.lastObservedTurnId : null,
       windowStartChatId: typeof raw.windowStartChatId === 'string' && raw.windowStartChatId ? raw.windowStartChatId : null,
       windowStartChatIndex: Number.isInteger(raw.windowStartChatIndex) && raw.windowStartChatIndex >= 0 ? raw.windowStartChatIndex : null,
@@ -8774,6 +8915,10 @@
     for (const [k, v] of Object.entries(s.frozenAlwaysLore || {})) {
       frozenAlwaysCopy[k] = { ...v };
     }
+    const bwStabCopy = {};
+    for (const [k, v] of Object.entries(s.bardWikiStability || {})) {
+      bwStabCopy[k] = { ...v };
+    }
     return {
       updatedAt: s.updatedAt,
       loreLedger: s.loreLedger.map((e) => ({ ...e })),
@@ -8787,6 +8932,9 @@
         ? {
             ...s.systemPromotionState,
             promotedHashes: [...(s.systemPromotionState.promotedHashes || [])],
+            ...(Array.isArray(s.systemPromotionState.promotedOrigIndices)
+              ? { promotedOrigIndices: [...s.systemPromotionState.promotedOrigIndices] }
+              : {}),
           }
         : null,
       baselinePreChatHashes: s.baselinePreChatHashes ? [...s.baselinePreChatHashes] : null,
@@ -8796,8 +8944,10 @@
       ltmFrozenSlots: ltmSlotsCopy,
       alwaysLoreTracker: alwaysTrackerCopy,
       frozenAlwaysLore: frozenAlwaysCopy,
+      bardWikiStability: bwStabCopy,
       preSysSlotTracker: s.preSysSlotTracker.map((p) => ({ ...p })),
       sys0SuffixTracker: s.sys0SuffixTracker ? { ...s.sys0SuffixTracker } : null,
+      preUserSuffixTracker: s.preUserSuffixTracker ? { ...s.preUserSuffixTracker } : null,
       lastObservedTurnId: s.lastObservedTurnId,
       windowStartChatId: s.windowStartChatId,
       windowStartChatIndex: s.windowStartChatIndex,
@@ -8846,9 +8996,12 @@
       .filter(([k, v]) => typeof k === 'string' && k && v && typeof v === 'object')
       .map(([k, v]) => {
         const cloned = cloneChatAssistState(v);
-        // 저장소 비대화 방지: 확정된 sys0SuffixTracker는 원문 prevText 제거(해시+길이만 영구 보존)
+        // 저장소 비대화 방지: 확정된 sys0SuffixTracker / preUserSuffixTracker는 원문 prevText 제거(해시+길이만 영구 보존)
         if (cloned.sys0SuffixTracker && cloned.sys0SuffixTracker.confirmCount >= 2) {
           cloned.sys0SuffixTracker.prevText = null;
+        }
+        if (cloned.preUserSuffixTracker && cloned.preUserSuffixTracker.confirmCount >= 2) {
+          cloned.preUserSuffixTracker.prevText = null;
         }
         return [k, cloned];
       })
@@ -8858,8 +9011,8 @@
     const measure = () => utf8ByteLength(JSON.stringify(Object.fromEntries(ordered)));
     if (measure() <= capBytes) return Object.fromEntries(ordered);
 
-    // Step 0: 다른 방의 frozenAlwaysLore / 초대형 frozenSystemBlocks(> 20 KB) 먼저 정리 후,
-    // 현재 방(index 0)의 초대형 frozenSystemBlocks(> 20 KB) · frozenAlwaysLore를 타 채팅·원장 삭제보다 최우선 정리!
+    // Step 0: 다른 방(i >= 1)의 frozenAlwaysLore / ltmFrozenSlots / 초대형 frozenSystemBlocks(> 20 KB) 먼저 정리하고,
+    // 현재 방(index 0)은 초대형 frozenSystemBlocks(> 20 KB)와 suffixTracker.prevText만 정리 (활성 방 ltmFrozenSlots / frozenAlwaysLore는 타 방 축출 전까지 끝까지 보호!)
     for (let i = ordered.length - 1; i >= 1 && measure() > capBytes; i--) {
       ordered[i][1].frozenAlwaysLore = {};
       if (Array.isArray(ordered[i][1].frozenSystemBlocks) && ordered[i][1].frozenSystemBlocks.length > 0) {
@@ -8869,25 +9022,20 @@
       }
       ordered[i][1].ltmFrozenSlots = {};
       ordered[i][1].staticTailCandidates = {};
+      ordered[i][1].bardWikiStability = {};
       if (ordered[i][1].sys0SuffixTracker) ordered[i][1].sys0SuffixTracker.prevText = null;
+      if (ordered[i][1].preUserSuffixTracker) ordered[i][1].preUserSuffixTracker.prevText = null;
     }
     if (ordered.length >= 1 && measure() > capBytes && Array.isArray(ordered[0][1].frozenSystemBlocks)) {
       if (utf8ByteLength(JSON.stringify(ordered[0][1].frozenSystemBlocks)) > 20000) {
         ordered[0][1].frozenSystemBlocks = null;
       }
     }
-    if (ordered.length >= 1 && measure() > capBytes) {
-      ordered[0][1].frozenAlwaysLore = {};
-    }
-    if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].frozenSystemBlocks) {
-      ordered[0][1].frozenSystemBlocks = null;
-    }
     if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].sys0SuffixTracker) {
       ordered[0][1].sys0SuffixTracker.prevText = null;
     }
-    if (ordered.length >= 1 && measure() > capBytes) {
-      ordered[0][1].ltmFrozenSlots = {};
-      ordered[0][1].staticTailCandidates = {};
+    if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].preUserSuffixTracker) {
+      ordered[0][1].preUserSuffixTracker.prevText = null;
     }
     // 1단계: 오래된 방(i >= 1)부터 loreLedger / staticAnchorLedger 축소 (현재 방 index 0 원장 보호 + 앞단 앵커 보존)
     for (let i = ordered.length - 1; i >= 1 && measure() > capBytes; i--) {
@@ -8908,9 +9056,29 @@
     while (ordered.length > 1 && measure() > capBytes) {
       ordered.pop();
     }
-    // 4단계: 단일 방이 한도를 초과하면 loreLedger / staticAnchorLedger 뒤쪽(최신) 항목부터 pop() 축소해 앞단 프리픽스 보존
+    // 4단계: 단일 방(ordered.length === 1)이 한도를 초과하면 가장 오래된 슬롯부터 순차 축출 -> loreLedger / staticAnchorLedger pop() -> frozenSystemBlocks null
     if (ordered.length === 1 && measure() > capBytes) {
       const st = ordered[0][1];
+      st.staticTailCandidates = {};
+      st.bardWikiStability = {};
+      if (measure() > capBytes && st.frozenAlwaysLore && typeof st.frozenAlwaysLore === 'object') {
+        const alwaysByOldest = Object.entries(st.frozenAlwaysLore).sort(
+          (a, b) => (Number(a[1]?.updatedAt) || 0) - (Number(b[1]?.updatedAt) || 0)
+        );
+        for (const [k] of alwaysByOldest) {
+          if (measure() <= capBytes) break;
+          delete st.frozenAlwaysLore[k];
+        }
+      }
+      if (measure() > capBytes && st.ltmFrozenSlots && typeof st.ltmFrozenSlots === 'object') {
+        const ltmByOldest = Object.entries(st.ltmFrozenSlots).sort(
+          (a, b) => (Number(a[1]?.updatedAt) || 0) - (Number(b[1]?.updatedAt) || 0)
+        );
+        for (const [k] of ltmByOldest) {
+          if (measure() <= capBytes) break;
+          delete st.ltmFrozenSlots[k];
+        }
+      }
       while (st.loreLedger.length > 0 && measure() > capBytes) {
         st.loreLedger.pop();
       }
@@ -9603,10 +9771,64 @@
     return false;
   }
 
+  const BARDWIKI_LEAD_RE = /(?:^|\n)[ \t]*Narrative continuity:[ \t]*(?:\n|$)/;
+  const BARDWIKI_BODY_ANCHOR_RE =
+    /(?:^|\n)[ \t]*(?:-\s+Treat retrieved sources as evidence\b|Relevant narrative memory:[ \t]*(?:\n|$)|Current narrative baseline:[ \t]*(?:\n|$)|Wiki preset response guidance:[ \t]*(?:\n|$)|-\s+\[source\s+"narrative-memory:)/;
+  const BARDWIKI_NARRATIVE_KIND_RE =
+    /(?:^|\n)[ \t]*(?:Relevant narrative memory:[ \t]*(?:\n|$)|Current narrative baseline:[ \t]*(?:\n|$)|-\s+\[source\s+"narrative-memory:)/;
+
+  function looksLikeBardWikiBlock(text) {
+    const s = String(text || '').replace(/\r\n?/g, '\n');
+    if (s.length < 32) return false;
+    return BARDWIKI_LEAD_RE.test(s) && BARDWIKI_BODY_ANCHOR_RE.test(s);
+  }
+
+  function classifyBardWikiSlotKind(text) {
+    const s = String(text || '').replace(/\r\n?/g, '\n');
+    return BARDWIKI_NARRATIVE_KIND_RE.test(s) ? 'narrative' : 'required';
+  }
+
   function splitLtmEntries(text, splittableKind) {
     const raw = String(text || '').trim();
     if (!raw) return [];
     const kind = splittableKind || 'auto';
+
+    // 0) BardWiki / RisuBard 공개 와이어 포맷 (Narrative continuity + - [source "..."] 엔트리)
+    if (kind === 'bardwiki_sources' || (kind === 'auto' && looksLikeBardWikiBlock(raw))) {
+      const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+      const items = [];
+      let cur = [];
+      const topSecRe = /^(?:Narrative continuity:|Wiki preset response guidance:|Current narrative baseline:)\s*$/;
+      const memHeaderRe = /^Relevant narrative memory:\s*$/;
+      const sourceStartRe = /^-\s+\[source\s+"[^"\r\n]+"\]/;
+      const flushCur = () => {
+        const chunk = cur.join('\n').trim();
+        if (chunk) items.push(chunk);
+        cur = [];
+      };
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        const t = ln.trim();
+        if (sourceStartRe.test(t)) {
+          flushCur();
+          cur = [ln];
+          continue;
+        }
+        if (topSecRe.test(t)) {
+          if (cur.length > 0) flushCur();
+          cur = [ln];
+          continue;
+        }
+        if (memHeaderRe.test(t)) {
+          // 단독 서브헤더는 별도 아이템으로 카운트하지 않고 현재 헤더 섹션에 유지 (1-source 블록이 >=3으로 오분류되는 것 방지)
+          cur.push(ln);
+          continue;
+        }
+        cur.push(ln);
+      }
+      flushCur();
+      if (items.length > 0) return items;
+    }
 
     // 1) HypaPlus XML 노드 (<사건 ...>...</사건>, <사실 ...>...</사실>, 영문 속성형 <event time=...> / <facts ...>)
     if (
@@ -10133,14 +10355,16 @@
     // 6) [Archive Center: records of earlier turns ... / narrative guide ...] 섹션 (LF / CRLF 모두 안전, ac2-pdf 전송 마커 보호!)
     const acRe = /\[Archive\s*Center:\s*(records\s+of\s+earlier\s+turns|narrative\s+guide)[^\r\n\]]*\]/gi;
     const acContinuationRe =
-      /^(?:\[(?:Archive\s*Center:|Plan\s+for\s+this\s+reply|Narrative\s+notes|Narrative\s+guide|for\s+the\s+lines\s+below)|(?:-\s*)?(?:\(T\d+\b|\[T\d+\b)|<turn_reference\b)/i;
+      /^(?:\[(?:Archive\s*Center:(?!\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)\b)|Plan\s+for\s+this\s+reply|Narrative\s+notes|Narrative\s+guide|for\s+the\s+lines\s+below)|(?:-\s*)?(?:\(T\d+\b|\[T\d+\b)|<turn_reference\b)/i;
+    const acHardLineStopRe =
+      /\r?\n(?=(?:\[Archive\s*Center:\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)\b|#{1,4}\s|(?:---+|===+)[ \t]*(?:\r?\n|$)|<(?!turn_reference\b|char>|user>|bot>)[a-zA-Z][\w-]*(?:\s+[^>\r\n]*)?>[ \t]*(?:\r?\n|$)))/i;
     while ((m = acRe.exec(s)) !== null) {
       if (/\|\s*ac2-pdf:[a-z0-9-]+/i.test(m[0])) continue;
       const start = m.index;
       if (overlapsProtectedOrExisting(start, start + m[0].length)) continue;
       const bodyStart = start + m[0].length;
       const rest = s.slice(bodyStart, getMaxEnd(start));
-      const relEnd = scanHeaderSectionEnd(rest, acContinuationRe, sectionHeaderRe, hardLineStopRe);
+      const relEnd = scanHeaderSectionEnd(rest, acContinuationRe, sectionHeaderRe, acHardLineStopRe);
       const end = bodyStart + relEnd;
       const bodyChunk = s.slice(bodyStart, end).trim();
       const chunk = s.slice(start, end).trim();
@@ -10182,6 +10406,36 @@
           splittableKind: isMutableLtmDirective(chunk, hdrLabel) ? null : 'paragraphs',
           isMutableDirective: isMutableLtmDirective(chunk, hdrLabel),
           isPaired: false,
+        });
+      }
+    }
+
+    // 7.5) BardWiki / RisuBard 공개 와이어 블록 (Narrative continuity: ... — 연속 병합 불변성 보장을 위해 다음 Narrative continuity:/[An-chan /[Memory Baseline에서 강제 중단!)
+    const bwStartRe = /(?:^|(?<=\n))[ \t]*Narrative continuity:[ \t]*(?:\r?\n|$)/g;
+    const bwContinuationRe =
+      /^(?:Relevant narrative memory:|Current narrative baseline:|Wiki preset response guidance:|-\s+\[source\s+"|-\s+|(?:  |\t))/;
+    const bwHardLineStopRe = new RegExp(
+      `(?:\\r?\\n(?=[ \\t]*(?:Narrative continuity:[ \\t]*(?:\\r?\\n|$)|\\[An-chan |\\[Memory Baseline)))|(?:${hardLineStopRe.source})`,
+      'i'
+    );
+    while ((m = bwStartRe.exec(s)) !== null) {
+      const start = m.index;
+      if (overlapsProtectedOrExisting(start, start + m[0].length)) continue;
+      const bodyStart = start + m[0].length;
+      const rest = s.slice(bodyStart, getMaxEnd(start));
+      const relEnd = scanHeaderSectionEnd(rest, bwContinuationRe, sectionHeaderRe, bwHardLineStopRe);
+      const end = bodyStart + relEnd;
+      const chunk = s.slice(start, end).trim();
+      if (chunk.length >= 32 && looksLikeBardWikiBlock(chunk)) {
+        pushSpan({
+          start,
+          end,
+          label: 'BardWiki 장기기억',
+          text: chunk,
+          splittableKind: 'bardwiki_sources',
+          isMutableDirective: false,
+          isPaired: false,
+          isBardWiki: true,
         });
       }
     }
@@ -10292,9 +10546,14 @@
     const allowSmartSplit = meta?.allowSmartSplit !== false;
     const strategy = config?.ltmStrategy || 'auto';
     const splittableKind = meta?.splittableKind || 'auto';
+    const isBardWiki = splittableKind === 'bardwiki_sources' || looksLikeBardWikiBlock(trimmed);
+    const promoteToPreEligible = Boolean(meta?.promoteToPreEligible) && isBardWiki && strategy !== 'tail';
+    const slotKey = safeSlice(String(meta?.slotKey || `ltm:${label}`), 64);
+    const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
 
     let useSmartSplit = false;
     let items = [];
+    let bwDemotedToTail = false;
     if (allowSmartSplit && !isDirective && (strategy === 'smart_split' || strategy === 'auto')) {
       items = splitLtmEntries(trimmed, splittableKind);
       const strippedRawLen = trimmed
@@ -10306,32 +10565,80 @@
       const coverageOk = strippedRawLen === 0 || itemsCharLen >= strippedRawLen * 0.72;
       const withinItemCap = items.length <= MAX_SMART_SPLIT_ITEMS;
       if (coverageOk && withinItemCap) {
-        if (strategy === 'smart_split') {
+        const estTok = estimateTokens(trimmed);
+        if (
+          isBardWiki &&
+          items.length >= 1 &&
+          items.length <= 2 &&
+          (estTok > GEMINI4_TAIL_SAFE_BUDGET_TOKENS || promoteToPreEligible)
+        ) {
+          // Fable R4a: 1~2 항목 대형 BardWiki 블록은 2턴 연속 동일 해시 안정성 게이트를 통과할 때만 고정/승격
+          if (!state.bardWikiStability || typeof state.bardWikiStability !== 'object') {
+            state.bardWikiStability = {};
+          }
+          const currWholeHash = fullHashWithLen(trimmed);
+          const existingSlot = state.ltmFrozenSlots?.[slotKey] || null;
+          if (existingSlot && existingSlot.baselineText) {
+            if (existingSlot.baselineText.trim() === trimmed) {
+              useSmartSplit = true;
+              state.bardWikiStability[slotKey] = { hash: currWholeHash, stableStreak: 2, updatedAt: ts };
+            } else {
+              // 승격 후 재변이 -> pre 스래싱 방지를 위해 꼬리로 강등
+              delete state.ltmFrozenSlots[slotKey];
+              state.bardWikiStability[slotKey] = { hash: currWholeHash, stableStreak: 1, updatedAt: ts };
+              useSmartSplit = false;
+              bwDemotedToTail = true;
+            }
+          } else {
+            const prevStab = state.bardWikiStability[slotKey];
+            const isDistinct = meta?.isNewDistinctTurn !== false;
+            const nextStreak =
+              prevStab && prevStab.hash === currWholeHash
+                ? isDistinct
+                  ? Math.min(99, (prevStab.stableStreak || 1) + 1)
+                  : prevStab.stableStreak || 1
+                : 1;
+            state.bardWikiStability[slotKey] = { hash: currWholeHash, stableStreak: nextStreak, updatedAt: ts };
+            state.bardWikiStability = normalizeBardWikiStability(state.bardWikiStability);
+            useSmartSplit = nextStreak >= 2;
+          }
+        } else if (isBardWiki && promoteToPreEligible && items.length >= 3) {
+          useSmartSplit = true;
+        } else if (strategy === 'smart_split') {
           useSmartSplit = items.length >= 2;
         } else {
           // auto: 대형 멀티-항목 LTM (>= 1,000 est tokens & >= 3 항목, 또는 >= 600 est tokens & >= 6 항목)만 스마트 프리픽스+델타 분할, 소형은 깨끗하게 꼬리 재배치
-          const estTok = estimateTokens(trimmed);
           useSmartSplit = (items.length >= 3 && estTok >= 1000) || (items.length >= 6 && estTok >= 600);
         }
       }
     }
 
     if (!useSmartSplit) {
+      if (state.ltmFrozenSlots?.[slotKey]?.promotedToPre) {
+        delete state.ltmFrozenSlots[slotKey];
+      }
       dynamicTailItems.push({
         kind: 'memory',
         label,
         text: trimmed,
       });
-      return { action: 'relocate_to_tail', status: 'relocated_tail', cachedCount: 0, deltaCount: 0 };
+      return { action: 'relocate_to_tail', status: bwDemotedToTail ? 'relocated_tail_demoted' : 'relocated_tail', cachedCount: 0, deltaCount: 0 };
     }
 
     if (!state.ltmFrozenSlots || typeof state.ltmFrozenSlots !== 'object') {
       state.ltmFrozenSlots = {};
     }
-    const slotKey = safeSlice(String(meta?.slotKey || `ltm:${label}`), 64);
     const currHashes = items.map((x) => fullHashWithLen(x.trim()));
     const prevSlot = state.ltmFrozenSlots[slotKey] || null;
-    const ts = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const bwExtra = promoteToPreEligible
+      ? {
+          promotedToPre: true,
+          missCount: 0,
+          label: safeSlice(redactSensitiveText(label), 64),
+          lastSeenHash: fullHashWithLen(trimmed),
+          ...(items.length <= 2 ? { stableStreak: 2 } : {}),
+        }
+      : {};
 
     if (!prevSlot || !prevSlot.baselineText) {
       state.ltmFrozenSlots[slotKey] = {
@@ -10340,14 +10647,41 @@
         itemCount: items.length,
         turnsSinceBaseline: 0,
         updatedAt: ts,
+        ...bwExtra,
       };
       state.ltmFrozenSlots = normalizeLtmFrozenSlots(state.ltmFrozenSlots);
-      return { action: 'keep_in_place', status: 'baselined', cachedCount: items.length, deltaCount: 0 };
+      if (promoteToPreEligible && !state.ltmFrozenSlots[slotKey]) {
+        dynamicTailItems.push({
+          kind: 'memory',
+          label,
+          text: trimmed,
+        });
+        return { action: 'relocate_to_tail', status: 'relocated_tail', cachedCount: 0, deltaCount: 0 };
+      }
+      return {
+        action: promoteToPreEligible ? 'promoted_to_pre' : 'keep_in_place',
+        status: 'baselined',
+        cachedCount: items.length,
+        deltaCount: 0,
+        promotedToPre: promoteToPreEligible,
+      };
     }
 
     if (prevSlot.baselineText === rawText || prevSlot.baselineText.trim() === trimmed) {
       prevSlot.updatedAt = ts;
-      return { action: 'keep_in_place', status: 'intact', cachedCount: items.length, deltaCount: 0 };
+      if (promoteToPreEligible) {
+        prevSlot.promotedToPre = true;
+        prevSlot.missCount = 0;
+        prevSlot.label = safeSlice(redactSensitiveText(label), 64);
+        prevSlot.lastSeenHash = fullHashWithLen(trimmed);
+      }
+      return {
+        action: promoteToPreEligible ? 'promoted_to_pre' : 'keep_in_place',
+        status: 'intact',
+        cachedCount: items.length,
+        deltaCount: 0,
+        promotedToPre: promoteToPreEligible,
+      };
     }
 
     const baseHashSet = new Set(prevSlot.itemHashes || []);
@@ -10374,13 +10708,34 @@
         itemCount: items.length,
         turnsSinceBaseline: 0,
         updatedAt: ts,
+        ...bwExtra,
       };
       state.ltmFrozenSlots = normalizeLtmFrozenSlots(state.ltmFrozenSlots);
-      return { action: 'keep_in_place', status: 'rebaselined', cachedCount: items.length, deltaCount: 0 };
+      if (promoteToPreEligible && !state.ltmFrozenSlots[slotKey]) {
+        dynamicTailItems.push({
+          kind: 'memory',
+          label,
+          text: trimmed,
+        });
+        return { action: 'relocate_to_tail', status: 'relocated_tail', cachedCount: 0, deltaCount: 0 };
+      }
+      return {
+        action: promoteToPreEligible ? 'promoted_to_pre' : 'keep_in_place',
+        status: 'rebaselined',
+        cachedCount: items.length,
+        deltaCount: 0,
+        promotedToPre: promoteToPreEligible,
+      };
     }
 
     prevSlot.turnsSinceBaseline = turns + 1;
     prevSlot.updatedAt = ts;
+    if (promoteToPreEligible) {
+      prevSlot.promotedToPre = true;
+      prevSlot.missCount = 0;
+      prevSlot.label = safeSlice(redactSensitiveText(label), 64);
+      prevSlot.lastSeenHash = fullHashWithLen(trimmed);
+    }
     if (novelItems.length > 0) {
       dynamicTailItems.push({
         kind: 'memory_delta',
@@ -10389,11 +10744,12 @@
       });
     }
     return {
-      action: 'replace_with_baseline',
+      action: promoteToPreEligible ? 'promoted_to_pre' : 'replace_with_baseline',
       replacementText: prevSlot.baselineText,
       status: 'split_delta',
       cachedCount: matchedCount,
       deltaCount: novelItems.length,
+      promotedToPre: promoteToPreEligible,
     };
   }
 
@@ -11349,6 +11705,9 @@
 
     const customRules = config?.customLtmRules;
     const hasStockLtm = struct.items.some((it) => it && it.isSupaMemory && !it.removed);
+    const hasCurrentTurnBardWiki = struct.items.some(
+      (it) => it && !it.removed && typeof it.contentStr === 'string' && looksLikeBardWikiBlock(it.contentStr)
+    );
     const hasNonStockLtm = struct.items.some((it, idx) => {
       if (!it || it.removed) return false;
       if (!it.isChatMsg) {
@@ -11428,6 +11787,32 @@
         (modelCtx?.detectedMaxContext == null || totalBeforeTokens < modelCtx.detectedMaxContext * 0.90)
       ) {
         return true;
+      }
+      // 3-E) RisuBard/BardWiki 관리 앞단 컷: 현재 턴 메시지에 BardWiki 존재 + 실제 헤드룸 여유 증거 필수
+      if (hasCurrentTurnBardWiki) {
+        const maxCtx = modelCtx?.detectedMaxContext;
+        if (Number.isFinite(maxCtx) && maxCtx > 0) {
+          if (totalBeforeTokens < Math.floor(maxCtx * 0.90)) {
+            return true;
+          }
+        } else {
+          const underInferredCeiling =
+            !state.inferredCeilingTokens || totalBeforeTokens < Math.floor(state.inferredCeilingTokens * 0.88);
+          const droppedMessages =
+            prevObjIdx != null && firstCurrObjIdx != null && firstCurrObjIdx > prevObjIdx
+              ? firstCurrObjIdx - prevObjIdx
+              : firstCurrInPrev > 0
+                ? firstCurrInPrev
+                : effBaselineCount > currentIds.length
+                  ? effBaselineCount - currentIds.length
+                  : 0;
+          const mildOrShrunkTokens =
+            state.prevTotalBeforeTokens == null ||
+            totalBeforeTokens <= Math.floor(state.prevTotalBeforeTokens * 1.05);
+          if (underInferredCeiling && (jumpedAtLeast3 || (droppedMessages >= 1 && mildOrShrunkTokens))) {
+            return true;
+          }
+        }
       }
       return false;
     };
@@ -11854,6 +12239,92 @@
     return true;
   }
 
+  function isQualifyingStaticPreUserItem(struct, idx, customRules) {
+    if (!struct || !Array.isArray(struct.items)) return false;
+    const it = struct.items[idx];
+    if (
+      !it ||
+      it.removed ||
+      it.region !== 'pre' ||
+      it.role !== 'user' ||
+      it.isChatMsg ||
+      it.isNewChat ||
+      it.isGreeting ||
+      it.isExample ||
+      it.isSupaMemory ||
+      it.hasMultimodals ||
+      it.ltmManaged ||
+      typeof it.msg?.content !== 'string'
+    ) {
+      return false;
+    }
+    const body = it.contentStr.trim();
+    if (!body) return false;
+    if (hasAc2PdfTransportMarker(body)) return false;
+    if (isStandaloneLtmMessage(it.msg, customRules)) return false;
+    const estTok = estimateTokens(body);
+    if (estTok < STATIC_PROMOTE_TO_SYS_MIN_TOKENS && body.length < 6000) return false;
+
+    // Closed few-shot guard: protect multi-turn user->assistant few-shot pairs (including >=2,000-tok final pair!)
+    let nextPre = null;
+    let nextPreIdx = -1;
+    for (let k = idx + 1; k < struct.chatRegionStart; k++) {
+      if (struct.items[k] && !struct.items[k].removed) {
+        nextPre = struct.items[k];
+        nextPreIdx = k;
+        break;
+      }
+    }
+    if (nextPre && nextPre.role === 'assistant' && !nextPre.isGreeting) {
+      let hasPriorNonExamplePreAssistant = false;
+      for (let k = 0; k < idx; k++) {
+        const prevIt = struct.items[k];
+        if (
+          prevIt &&
+          !prevIt.removed &&
+          prevIt.region === 'pre' &&
+          prevIt.role === 'assistant' &&
+          !prevIt.isGreeting &&
+          !prevIt.isExample
+        ) {
+          hasPriorNonExamplePreAssistant = true;
+          break;
+        }
+      }
+      let hasAnotherPreUserAfter = false;
+      for (let k = nextPreIdx + 1; k < struct.chatRegionStart; k++) {
+        const afterIt = struct.items[k];
+        if (afterIt && !afterIt.removed && afterIt.role === 'user') {
+          hasAnotherPreUserAfter = true;
+          break;
+        }
+      }
+      const looksStructuredSetting =
+        isLikelyStaticCardBlock(body) ||
+        /^(?:#{1,4}\s+\S|<[a-zA-Z_][a-zA-Z0-9_-]{1,32}(?:\s|>)|\[[^\]\r\n]{2,60}\])/.test(body);
+      if (hasPriorNonExamplePreAssistant || hasAnotherPreUserAfter || (estTok < 2000 && !looksStructuredSetting)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function formatPreBardWikiMessage(slots) {
+    if (!Array.isArray(slots) || slots.length === 0) return null;
+    const parts = [];
+    for (const sl of slots) {
+      if (!sl || typeof sl.baselineText !== 'string') continue;
+      const t = sl.baselineText.trim();
+      if (t) parts.push(t);
+    }
+    if (parts.length === 0) return null;
+    return {
+      role: 'user',
+      memo: `${ANCHAN_ASSIST_MEMO_PREFIX}ltm_anchor`,
+      content: `[Memory Baseline — anchored once for prefix stability; not user dialogue]\n\n${parts.join('\n\n')}`,
+    };
+  }
+
   function applyTailRelocation(struct, state, dynamicTailItems, opts) {
     const charName = opts?.charName || '';
     const userName = opts?.userName || '';
@@ -11952,13 +12423,46 @@
     }
     const overflowSplitChatLore = splitChatPreservedEstTokens > GEMINI4_TAIL_SAFE_BUDGET_TOKENS;
 
-    // 기존 staticAnchorLedger 해시 및 2c_split_lore 슬롯 키 선집계 (히스테리시스 보호: 동적 로어북 OFF로 총량이 1,400 이하로 줄어도 기승격 앵커 중복 전송·조기 퇴출 차단)
+    const survivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
+    const survivingChatIdSet =
+      opts?.survivingChatIdSet instanceof Set
+        ? opts.survivingChatIdSet
+        : new Set(survivingChats.map((it) => it.anchorId));
+    const currentTurnId = survivingChats.length > 0 ? survivingChats[survivingChats.length - 1].anchorId : null;
+    const looksFullReset = Boolean(opts?.looksFullReset);
+    const prevObservedTurnId = opts?.prevObservedTurnId ?? state.lastObservedTurnId;
+    const isNewDistinctTurn = Boolean(currentTurnId && prevObservedTurnId && currentTurnId !== prevObservedTurnId);
+    const prevChatIdsRef = Array.isArray(opts?.prevChatIdsBeforeWin)
+      ? opts.prevChatIdsBeforeWin
+      : Array.isArray(state.prevChatIds)
+        ? state.prevChatIds
+        : [];
+    const isTrueRewind = Boolean(
+      currentTurnId && prevChatIdsRef.length >= 2 && prevChatIdsRef.slice(0, -1).includes(currentTurnId)
+    );
+
+    // Track C 라이프사이클: 완전 리셋·되감기·tail 전략 시 기존 pre 승격 BardWiki 슬롯 즉시 정리
+    if (state.ltmFrozenSlots && typeof state.ltmFrozenSlots === 'object') {
+      if (looksFullReset || isTrueRewind || config?.ltmStrategy === 'tail') {
+        for (const [k, sl] of Object.entries(state.ltmFrozenSlots)) {
+          if (sl && sl.promotedToPre) {
+            delete state.ltmFrozenSlots[k];
+          }
+        }
+        if (looksFullReset || isTrueRewind) {
+          state.bardWikiStability = {};
+        }
+      }
+    }
+
+    // 기존 staticAnchorLedger 해시 및 2c_split_lore 슬롯 키 선집계 (looksFullReset 시 완전 비움 + 사망 turn 앵커 선제 제외!)
     const anchoredStaticHashes = new Set();
     const anchoredSplitSlotKeys = new Set();
     const anchoredSplitSlotBases = new Set();
-    if (Array.isArray(state?.staticAnchorLedger)) {
+    if (!looksFullReset && Array.isArray(state?.staticAnchorLedger)) {
       for (const e of state.staticAnchorLedger) {
         if (!e) continue;
+        if (e.placement === 'turn' && (!e.anchorId || !survivingChatIdSet.has(e.anchorId))) continue;
         if (e.hash) anchoredStaticHashes.add(e.hash);
         if (e.key && (e.source === '2c_split_lore' || String(e.key).startsWith('sa:2c_split_lore:'))) {
           anchoredSplitSlotKeys.add(e.key);
@@ -12019,10 +12523,34 @@
     const currPostSystemHashes = [];
     let postSysOrdinal = 0;
     const standaloneKindCounts = new Map();
+    const bwKindCounts = new Map();
+    const seenBwSlotKeys = new Set();
+    const removedPromotedBwItems = [];
+    const stabilizedPreOrigIndices = new Set();
     let sys0HadExplicitLtm = false;
 
-    const survivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
-    const currentTurnId = survivingChats.length > 0 ? survivingChats[survivingChats.length - 1].anchorId : null;
+    // Cache-friendly ON(chat/post BardWiki) 합산 토큰 선계산 (단독/합산 > 1,400 tok 판정용)
+    let combinedNonPreBwTokens = 0;
+    for (let k = 0; k < struct.items.length; k++) {
+      const it = struct.items[k];
+      if (
+        !it ||
+        it.removed ||
+        it.region === 'pre' ||
+        it.isChatMsg ||
+        it.isNewChat ||
+        it.isGreeting ||
+        it.isExample ||
+        it.hasMultimodals ||
+        typeof it.contentStr !== 'string'
+      ) {
+        continue;
+      }
+      const t = it.contentStr.trim();
+      if (t && looksLikeBardWikiBlock(t) && isStandaloneLtmMessage(it.msg, customRules)) {
+        combinedNonPreBwTokens += estimateTokens(t);
+      }
+    }
 
     for (let i = 0; i < struct.items.length; i++) {
       const it = struct.items[i];
@@ -12048,7 +12576,8 @@
         if (body) {
           const spans = extractInlineLtmSpans(body, { customRules });
           const primarySpan = spans.length === 1 ? spans[0] : null;
-          const label = it.isSupaMemory
+          const isBardWikiMsg = looksLikeBardWikiBlock(body);
+          let label = it.isSupaMemory
             ? `장기기억 (${it.memo || 'supaMemory'})`
             : primarySpan?.label || '장기기억 블록';
           const multiSpanHomogeneousKind =
@@ -12056,15 +12585,42 @@
             spans.every((sp) => sp.splittableKind && sp.splittableKind === spans[0].splittableKind && !sp.isMutableDirective)
               ? spans[0].splittableKind
               : null;
-          const splittableKind = primarySpan?.splittableKind || multiSpanHomogeneousKind || 'auto';
+          let splittableKind = primarySpan?.splittableKind || multiSpanHomogeneousKind || 'auto';
           const isDirective =
             Boolean(primarySpan?.isMutableDirective) ||
             (spans.length > 1 && spans.some((sp) => sp.isMutableDirective)) ||
             isMutableLtmDirective(body, label);
-          const kindKey = String(it.memo || label || 'ltm');
-          const kindIdx = standaloneKindCounts.get(kindKey) || 0;
-          standaloneKindCounts.set(kindKey, kindIdx + 1);
-          const slotKey = `standalone:${kindKey}:${kindIdx}`;
+          let slotKey = '';
+          let promoteToPreEligible = false;
+          let allowSmartSplit = it.region === 'pre' && (spans.length <= 1 || Boolean(multiSpanHomogeneousKind));
+          if (isBardWikiMsg) {
+            const bwKind = classifyBardWikiSlotKind(body);
+            const bwOrd = bwKindCounts.get(bwKind) || 0;
+            bwKindCounts.set(bwKind, bwOrd + 1);
+            slotKey = `bw:${bwKind}:${bwOrd}`;
+            seenBwSlotKeys.add(slotKey);
+            splittableKind = 'bardwiki_sources';
+            label = bwKind === 'narrative' ? 'BardWiki 서사 기억' : 'BardWiki 필수 위키';
+            const prevBwSlot = state.ltmFrozenSlots?.[slotKey] || null;
+            if (it.region === 'pre') {
+              // Mode-switch dedup (Cache-friendly ON -> OFF): pre에 직접 도달하면 promotedToPre 즉시 해제해 Step 8 이중 방출 차단!
+              if (prevBwSlot && prevBwSlot.promotedToPre) {
+                prevBwSlot.promotedToPre = false;
+                prevBwSlot.missCount = 0;
+              }
+              allowSmartSplit = spans.length <= 1 || Boolean(multiSpanHomogeneousKind);
+            } else {
+              promoteToPreEligible =
+                config?.ltmStrategy !== 'tail' &&
+                (combinedNonPreBwTokens > GEMINI4_TAIL_SAFE_BUDGET_TOKENS || prevBwSlot?.promotedToPre === true);
+              allowSmartSplit = promoteToPreEligible;
+            }
+          } else {
+            const kindKey = String(it.memo || label || 'ltm');
+            const kindIdx = standaloneKindCounts.get(kindKey) || 0;
+            standaloneKindCounts.set(kindKey, kindIdx + 1);
+            slotKey = `standalone:${kindKey}:${kindIdx}`;
+          }
           const res = processLtmBlockForAssist(
             it.contentStr,
             {
@@ -12072,16 +12628,23 @@
               label,
               splittableKind,
               isMutableDirective: isDirective,
-              // smart_split 제자리 고정은 대화 앞 고정 위치(pre) + 단일 패밀리(또는 동종 멀티스팬)에서만 허용! 이종 패밀리 혼합·chat/post는 꼬리 재배치!
-              allowSmartSplit: it.region === 'pre' && (spans.length <= 1 || Boolean(multiSpanHomogeneousKind)),
+              // smart_split 제자리 고정은 대화 앞 고정 위치(pre) + 단일 패밀리(또는 동종 멀티스팬) 또는 승격 대상 chat/post BardWiki에서 허용!
+              allowSmartSplit,
+              promoteToPreEligible,
+              isNewDistinctTurn,
             },
             state,
             config,
             dynamicTailItems,
             nowMs
           );
-          recordSplitStatus(res, it.region === 'pre' && it.role === 'system');
-          if (res.action === 'relocate_to_tail') {
+          recordSplitStatus(res, it.region === 'pre' && (it.role === 'system' || isQualifyingStaticPreUserItem(struct, i, customRules)));
+          if (res.action === 'promoted_to_pre') {
+            propagateCachePointBackward(struct, it);
+            it.removed = true;
+            removedPromotedBwItems.push({ slotKey, label, text: body });
+            relocatedCount++;
+          } else if (res.action === 'relocate_to_tail') {
             propagateCachePointBackward(struct, it);
             it.removed = true;
             relocatedCount++;
@@ -12097,22 +12660,35 @@
         }
       }
 
-      // 2B) 선두 system 내부의 명시적 구분 장기기억 블록 추출 / 스마트 분할 (단일 메시지 Squash 제외 · LF/CRLF 모두 안전)
+      // 2B) 선두 system + 자격 있는 대형 정적 pre user 내부의 명시적 구분 장기기억 블록 추출 / 스마트 분할 (단일 메시지 Squash 제외 · LF/CRLF 모두 안전)
       if (
         it.region === 'pre' &&
-        it.role === 'system' &&
+        (it.role === 'system' || isQualifyingStaticPreUserItem(struct, i, customRules)) &&
         typeof it.msg.content === 'string' &&
         struct.items.length >= 2 &&
         !it.hasMultimodals
       ) {
         const ltmSpans = extractInlineLtmSpans(it.msg.content, { customRules });
         if (ltmSpans.length > 0) {
+          it.hadExplicitLtm = true;
           if (it.origIdx === 0) sys0HadExplicitLtm = true;
           let curContent = it.msg.content;
           let mutThisMsg = false;
           // 형제 LTM 블록의 추가/삭제가 다른 종류의 slotKey를 밀지 않도록 정방향 기준 종류별 순번 선계산!
           const inlineKindCounts = new Map();
           const spanSlotKeys = ltmSpans.map((sp) => {
+            if (sp.isBardWiki || sp.splittableKind === 'bardwiki_sources') {
+              const bwKind = classifyBardWikiSlotKind(sp.text);
+              const bwOrd = bwKindCounts.get(bwKind) || 0;
+              bwKindCounts.set(bwKind, bwOrd + 1);
+              const bwKey = `bw:${bwKind}:${bwOrd}`;
+              seenBwSlotKeys.add(bwKey);
+              if (state.ltmFrozenSlots?.[bwKey]?.promotedToPre) {
+                state.ltmFrozenSlots[bwKey].promotedToPre = false;
+                state.ltmFrozenSlots[bwKey].missCount = 0;
+              }
+              return bwKey;
+            }
             const kKey = String(sp.label || 'ltm');
             const kIdx = inlineKindCounts.get(kKey) || 0;
             inlineKindCounts.set(kKey, kIdx + 1);
@@ -12131,6 +12707,7 @@
                 splittableKind: sp.splittableKind || 'auto',
                 isMutableDirective: Boolean(sp.isMutableDirective),
                 allowSmartSplit: true,
+                isNewDistinctTurn,
               },
               state,
               config,
@@ -12151,6 +12728,7 @@
           if (mutThisMsg) {
             it.msg.content = curContent;
             it.contentStr = curContent;
+            stabilizedPreOrigIndices.add(it.origIdx);
             if (!curContent.trim()) {
               propagateCachePointBackward(struct, it);
               it.removed = true;
@@ -12469,6 +13047,11 @@
         // 2D-postUserMerge) 마지막 user 채팅 직후 post 구간에서 비-프리필 assistant/model 벽 전에 인접 병합되는 role:'system' 카드 꼬리/정적 앵커 분리
         if (tryRelocatePostUserMerge(body, '2d_post_sys')) continue;
 
+        const bodyHash = body ? fullHashWithLen(body) : '';
+        if (bodyHash && anchoredStaticHashes.has(bodyHash)) {
+          // 이미 staticAnchorLedger에 앵커링된 post system은 postChatSystemHashes에 섞지 않고 Step 6.5 1A에서 확정 중복 제거
+          continue;
+        }
         const h = fullHashWithLen(it.contentStr);
         const wasKnownStatic = prevStaticHashes.has(h);
         const prevMeta = prevPostList[postSysOrdinal] || null;
@@ -12558,6 +13141,31 @@
       }
     }
 
+    // Track C 교차 슬롯 동턴 퇴출 안전망: 같은 턴 뒷슬롯 재기준선으로 앞슬롯이 128KB/6슬롯 상한에 밀려 퇴출되면 꼬리로 즉시 복구 (0회 증발 차단)
+    for (const rm of removedPromotedBwItems) {
+      if (!state.ltmFrozenSlots?.[rm.slotKey]?.promotedToPre) {
+        dynamicTailItems.push({
+          kind: 'memory',
+          label: rm.label,
+          text: rm.text,
+        });
+      }
+    }
+
+    // Track C: forward distinct turn에서 미출현 promotedToPre BardWiki 슬롯 2턴 유예 후 축출 (1턴 빈 검색·호스트 컷 보존)
+    if (!looksFullReset && !isTrueRewind && isNewDistinctTurn && state.ltmFrozenSlots && typeof state.ltmFrozenSlots === 'object') {
+      for (const [k, sl] of Object.entries(state.ltmFrozenSlots)) {
+        if (!sl || !sl.promotedToPre) continue;
+        if (!seenBwSlotKeys.has(k)) {
+          const nextMiss = (Number(sl.missCount) || 0) + 1;
+          sl.missCount = Math.min(99, nextMiss);
+          if (nextMiss >= 2) {
+            delete state.ltmFrozenSlots[k];
+          }
+        }
+      }
+    }
+
     state.postChatSystemHashes = currPostSystemHashes;
     state.postSystemBaselined = true;
     return {
@@ -12569,14 +13177,21 @@
       autoDetectedLtmCount,
       lastUserLtmRelocatedCount,
       sys0HadExplicitLtm,
+      stabilizedPreOrigIndices,
     };
   }
 
   // Step 6.2: 2B-auto 미등록·커스텀 LTM 플러그인 제로설정 자동 감지 (M1 후행 실행 + alwaysActive 로어북 제외)
   function applyAutoDetectUnknownLtm(struct, state, dynamicTailItems, opts) {
     const config = opts?.config || createDefaultAssistConfig();
+    const emptyAuto = {
+      relocatedCount: 0,
+      autoDetectedLtmCount: 0,
+      newlyConfirmedPreSuffix: false,
+      stabilizedOrigIndices: new Set(),
+    };
     if (config.autoDetectUnknownLtm === false || struct.items.length < 2) {
-      return { relocatedCount: 0, autoDetectedLtmCount: 0 };
+      return emptyAuto;
     }
     const loreMatchers = Array.isArray(opts?.loreMatchers) ? opts.loreMatchers : [];
     const staticLoreMatchers = Array.isArray(opts?.staticLoreMatchers) ? opts.staticLoreMatchers : [];
@@ -12589,6 +13204,8 @@
 
     let relocatedCount = 0;
     let autoDetectedLtmCount = 0;
+    let newlyConfirmedPreSuffix = false;
+    const stabilizedOrigIndices = new Set();
 
     // GLM M2: Step 6b 상시 로어북 항목이 이미 꼬리에 들어간 경우 누적 꼬리 예산(1,400 tok) 초과 여부 확인
     const hasAlwaysLoreInTail = dynamicTailItems.some((x) => x && (x.kind === 'lore_delta' || x.fromAlwaysLore === true));
@@ -12603,26 +13220,28 @@
       return autoProjectedTailEstTokens + estimateTokens(txt) + 16 <= GEMINI4_TAIL_SAFE_BUDGET_TOKENS;
     };
 
-    // (a) system[0] 맨 끝에 빈 줄(\n\n) 경계로 매 턴 덧붙여지는 동적 LTM 접미사 감지
-    const sys0 = struct.items[0];
-    if (
-      sys0 &&
-      !sys0.removed &&
-      !sys0.ltmManaged &&
-      !sys0HadExplicitLtm &&
-      sys0.region === 'pre' &&
-      sys0.role === 'system' &&
-      typeof sys0.msg.content === 'string' &&
-      !sys0.hasMultimodals &&
-      !isCachePinnedStaticText(sys0.msg.content) &&
-      !hasAc2PdfTransportMarker(sys0.msg.content)
-    ) {
-      const curr0 = sys0.msg.content;
-      const tr = state.sys0SuffixTracker;
-      const SYS0_TAIL_WIN = 16000;
+    const SYS0_TAIL_WIN = 16000;
+    const matchesAnyKnownLore = (txt) => {
+      if (!txt || allKnownLoreMatchers.length === 0) return false;
+      const norm = txt.replace(/\r\n?/g, '\n');
+      return allKnownLoreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })));
+    };
+    const runSuffixTrackerOnItem = (targetItem, prevTracker, trackerOpts) => {
+      const currTxt = targetItem.msg.content;
+      const isPreUser = Boolean(trackerOpts?.isPreUser);
       const makeSeedTracker = (txt) => {
+        const extra = isPreUser ? { targetOrigIdx: targetItem.origIdx } : {};
         if (txt.length <= 40000) {
-          return { prefixLen: 0, prefixHash: '', prevSuffixHash: '', confirmCount: 0, tailBaseLen: 0, tailBaseHash: '', prevText: txt };
+          return {
+            prefixLen: 0,
+            prefixHash: '',
+            prevSuffixHash: '',
+            confirmCount: 0,
+            tailBaseLen: 0,
+            tailBaseHash: '',
+            prevText: txt,
+            ...extra,
+          };
         }
         const baseLen = txt.length - SYS0_TAIL_WIN;
         return {
@@ -12633,16 +13252,16 @@
           tailBaseLen: baseLen,
           tailBaseHash: fullHashWithLen(txt.slice(0, baseLen)),
           prevText: txt.slice(baseLen),
+          ...extra,
         };
       };
-      const matchesAnyKnownLore = (txt) => {
-        if (!txt || allKnownLoreMatchers.length === 0) return false;
-        const norm = txt.replace(/\r\n?/g, '\n');
-        return allKnownLoreMatchers.some((m) => Boolean(findLoreSpanInText(norm, m, [], { isStandalone: true })));
-      };
+      const tr =
+        prevTracker && (!isPreUser || prevTracker.targetOrigIdx === targetItem.origIdx) ? prevTracker : null;
+      const tailLabel = isPreUser ? '자동 감지 장기기억 (Pre-User 후미)' : '자동 감지 장기기억 (System 후미)';
+
       if (tr && tr.confirmCount >= 2 && tr.prefixLen >= 200 && tr.prefixHash) {
-        if (curr0.length >= tr.prefixLen && fullHashWithLen(curr0.slice(0, tr.prefixLen)) === tr.prefixHash) {
-          const suffixRaw = curr0.slice(tr.prefixLen).trim();
+        if (currTxt.length >= tr.prefixLen && fullHashWithLen(currTxt.slice(0, tr.prefixLen)) === tr.prefixHash) {
+          const suffixRaw = currTxt.slice(tr.prefixLen).trim();
           if (
             suffixRaw.length >= 24 &&
             !isLikelySystemDirectiveParagraph(suffixRaw) &&
@@ -12651,107 +13270,151 @@
             !matchesAnyKnownLore(suffixRaw) &&
             fitsAutoTailBudget(suffixRaw)
           ) {
-            const cleanPrefix = curr0.slice(0, tr.prefixLen).replace(/(?:\r\n|\r|\n)+$/, '');
-            sys0.msg.content = cleanPrefix;
-            sys0.contentStr = cleanPrefix;
+            const cleanPrefix = currTxt.slice(0, tr.prefixLen).replace(/(?:\r\n|\r|\n)+$/, '');
+            targetItem.msg.content = cleanPrefix;
+            targetItem.contentStr = cleanPrefix;
             tr.prevSuffixHash = fullHashWithLen(suffixRaw);
             dynamicTailItems.push({
               kind: 'memory',
-              label: '자동 감지 장기기억 (System 후미)',
+              label: tailLabel,
               text: suffixRaw,
             });
             autoProjectedTailEstTokens += estimateTokens(suffixRaw) + 16;
             relocatedCount++;
             autoDetectedLtmCount++;
+            stabilizedOrigIndices.add(targetItem.origIdx);
           }
-        } else {
-          // 프리셋/캐릭터 카드 편집 등으로 선두 프리픽스가 바뀜 -> 즉시 안전 초기화!
-          state.sys0SuffixTracker = makeSeedTracker(curr0);
+          return tr;
         }
-      } else if (!tr || !tr.prevText) {
-        state.sys0SuffixTracker = makeSeedTracker(curr0);
-      } else if (isNewDistinctTurn) {
+        // 프리셋/캐릭터 카드 편집 등으로 선두 프리픽스가 바뀜 -> 즉시 안전 초기화!
+        return makeSeedTracker(currTxt);
+      }
+      if (!tr || !tr.prevText) {
+        return makeSeedTracker(currTxt);
+      }
+      if (isNewDistinctTurn) {
         const baseLen = Number.isInteger(tr.tailBaseLen) && tr.tailBaseLen > 0 ? tr.tailBaseLen : 0;
         const baseStillIntact =
-          baseLen === 0 || (curr0.length >= baseLen && fullHashWithLen(curr0.slice(0, baseLen)) === tr.tailBaseHash);
+          baseLen === 0 || (currTxt.length >= baseLen && fullHashWithLen(currTxt.slice(0, baseLen)) === tr.tailBaseHash);
         if (!baseStillIntact) {
-          state.sys0SuffixTracker = makeSeedTracker(curr0);
-        } else {
-          const prevSlice = tr.prevText;
-          const currSlice = baseLen > 0 ? curr0.slice(baseLen) : curr0;
-          if (prevSlice !== currSlice) {
-            let lcp = 0;
-            const minLen = Math.min(prevSlice.length, currSlice.length);
-            while (lcp < minLen && prevSlice.charCodeAt(lcp) === currSlice.charCodeAt(lcp)) lcp++;
-            // diff 앞의 가장 가까운 빈 줄(\n\n 또는 \r\n\r\n) 경계 탐색
-            const headSlice = prevSlice.slice(0, lcp);
-            const blankMatches = [...headSlice.matchAll(/(?:\r\n|\n)[ \t]*(?:\r\n|\n)+/g)];
-            const lastBlank = blankMatches.length > 0 ? blankMatches[blankMatches.length - 1] : null;
-            const localBoundaryEnd = lastBlank ? lastBlank.index + lastBlank[0].length : 0;
-            const boundaryEnd = localBoundaryEnd > 0 ? baseLen + localBoundaryEnd : 0;
-            const minRequired = Math.max(200, Math.floor(Math.min(baseLen + prevSlice.length, curr0.length) * 0.4));
-            const prevSuffix = boundaryEnd >= minRequired ? prevSlice.slice(localBoundaryEnd).trim() : '';
-            const currSuffix = boundaryEnd >= minRequired ? curr0.slice(boundaryEnd).trim() : '';
+          return makeSeedTracker(currTxt);
+        }
+        const prevSlice = tr.prevText;
+        const currSlice = baseLen > 0 ? currTxt.slice(baseLen) : currTxt;
+        if (prevSlice !== currSlice) {
+          let lcp = 0;
+          const minLen = Math.min(prevSlice.length, currSlice.length);
+          while (lcp < minLen && prevSlice.charCodeAt(lcp) === currSlice.charCodeAt(lcp)) lcp++;
+          // diff 앞의 가장 가까운 빈 줄(\n\n 또는 \r\n\r\n) 경계 탐색
+          const headSlice = prevSlice.slice(0, lcp);
+          const blankMatches = [...headSlice.matchAll(/(?:\r\n|\n)[ \t]*(?:\r\n|\n)+/g)];
+          const lastBlank = blankMatches.length > 0 ? blankMatches[blankMatches.length - 1] : null;
+          const localBoundaryEnd = lastBlank ? lastBlank.index + lastBlank[0].length : 0;
+          const boundaryEnd = localBoundaryEnd > 0 ? baseLen + localBoundaryEnd : 0;
+          const minRequired = Math.max(200, Math.floor(Math.min(baseLen + prevSlice.length, currTxt.length) * 0.4));
+          const prevSuffix = boundaryEnd >= minRequired ? prevSlice.slice(localBoundaryEnd).trim() : '';
+          const currSuffix = boundaryEnd >= minRequired ? currTxt.slice(boundaryEnd).trim() : '';
 
-            const validSuffixCandidate =
-              boundaryEnd >= minRequired &&
-              prevSuffix.length >= 48 &&
-              currSuffix.length >= 48 &&
-              !isLikelySystemDirectiveParagraph(currSuffix) &&
-              !isLikelyStaticCardBlock(currSuffix) &&
-              !isCachePinnedStaticText(currSuffix) &&
-              !hasAc2PdfTransportMarker(currSuffix) &&
-              !hasAc2PdfTransportMarker(prevSuffix) &&
-              !matchesAnyKnownLore(currSuffix) &&
-              !matchesAnyKnownLore(prevSuffix);
+          const validSuffixCandidate =
+            boundaryEnd >= minRequired &&
+            prevSuffix.length >= 48 &&
+            currSuffix.length >= 48 &&
+            !isLikelySystemDirectiveParagraph(currSuffix) &&
+            !isLikelyStaticCardBlock(currSuffix) &&
+            !isCachePinnedStaticText(currSuffix) &&
+            !hasAc2PdfTransportMarker(currSuffix) &&
+            !hasAc2PdfTransportMarker(prevSuffix) &&
+            !matchesAnyKnownLore(currSuffix) &&
+            !matchesAnyKnownLore(prevSuffix);
 
-            if (validSuffixCandidate) {
-              const candPrefixHash = fullHashWithLen(curr0.slice(0, boundaryEnd));
-              const currSuffixHash = fullHashWithLen(currSuffix);
-              if (
-                tr.confirmCount >= 1 &&
-                tr.prefixLen === boundaryEnd &&
-                tr.prefixHash === candPrefixHash &&
-                tr.prevSuffixHash !== currSuffixHash &&
-                fitsAutoTailBudget(currSuffix)
-              ) {
-                // 2연속 서로 다른 턴에서 동일 정적 프리픽스 + 변동 접미사 입증 -> 확정 분리!
-                const cleanPrefix = curr0.slice(0, boundaryEnd).replace(/(?:\r\n|\r|\n)+$/, '');
-                sys0.msg.content = cleanPrefix;
-                sys0.contentStr = cleanPrefix;
-                state.sys0SuffixTracker = {
-                  prefixLen: boundaryEnd,
-                  prefixHash: candPrefixHash,
-                  prevSuffixHash: currSuffixHash,
-                  confirmCount: 2,
-                  tailBaseLen: 0,
-                  tailBaseHash: '',
-                  prevText: null,
-                };
-                dynamicTailItems.push({
-                  kind: 'memory',
-                  label: '자동 감지 장기기억 (System 후미)',
-                  text: currSuffix,
-                });
-                autoProjectedTailEstTokens += estimateTokens(currSuffix) + 16;
-                relocatedCount++;
-                autoDetectedLtmCount++;
-              } else {
-                const seed = makeSeedTracker(curr0);
-                state.sys0SuffixTracker = {
-                  ...seed,
-                  prefixLen: boundaryEnd,
-                  prefixHash: candPrefixHash,
-                  prevSuffixHash: currSuffixHash,
-                  confirmCount: 1,
-                };
-              }
-            } else {
-              state.sys0SuffixTracker = makeSeedTracker(curr0);
+          if (validSuffixCandidate) {
+            const candPrefixHash = fullHashWithLen(currTxt.slice(0, boundaryEnd));
+            const currSuffixHash = fullHashWithLen(currSuffix);
+            if (
+              tr.confirmCount >= 1 &&
+              tr.prefixLen === boundaryEnd &&
+              tr.prefixHash === candPrefixHash &&
+              tr.prevSuffixHash !== currSuffixHash &&
+              fitsAutoTailBudget(currSuffix)
+            ) {
+              // 2연속 서로 다른 턴에서 동일 정적 프리픽스 + 변동 접미사 입증 -> 확정 분리!
+              const cleanPrefix = currTxt.slice(0, boundaryEnd).replace(/(?:\r\n|\r|\n)+$/, '');
+              targetItem.msg.content = cleanPrefix;
+              targetItem.contentStr = cleanPrefix;
+              dynamicTailItems.push({
+                kind: 'memory',
+                label: tailLabel,
+                text: currSuffix,
+              });
+              autoProjectedTailEstTokens += estimateTokens(currSuffix) + 16;
+              relocatedCount++;
+              autoDetectedLtmCount++;
+              newlyConfirmedPreSuffix = true;
+              stabilizedOrigIndices.add(targetItem.origIdx);
+              return {
+                prefixLen: boundaryEnd,
+                prefixHash: candPrefixHash,
+                prevSuffixHash: currSuffixHash,
+                confirmCount: 2,
+                tailBaseLen: 0,
+                tailBaseHash: '',
+                prevText: null,
+                ...(isPreUser ? { targetOrigIdx: targetItem.origIdx } : {}),
+              };
             }
+            const seed = makeSeedTracker(currTxt);
+            return {
+              ...seed,
+              prefixLen: boundaryEnd,
+              prefixHash: candPrefixHash,
+              prevSuffixHash: currSuffixHash,
+              confirmCount: 1,
+            };
           }
+          return makeSeedTracker(currTxt);
         }
       }
+      return tr;
+    };
+
+    // (a) system[0] 맨 끝에 빈 줄(\n\n) 경계로 매 턴 덧붙여지는 동적 LTM 접미사 감지 (sys0SuffixTracker 전용!)
+    const sys0 = struct.items[0];
+    if (
+      sys0 &&
+      !sys0.removed &&
+      !sys0.ltmManaged &&
+      !sys0HadExplicitLtm &&
+      !sys0.hadExplicitLtm &&
+      sys0.region === 'pre' &&
+      sys0.role === 'system' &&
+      typeof sys0.msg.content === 'string' &&
+      !sys0.hasMultimodals &&
+      !isCachePinnedStaticText(sys0.msg.content) &&
+      !hasAc2PdfTransportMarker(sys0.msg.content)
+    ) {
+      state.sys0SuffixTracker = runSuffixTrackerOnItem(sys0, state.sys0SuffixTracker, { isPreUser: false });
+    }
+
+    // (a-2) 자격 있는 대형 정적 pre user 본체(예: #2 user #1) 맨 끝 동적 LTM 접미사 독립 추적 (preUserSuffixTracker 전용!)
+    const customRules = Array.isArray(config.customLtmRules) ? config.customLtmRules : [];
+    let qualifyingPreUser = null;
+    for (let idx = 0; idx < struct.chatRegionStart; idx++) {
+      if (isQualifyingStaticPreUserItem(struct, idx, customRules)) {
+        const cand = struct.items[idx];
+        if (
+          !cand.hadExplicitLtm &&
+          !isCachePinnedStaticText(cand.msg.content) &&
+          !hasAc2PdfTransportMarker(cand.msg.content)
+        ) {
+          qualifyingPreUser = cand;
+          break;
+        }
+      }
+    }
+    if (qualifyingPreUser) {
+      state.preUserSuffixTracker = runSuffixTrackerOnItem(qualifyingPreUser, state.preUserSuffixTracker, {
+        isPreUser: true,
+      });
     }
 
     // (b) 미등록 단독 보조 pre system 슬롯(origIdx > 0)이 서로 다른 턴마다 대폭 교체되는 동적 LTM 자동 감지
@@ -12849,7 +13512,7 @@
     }
     state.preSysSlotTracker = nextSlots;
 
-    return { relocatedCount, autoDetectedLtmCount };
+    return { relocatedCount, autoDetectedLtmCount, newlyConfirmedPreSuffix, stabilizedOrigIndices };
   }
 
   const observedAlwaysLoreRamCache = new Map();
@@ -12953,6 +13616,7 @@
       rebaselinedCount: 0,
       clearedCount: 0,
       m1StructuralAlwaysChanged: false,
+      stabilizedOrigIndices: new Set(),
     };
     if (!Array.isArray(lorebookEntries) || lorebookEntries.length === 0) return emptyRes;
     const survivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
@@ -12975,12 +13639,13 @@
       state.frozenAlwaysLore = {};
     }
 
+    const customRules = Array.isArray(opts?.customRules) ? opts.customRules : [];
     const preSysItems = struct.items.filter(
-      (it) =>
+      (it, idx) =>
         !it.removed &&
         !it.ltmManaged &&
         it.region === 'pre' &&
-        it.role === 'system' &&
+        (it.role === 'system' || isQualifyingStaticPreUserItem(struct, idx, customRules)) &&
         !it.isNewChat &&
         !it.isGreeting &&
         !it.isExample &&
@@ -13385,6 +14050,7 @@
     }
 
     // 수집된 스트립/인플레이스 복원을 각 메시지별 역순(인덱스 내림차순)으로 안전 적용
+    const stabilizedOrigIndices = new Set();
     for (const [item, ops] of opsByItem.entries()) {
       ops.sort((a, b) => b.start - a.start);
       const hadCrlf = item.msg.content.includes('\r\n');
@@ -13397,6 +14063,9 @@
         }
       }
       const restored = hadCrlf ? cur.replace(/\n/g, '\r\n') : cur;
+      if (restored !== item.msg.content) {
+        stabilizedOrigIndices.add(item.origIdx);
+      }
       item.msg.content = restored;
       item.contentStr = restored;
       if (!restored.trim()) {
@@ -13420,6 +14089,7 @@
       rebaselinedCount,
       clearedCount,
       m1StructuralAlwaysChanged,
+      stabilizedOrigIndices,
     };
   }
 
@@ -13433,6 +14103,7 @@
         volatileTailCount: 0,
         replayBeforeMap: new Map(),
         replayAfterMap: new Map(),
+        strippedPreOrigIndices: new Set(),
       };
     }
 
@@ -13468,6 +14139,7 @@
 
     const extracted = [];
     let strippedCount = 0;
+    const strippedPreOrigIndices = new Set();
     // pre 구간 + post 구간의 role:'system'(@@depth 0 동적 로어북) 모두 스캔해 Gemini systemInstruction 호이스팅 원천 차단!
     const scanItems = struct.items.filter(
       (it) =>
@@ -13511,6 +14183,7 @@
           it.msg.content = restored;
           it.contentStr = restored;
           strippedCount += foundSpans.length;
+          if (it.region === 'pre') strippedPreOrigIndices.add(it.origIdx);
           if (!restored.trim()) {
             propagateCachePointBackward(struct, it);
             it.removed = true;
@@ -13568,6 +14241,7 @@
         propagateCachePointBackward(struct, it);
         it.removed = true;
         strippedCount++;
+        strippedPreOrigIndices.add(it.origIdx);
         continue;
       }
       secondaryPre.push(it);
@@ -13609,6 +14283,7 @@
           propagateCachePointBackward(struct, it);
           it.removed = true;
           strippedCount++;
+          strippedPreOrigIndices.add(it.origIdx);
         }
       } else if (!allBaselineIntact) {
         const isPureSubsetRemoval =
@@ -13739,6 +14414,7 @@
       volatileTailCount,
       replayBeforeMap,
       replayAfterMap,
+      strippedPreOrigIndices,
     };
   }
 
@@ -14044,15 +14720,16 @@
   }
 
   function applySystemLeadingFreeze(struct, state, config, dynamicTailItems) {
-    // 문자열 content이며 멀티모달·AC2 PDF 전송 마커가 아닌 선두 system 블록만 안전하게 동결 (멀티파트 배열·PDF 치환 파괴 차단!)
+    // 문자열 content이며 멀티모달·AC2 PDF 전송 마커가 아닌 선두 system + 자격 있는 대형 정적 pre user 블록만 안전하게 동결
+    const customRules = Array.isArray(config?.customLtmRules) ? config.customLtmRules : [];
     const leadingSys = struct.items.filter(
-      (it) =>
+      (it, idx) =>
         !it.removed &&
         it.region === 'pre' &&
-        it.role === 'system' &&
         typeof it.msg.content === 'string' &&
         !it.hasMultimodals &&
-        !hasAc2PdfTransportMarker(it.contentStr)
+        !hasAc2PdfTransportMarker(it.contentStr) &&
+        (it.role === 'system' || isQualifyingStaticPreUserItem(struct, idx, customRules))
     );
     const hasNonSysAfter = struct.items.some((it) => !it.removed && it.region !== 'pre');
     if (leadingSys.length === 0 || !hasNonSysAfter) {
@@ -14060,11 +14737,25 @@
     }
 
     const currSnap = leadingSys.map((it) => ({
+      role: it.role,
+      origIdx: it.origIdx,
       hash: fullHashWithLen(it.contentStr),
       text: it.contentStr,
     }));
 
-    if (!Array.isArray(state.frozenSystemBlocks) || state.frozenSystemBlocks.length !== currSnap.length) {
+    const snapshotMatchesShape =
+      Array.isArray(state.frozenSystemBlocks) &&
+      state.frozenSystemBlocks.length === currSnap.length &&
+      state.frozenSystemBlocks.every((frozen, k) => {
+        if (!frozen || typeof frozen.text !== 'string') return false;
+        const curr = currSnap[k];
+        if (frozen.role !== undefined && frozen.role !== curr.role) return false;
+        if (Number.isInteger(frozen.origIdx) && frozen.origIdx !== curr.origIdx) return false;
+        if (frozen.role === undefined && curr.role !== 'system') return false;
+        return true;
+      });
+
+    if (!snapshotMatchesShape) {
       state.frozenSystemBlocks = currSnap;
       return { status: 'baselined', frozenDiffChars: 0, frozenDiffPct: 0 };
     }
@@ -14183,7 +14874,10 @@
     const isNewDistinctTurn = Boolean(opts?.isNewDistinctTurn);
     const customRules = Array.isArray(opts?.customRules) ? opts.customRules : [];
 
-    const survivingIdSet = new Set(survivingChats.map((it) => it.anchorId));
+    const survivingIdSet =
+      opts?.survivingChatIdSet instanceof Set
+        ? opts.survivingChatIdSet
+        : new Set(survivingChats.map((it) => it.anchorId));
     const lastChat = survivingChats[survivingChats.length - 1];
     const currentAnchorId = lastChat.anchorId;
     const currentAnchorPos = lastChat.role === 'assistant' ? 'after' : 'before';
@@ -14201,10 +14895,12 @@
     const prevChatCountRef = Number.isInteger(opts?.prevChatCount) ? opts.prevChatCount : state.prevChatCount || 0;
     const prevFirstIdRef = opts?.prevFirstChatId !== undefined ? opts.prevFirstChatId : state.prevFirstChatId;
     const looksFullReset =
-      survivingChats.length <= 1 &&
-      prevChatCountRef >= 4 &&
-      Boolean(prevFirstIdRef) &&
-      !survivingIdSet.has(prevFirstIdRef);
+      typeof opts?.looksFullReset === 'boolean'
+        ? opts.looksFullReset
+        : survivingChats.length <= 1 &&
+          prevChatCountRef >= 4 &&
+          Boolean(prevFirstIdRef) &&
+          !survivingIdSet.has(prevFirstIdRef);
     if (looksFullReset) {
       state.staticAnchorLedger = [];
       state.volatileStaticAnchorKeys = [];
@@ -14332,11 +15028,28 @@
       }
     }
 
-    // 1B) dynamicTailItems의 anchorEligible 항목 중 이미 앵커링된 해시 제거 + 슬롯 변동 감지 (LTM/작가의노트/변동지시 2중 차단)
+    // 1B) dynamicTailItems의 기앵커링 해시 우선 제거(non-delta 전수) + anchorEligible 슬롯 변동 감지 (LTM/작가의노트/변동지시 2중 차단)
     const anchorGuardCtx = { customRules, chatNote: struct.chatNote, charName, userName };
     const keptTailItems = [];
     const eligiblePool = [];
     for (const item of dynamicTailItems) {
+      if (
+        item &&
+        item.kind !== 'lore_delta' &&
+        item.kind !== 'system_delta' &&
+        item.kind !== 'memory_delta' &&
+        typeof item.text === 'string' &&
+        item.text.trim() &&
+        ledgerByHash.size > 0
+      ) {
+        const dupHash = fullHashWithLen(item.text.trim());
+        if (ledgerByHash.has(dupHash)) {
+          matchedHashes.add(dupHash);
+          matchedSlotKeys.add(ledgerByHash.get(dupHash).key);
+          dedupedCount++;
+          continue;
+        }
+      }
       if (
         !item ||
         !item.anchorEligible ||
@@ -14585,7 +15298,9 @@
     for (const cand of eligiblePool) {
       const promoteThis = shouldPromoteAll || (triggerLargeRepeat && confirmedRepeatLarge.has(cand.hash));
       if (promoteThis && state.staticAnchorLedger.length >= MAX_STATIC_ANCHORS) {
-        const volIdx = state.staticAnchorLedger.findIndex((e) => e && volatileSet.has(e.key));
+        const volIdx = state.staticAnchorLedger.findIndex(
+          (e) => e && volatileSet.has(e.key) && !matchedHashes.has(e.hash)
+        );
         if (volIdx >= 0) {
           const [evicted] = state.staticAnchorLedger.splice(volIdx, 1);
           if (evicted) {
@@ -14718,51 +15433,27 @@
       if (it.role !== 'user' && it.role !== 'system') break;
       const body = it.contentStr.trim();
       if (!body) continue;
-      const estTok = estimateTokens(body);
-      if (estTok < STATIC_PROMOTE_TO_SYS_MIN_TOKENS && body.length < 6000) break;
-      if (hasAc2PdfTransportMarker(body)) break;
-      if (isStandaloneLtmMessage(it.msg, customRules)) break;
-      if (extractInlineLtmSpans(body, { customRules }).length > 0) break;
-
-      // Few-shot user-assistant 페어 오승격 방지: 멀티턴 few-shot 페어이거나 비구조화 중형(<2,000 tok) 블록만 보호
       if (it.role === 'user') {
-        let nextPre = null;
-        let nextPreIdx = -1;
-        for (let k = i + 1; k < struct.chatRegionStart; k++) {
-          if (struct.items[k] && !struct.items[k].removed) {
-            nextPre = struct.items[k];
-            nextPreIdx = k;
-            break;
-          }
-        }
-        let hasAnotherPreUserAfter = false;
-        if (nextPreIdx >= 0) {
-          for (let k = nextPreIdx + 1; k < struct.chatRegionStart; k++) {
-            const afterIt = struct.items[k];
-            if (afterIt && !afterIt.removed && afterIt.role === 'user') {
-              hasAnotherPreUserAfter = true;
-              break;
-            }
-          }
-        }
-        const looksStructuredSetting =
-          isLikelyStaticCardBlock(body) ||
-          /^(?:#{1,4}\s+\S|<[a-zA-Z_][a-zA-Z0-9_-]{1,32}(?:\s|>)|\[[^\]\r\n]{2,60}\])/.test(body);
-        if (
-          nextPre &&
-          nextPre.role === 'assistant' &&
-          !nextPre.isGreeting &&
-          (hasAnotherPreUserAfter || (estTok < 2000 && !looksStructuredSetting))
-        ) {
-          break;
-        }
+        if (!isQualifyingStaticPreUserItem(struct, i, customRules)) break;
+        if (extractInlineLtmSpans(body, { customRules }).length > 0) break;
+      } else {
+        const estTokSys = estimateTokens(body);
+        if (estTokSys < STATIC_PROMOTE_TO_SYS_MIN_TOKENS && body.length < 6000) break;
+        if (hasAc2PdfTransportMarker(body)) break;
+        if (isStandaloneLtmMessage(it.msg, customRules)) break;
+        if (extractInlineLtmSpans(body, { customRules }).length > 0) break;
       }
+      const estTok = estimateTokens(body);
 
       candidates.push({ it, body, estTok, hash: fullHashWithLen(body) });
     }
 
     const prevPromo = state.systemPromotionState;
     const isNewTurn = Boolean(currentTurnId && prevPromo?.lastTurnId && currentTurnId !== prevPromo.lastTurnId);
+    const stabilizedPreOrigIndices =
+      opts?.stabilizedPreOrigIndices instanceof Set ? opts.stabilizedPreOrigIndices : null;
+    const prevOrigIndices = Array.isArray(prevPromo?.promotedOrigIndices) ? prevPromo.promotedOrigIndices : [];
+    const prevResyncCount = Number(prevPromo?.stabilizeResyncCount) || 0;
 
     if (candidates.length === 0) {
       const emptySig = '__empty__';
@@ -14773,29 +15464,44 @@
       if (prevHasSig && isNewTurn) {
         let mutCount = prevPromo.mutCount || 0;
         let stableStreak = prevPromo.stableStreak || 0;
+        let nextResyncCount = prevResyncCount;
+        const targetStabilized = Boolean(
+          stabilizedPreOrigIndices &&
+            stabilizedPreOrigIndices.size > 0 &&
+            prevOrigIndices.some((idx) => stabilizedPreOrigIndices.has(idx))
+        );
         if (prevPromo.promotedSig !== emptySig) {
-          mutCount = Math.min(50, mutCount + 1);
-          stableStreak = 0;
-          if (mutCount >= 2) {
-            const reason = '승격 대상 대형 블록이 2턴 이상 변동(소실/재출현 진동 포함)되어 원본 위치로 자동 롤백됨';
-            state.systemPromotionState = {
-              promotedHashes: [],
-              promotedSig: emptySig,
-              lastTurnId: currentTurnId,
-              mutCount,
-              stableStreak: 0,
-              autoRolledBack: true,
-              rollbackReason: reason,
-            };
-            return noop('auto_rolled_back', { rollbackReason: reason, newlyRolledBack: true });
+          if (targetStabilized && prevResyncCount < 2) {
+            nextResyncCount = prevResyncCount + 1;
+            stableStreak = 0;
+          } else {
+            mutCount = Math.min(50, mutCount + 1);
+            stableStreak = 0;
+            if (mutCount >= 2) {
+              const reason = '승격 대상 대형 블록이 2턴 이상 변동(소실/재출현 진동 포함)되어 원본 위치로 자동 롤백됨';
+              state.systemPromotionState = {
+                promotedHashes: [],
+                promotedOrigIndices: [],
+                promotedSig: emptySig,
+                lastTurnId: currentTurnId,
+                mutCount,
+                stableStreak: 0,
+                stabilizeResyncCount: nextResyncCount,
+                autoRolledBack: true,
+                rollbackReason: reason,
+              };
+              return noop('auto_rolled_back', { rollbackReason: reason, newlyRolledBack: true });
+            }
           }
         }
         state.systemPromotionState = {
           promotedHashes: [],
+          promotedOrigIndices: [],
           promotedSig: emptySig,
           lastTurnId: currentTurnId,
           mutCount,
           stableStreak,
+          stabilizeResyncCount: nextResyncCount,
           autoRolledBack: false,
           rollbackReason: '',
         };
@@ -14804,8 +15510,10 @@
     }
 
     const currHashes = candidates.map((c) => c.hash);
+    const currOrigIndices = candidates.map((c) => c.it.origIdx);
     let mutCount = prevPromo?.mutCount || 0;
     let stableStreak = prevPromo?.stableStreak || 0;
+    let nextResyncCount = prevResyncCount;
     const currFullSig = fullHashWithLen(currHashes.join('|'));
     const hasPrevFullSig = Boolean(prevPromo?.promotedSig);
     const prevHashSig = hasPrevFullSig
@@ -14814,26 +15522,40 @@
         ? prevPromo.promotedHashes.join('|')
         : '';
     const cmpCurrSig = hasPrevFullSig ? currFullSig : currHashes.slice(0, 8).join('|');
+    const targetStabilized = Boolean(
+      stabilizedPreOrigIndices &&
+        stabilizedPreOrigIndices.size > 0 &&
+        (currOrigIndices.some((idx) => stabilizedPreOrigIndices.has(idx)) ||
+          prevOrigIndices.some((idx) => stabilizedPreOrigIndices.has(idx)))
+    );
 
     if (prevPromo && prevHashSig && isNewTurn) {
       if (prevHashSig !== cmpCurrSig) {
-        mutCount = Math.min(50, mutCount + 1);
-        stableStreak = 0;
-        if (mutCount >= 2) {
-          const reason = '승격 대상 대형 블록이 2턴 이상 변동되어 원본 위치로 자동 롤백됨';
-          state.systemPromotionState = {
-            promotedHashes: currHashes.slice(0, 8),
-            promotedSig: currFullSig,
-            lastTurnId: currentTurnId,
-            mutCount,
-            stableStreak: 0,
-            autoRolledBack: true,
-            rollbackReason: reason,
-          };
-          return noop('auto_rolled_back', { rollbackReason: reason, newlyRolledBack: true });
+        if (targetStabilized && prevResyncCount < 2) {
+          nextResyncCount = prevResyncCount + 1;
+          stableStreak = 0;
+        } else {
+          mutCount = Math.min(50, mutCount + 1);
+          stableStreak = 0;
+          if (mutCount >= 2) {
+            const reason = '승격 대상 대형 블록이 2턴 이상 변동되어 원본 위치로 자동 롤백됨';
+            state.systemPromotionState = {
+              promotedHashes: currHashes.slice(0, 8),
+              promotedOrigIndices: currOrigIndices.slice(0, 8),
+              promotedSig: currFullSig,
+              lastTurnId: currentTurnId,
+              mutCount,
+              stableStreak: 0,
+              stabilizeResyncCount: nextResyncCount,
+              autoRolledBack: true,
+              rollbackReason: reason,
+            };
+            return noop('auto_rolled_back', { rollbackReason: reason, newlyRolledBack: true });
+          }
         }
       } else {
         stableStreak = Math.min(50, stableStreak + 1);
+        nextResyncCount = 0;
         if (stableStreak >= 3) {
           mutCount = 0;
         }
@@ -14844,10 +15566,12 @@
 
     state.systemPromotionState = {
       promotedHashes: currHashes.slice(0, 8),
+      promotedOrigIndices: currOrigIndices.slice(0, 8),
       promotedSig: currFullSig,
       lastTurnId: currentTurnId || prevPromo?.lastTurnId || null,
       mutCount,
       stableStreak,
+      stabilizeResyncCount: nextResyncCount,
       autoRolledBack: false,
       rollbackReason: '',
     };
@@ -14905,7 +15629,9 @@
   function formatDynamicTailMessage(tailItems) {
     if (!Array.isArray(tailItems) || tailItems.length === 0) return null;
     const order = { memory: 1, memory_delta: 1.5, depth: 2, lore_delta: 2.5, post_note: 3, system_delta: 4 };
-    const sorted = [...tailItems].sort((a, b) => (order[a.kind] || 9) - (order[b.kind] || 9));
+    const sorted = tailItems
+      .filter((x) => x && typeof x === 'object')
+      .sort((a, b) => (order[a.kind] || 9) - (order[b.kind] || 9));
     const sections = [];
 
     for (const item of sorted) {
@@ -14946,6 +15672,149 @@
       content:
         '[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n' +
         sections.join('\n\n'),
+    };
+  }
+
+  function stripAnchanTailAc2GuideSection(tailContent) {
+    const raw = String(tailContent || '').replace(/\r\n?/g, '\n');
+    const lines = raw.split('\n');
+    const wrapperLineRe = /^\[An-chan Context Reference\s+—\s+apply\b/;
+    const topSectionHeaderRe =
+      /^(?:\[Memory Reference: |\[Memory Delta — |\[Scene Note: |\[Turn Instruction: |\[Updated System Values — |\[Lorebook Snapshot Delta: )/;
+    const ac2GuideHeaderRe = /^\[Memory Reference:\s*Archive Center \(Guide\)\]\s*$/;
+
+    let headerLine = '';
+    const keptLines = [];
+    let skippingGuide = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!headerLine && wrapperLineRe.test(line)) {
+        headerLine = line;
+        continue;
+      }
+      if (ac2GuideHeaderRe.test(line)) {
+        skippingGuide = true;
+        continue;
+      }
+      if (skippingGuide) {
+        if (topSectionHeaderRe.test(line)) {
+          skippingGuide = false;
+          keptLines.push(line);
+        }
+        continue;
+      }
+      keptLines.push(line);
+    }
+
+    const bodyRest = keptLines
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return {
+      headerLine:
+        headerLine || '[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]',
+      bodyRest,
+    };
+  }
+
+  function reconcileAlreadyAssistedAc2Guide(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return null;
+    const quickGuideRe = /\[Archive\s*Center:\s*narrative\s+guide\b/i;
+    const out = [];
+    const extractedGuides = [];
+    const seenGuideTexts = new Set();
+
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || typeof m !== 'object') {
+        out.push(m);
+        continue;
+      }
+      const memo = typeof m.memo === 'string' ? m.memo : '';
+      const hasMultimodals = Array.isArray(m.multimodals) && m.multimodals.length > 0;
+      const isAnchanMsg = memo.startsWith(ANCHAN_ASSIST_MEMO_PREFIX);
+      const isEligibleHostMsg =
+        !isAnchanMsg &&
+        !hasMultimodals &&
+        typeof m.content === 'string' &&
+        !m.removable &&
+        memo !== 'NewChat' &&
+        m.role !== 'assistant' &&
+        quickGuideRe.test(m.content) &&
+        !isCachePinnedStaticText(m.content) &&
+        (m.role === 'system' ||
+          memo === 'supaMemory' ||
+          memo === 'hypaMemory' ||
+          /^\[Archive\s*Center:\s*narrative\s+guide\b/i.test(m.content.trim()));
+
+      if (!isEligibleHostMsg) {
+        out.push(m);
+        continue;
+      }
+
+      const guideSpans = extractInlineLtmSpans(m.content).filter((sp) => sp && sp.label === 'Archive Center (Guide)');
+      if (guideSpans.length === 0) {
+        out.push(m);
+        continue;
+      }
+
+      for (const sp of guideSpans) {
+        const gText = String(sp.text || '').trim();
+        if (gText && !seenGuideTexts.has(gText)) {
+          seenGuideTexts.add(gText);
+          extractedGuides.push(gText);
+        }
+      }
+
+      const cleaned = removeSpansPreservingSeam(m.content, guideSpans);
+      if (!cleaned.trim()) {
+        if (m.cachePoint && out.length > 0 && out[out.length - 1] && typeof out[out.length - 1] === 'object') {
+          out[out.length - 1] = { ...out[out.length - 1], cachePoint: true };
+        }
+        continue;
+      }
+      out.push({ ...m, content: cleaned });
+    }
+
+    if (extractedGuides.length === 0) return null;
+
+    const newGuideSections = extractedGuides.map((g) => `[Memory Reference: Archive Center (Guide)]\n${g}`);
+    const tailMemo = `${ANCHAN_ASSIST_MEMO_PREFIX}tail`;
+    const tailIdx = out.findIndex((m) => m && typeof m === 'object' && m.memo === tailMemo && typeof m.content === 'string');
+
+    if (tailIdx >= 0) {
+      const { headerLine, bodyRest } = stripAnchanTailAc2GuideSection(out[tailIdx].content);
+      const mergedSections = [...newGuideSections];
+      if (bodyRest) mergedSections.push(bodyRest);
+      out[tailIdx] = {
+        ...out[tailIdx],
+        content: `${headerLine}\n\n${mergedSections.join('\n\n')}`,
+      };
+    } else {
+      const tailMsg = formatDynamicTailMessage(
+        extractedGuides.map((g) => ({ kind: 'memory', label: 'Archive Center (Guide)', text: g }))
+      );
+      if (tailMsg) {
+        const lastMsg = out[out.length - 1];
+        const isTrailingPrefill =
+          Boolean(lastMsg) &&
+          typeof lastMsg === 'object' &&
+          lastMsg.role === 'assistant' &&
+          !lastMsg.removable &&
+          !(typeof lastMsg.memo === 'string' && lastMsg.memo.startsWith(ANCHAN_ASSIST_MEMO_PREFIX));
+        if (isTrailingPrefill) {
+          out.splice(out.length - 1, 0, tailMsg);
+        } else {
+          out.push(tailMsg);
+        }
+      }
+    }
+
+    return {
+      modified: true,
+      messages: out,
+      syncedCount: extractedGuides.length,
     };
   }
 
@@ -15283,6 +16152,29 @@
         luchanLeaseActive: Boolean(ctx?.luchanLeaseActive),
       });
       if (conflict.passthrough) {
+        if (conflict.reason === 'already_assisted' && config.modules.tailRelocation) {
+          const ac2Sync = reconcileAlreadyAssistedAc2Guide(messages);
+          if (ac2Sync && ac2Sync.modified) {
+            const afterEstTokens = ac2Sync.messages.reduce(
+              (acc, m) => acc + estimateTokens(typeof m?.content === 'string' ? m.content : flattenContentValue(m?.content).text),
+              0
+            );
+            return {
+              messages: ac2Sync.messages,
+              modified: true,
+              nextChatState: safeOrigState,
+              telemetry: {
+                ...baseTelemetry,
+                afterEstTokens,
+                status: 'applied',
+                reason: 'already_assisted_ac2_guide_sync',
+                label: `재진입 AC2 가이드 최신 교체 ${ac2Sync.syncedCount}건`,
+                appliedModules: ['tailRelocation'],
+                relocatedTailCount: ac2Sync.syncedCount,
+              },
+            };
+          }
+        }
         return {
           messages,
           modified: false,
@@ -15298,6 +16190,7 @@
       const prevObservedTurnId = nextState.lastObservedTurnId;
       const prevFirstChatIdBeforeWin = nextState.prevFirstChatId;
       const prevChatCountBeforeWin = nextState.prevChatCount || 0;
+      const prevChatIdsBeforeWin = Array.isArray(nextState.prevChatIds) ? [...nextState.prevChatIds] : [];
       const struct = analyzePromptStructure(messages, ctx?.chatObj, { customRules: config.customLtmRules });
       const dynamicTailItems = [];
       const appliedModules = [];
@@ -15330,6 +16223,15 @@
         }
       }
 
+      // Step 4 직후 단일 진실 원천으로 survivingChatIdSet + looksFullReset 산출 (Step 5 · Track C · Step 6.5 공유!)
+      const survivingChatsAfterWin = struct.items.filter((it) => it.isChatMsg && !it.removed);
+      const survivingChatIdSet = new Set(survivingChatsAfterWin.map((it) => it.anchorId));
+      const looksFullReset =
+        survivingChatsAfterWin.length <= 1 &&
+        prevChatCountBeforeWin >= 4 &&
+        Boolean(prevFirstChatIdBeforeWin) &&
+        !survivingChatIdSet.has(prevFirstChatIdBeforeWin);
+
       // 5) Module 2: Depth 고정 주입 & 범용 장기기억 꼬리 재배치 / 스마트 분할 (2B-auto는 Step 6.2로 후행 이동!)
       let tailRes = {
         relocatedCount: 0,
@@ -15340,6 +16242,7 @@
         autoDetectedLtmCount: 0,
         lastUserLtmRelocatedCount: 0,
         sys0HadExplicitLtm: false,
+        stabilizedPreOrigIndices: new Set(),
       };
       if (config.modules.tailRelocation) {
         tailRes = applyTailRelocation(struct, nextState, dynamicTailItems, {
@@ -15349,6 +16252,10 @@
           staticLoreMatchers,
           deferLoreToModule1: config.modules.lorebookAnchor,
           hadPriorTurn,
+          prevObservedTurnId,
+          prevChatIdsBeforeWin,
+          survivingChatIdSet,
+          looksFullReset,
           config,
           nowMs,
         });
@@ -15365,6 +16272,7 @@
         volatileTailCount: 0,
         replayBeforeMap: new Map(),
         replayAfterMap: new Map(),
+        strippedPreOrigIndices: new Set(),
       };
       let alwaysLoreRes = {
         observedCount: 0,
@@ -15374,6 +16282,7 @@
         rebaselinedCount: 0,
         clearedCount: 0,
         m1StructuralAlwaysChanged: false,
+        stabilizedOrigIndices: new Set(),
       };
       if (config.modules.lorebookAnchor) {
         loreRes = applyLorebookAnchorPromotion(
@@ -15399,6 +16308,7 @@
             evaluatedMap: evaluatedLoreMap,
             ramAlwaysLoreCache: ctx?.ramAlwaysLoreCache || null,
             prevObservedTurnId,
+            customRules: config.customLtmRules,
           }
         );
         if (
@@ -15415,8 +16325,14 @@
       }
 
       // 6.2) M2 2B-auto 미등록·커스텀 LTM 자동 감지 (M1 후행 실행 + alwaysActive 로어북 보호!)
+      let autoRes = {
+        relocatedCount: 0,
+        autoDetectedLtmCount: 0,
+        newlyConfirmedPreSuffix: false,
+        stabilizedOrigIndices: new Set(),
+      };
       if (config.modules.tailRelocation && config.autoDetectUnknownLtm !== false) {
-        const autoRes = applyAutoDetectUnknownLtm(struct, nextState, dynamicTailItems, {
+        autoRes = applyAutoDetectUnknownLtm(struct, nextState, dynamicTailItems, {
           config,
           loreMatchers,
           staticLoreMatchers,
@@ -15454,6 +16370,8 @@
           isNewDistinctTurn: isNewDistinctForStatic,
           prevFirstChatId: prevFirstChatIdBeforeWin,
           prevChatCount: prevChatCountBeforeWin,
+          survivingChatIdSet,
+          looksFullReset,
           customRules: config.customLtmRules,
         });
         if (
@@ -15467,6 +16385,27 @@
         }
       }
 
+      // Track C: pre 승격 BardWiki 기준선 메시지 준비 (Step 6.8 스텁 연동 및 Step 8 조립에 공유)
+      const activePreBwSlots =
+        config.modules.tailRelocation && config.ltmStrategy !== 'tail'
+          ? Object.entries(nextState.ltmFrozenSlots || {})
+              .filter(
+                ([, sl]) =>
+                  sl && sl.promotedToPre === true && typeof sl.baselineText === 'string' && sl.baselineText.trim()
+              )
+              .sort(([ka], [kb]) => {
+                const pa = ka.startsWith('bw:required:') ? 0 : ka.startsWith('bw:narrative:') ? 1 : 2;
+                const pb = kb.startsWith('bw:required:') ? 0 : kb.startsWith('bw:narrative:') ? 1 : 2;
+                if (pa !== pb) return pa - pb;
+                return ka.localeCompare(kb);
+              })
+              .map(([, sl]) => sl)
+          : [];
+      const preBardWikiMsg = formatPreBardWikiMessage(activePreBwSlots);
+      if (preBardWikiMsg && !appliedModules.includes('tailRelocation')) {
+        appliedModules.push('tailRelocation');
+      }
+
       // 6.8) 체크포인트 #1 안전망 (선택 · 기본 OFF · Gemini 전용): 대형 pre 정적 블록 systemInstruction 승격
       let sysPromoRes = {
         status: 'off',
@@ -15478,8 +16417,22 @@
         newlyPromoted: false,
       };
       if (config.modules.promoteStaticToSystem) {
+        const stabilizedPreOrigIndices = new Set();
+        if (tailRes.stabilizedPreOrigIndices instanceof Set) {
+          for (const o of tailRes.stabilizedPreOrigIndices) stabilizedPreOrigIndices.add(o);
+        }
+        if (alwaysLoreRes.stabilizedOrigIndices instanceof Set) {
+          for (const o of alwaysLoreRes.stabilizedOrigIndices) stabilizedPreOrigIndices.add(o);
+        }
+        if (autoRes.stabilizedOrigIndices instanceof Set) {
+          for (const o of autoRes.stabilizedOrigIndices) stabilizedPreOrigIndices.add(o);
+        }
+        if (loreRes.strippedPreOrigIndices instanceof Set) {
+          for (const o of loreRes.strippedPreOrigIndices) stabilizedPreOrigIndices.add(o);
+        }
         sysPromoRes = applyCheckpoint1SystemPromotion(struct, nextState, config, ctx?.modelCtx, {
-          hasPreStaticAnchor: staticRes.preEntries.length > 0,
+          hasPreStaticAnchor: staticRes.preEntries.length > 0 || Boolean(preBardWikiMsg),
+          stabilizedPreOrigIndices,
         });
         if (sysPromoRes.status === 'promoted') {
           appliedModules.push('promoteStaticToSystem');
@@ -15490,8 +16443,13 @@
       }
 
       // 7) Module 3: [실험적] 시스템 선두 미세변동 동결 + 꼬리 델타 패치
-      // M2 스마트 분할 재기준선, M1 상시 로어북 구조 변경(스트립/리베이스라인), 또는 체크포인트 #1 신규 자동 롤백 시 M3 기준선 동기화!
-      if (tailRes.ltmRebaselinedInPreSystem || sysPromoRes.newlyRolledBack || alwaysLoreRes.m1StructuralAlwaysChanged) {
+      // M2 스마트 분할 재기준선, M1 상시 로어북 구조 변경, 6.2 신규 접미사 확정, 또는 체크포인트 #1 신규 자동 롤백 시 M3 기준선 동기화!
+      if (
+        tailRes.ltmRebaselinedInPreSystem ||
+        sysPromoRes.newlyRolledBack ||
+        alwaysLoreRes.m1StructuralAlwaysChanged ||
+        autoRes.newlyConfirmedPreSuffix
+      ) {
         nextState.frozenSystemBlocks = null;
       }
       let sysRes = { status: '', frozenDiffChars: 0, frozenDiffPct: 0 };
@@ -15506,10 +16464,11 @@
         }
       }
 
-      // 8) 최종 메시지 배열 조립 (재배치·정적 앵커·로어북 앵커는 모두 role:'user'!)
+      // 8) 최종 메시지 배열 조립 (재배치·정적 앵커·BardWiki pre 앵커·로어북 앵커는 모두 role:'user'!)
       const out = [];
       let prefillMsg = null;
       let preAnchorEmitted = false;
+      let preBardWikiEmitted = false;
       let userLeadStubEmitted = false;
       let seenNonSysInOut = false;
       const preStaticMsg =
@@ -15524,13 +16483,19 @@
           continue;
         }
         // 체크포인트 #1 승격으로 첫 non-system이 assistant가 된 경우(Gemini contents[0] role:'model' 방지):
-        // 앞단 정적 앵커(role:'user')가 있으면 그 위치에 먼저 배치하고, 없으면 user 스텁을 삽입!
+        // 앞단 정적 앵커 / BardWiki 기준선(role:'user')을 먼저 배치하고, 둘 다 없을 때만 user 스텁 삽입!
         if (!seenNonSysInOut && it.role === 'assistant') {
           if (preStaticMsg && !preAnchorEmitted) {
             out.push(preStaticMsg);
             preAnchorEmitted = true;
             seenNonSysInOut = true;
-          } else if (!preStaticMsg && sysPromoRes.needsUserLeadStub && !userLeadStubEmitted) {
+          }
+          if (preBardWikiMsg && !preBardWikiEmitted) {
+            out.push(preBardWikiMsg);
+            preBardWikiEmitted = true;
+            seenNonSysInOut = true;
+          }
+          if (!preStaticMsg && !preBardWikiMsg && sysPromoRes.needsUserLeadStub && !userLeadStubEmitted) {
             out.push({
               role: 'user',
               memo: `${ANCHAN_ASSIST_MEMO_PREFIX}sys_promoted_stub`,
@@ -15540,10 +16505,17 @@
             seenNonSysInOut = true;
           }
         }
-        if (it.region !== 'pre' && !it.isNewChat && preStaticMsg && !preAnchorEmitted) {
-          out.push(preStaticMsg);
-          preAnchorEmitted = true;
-          seenNonSysInOut = true;
+        if (it.region !== 'pre' && !it.isNewChat) {
+          if (preStaticMsg && !preAnchorEmitted) {
+            out.push(preStaticMsg);
+            preAnchorEmitted = true;
+            seenNonSysInOut = true;
+          }
+          if (preBardWikiMsg && !preBardWikiEmitted) {
+            out.push(preBardWikiMsg);
+            preBardWikiEmitted = true;
+            seenNonSysInOut = true;
+          }
         }
         if (it.isChatMsg && staticRes.turnBeforeMap.has(it.anchorId)) {
           out.push(
@@ -15576,6 +16548,11 @@
       }
       if (preStaticMsg && !preAnchorEmitted) {
         out.push(preStaticMsg);
+        preAnchorEmitted = true;
+      }
+      if (preBardWikiMsg && !preBardWikiEmitted) {
+        out.push(preBardWikiMsg);
+        preBardWikiEmitted = true;
       }
 
       const tailMsg = formatDynamicTailMessage(dynamicTailItems);
@@ -15623,10 +16600,17 @@
         };
       }
 
-      // 모든 모듈 실행 후 마지막 관측 턴 ID 갱신 (tailRelocation OFF 구간에서도 Warm 세션 경계 정확 유지!)
+      // 모든 모듈 실행 후 마지막 관측 턴 ID 갱신 (tailRelocation/quantizedWindow OFF 구간에서도 Warm·되감기 경계 정확 유지!)
       const finalSurvivingChats = struct.items.filter((it) => it.isChatMsg && !it.removed);
       if (finalSurvivingChats.length > 0) {
         nextState.lastObservedTurnId = finalSurvivingChats[finalSurvivingChats.length - 1].anchorId;
+        if (!config.modules.quantizedWindow) {
+          const finalIds = finalSurvivingChats.map((it) => it.anchorId).filter(Boolean);
+          nextState.prevChatIds = finalIds.slice(-40);
+          nextState.prevFirstChatId = finalIds[0] || null;
+          nextState.prevChatCount = finalIds.length;
+          nextState.prevLastChatId = finalIds[finalIds.length - 1] || null;
+        }
       }
 
       const modified = appliedModules.length > 0;
@@ -15815,6 +16799,8 @@
   function formatAssistHistoryLines(entries, opts) {
     if (!Array.isArray(entries) || entries.length === 0) return [];
     const limit = Math.max(1, Number(opts?.limit) || 5);
+    const activeCk = typeof opts?.activeChatKey === 'string' ? opts.activeChatKey : '';
+    const fallbackNote = typeof opts?.fallbackScopeNote === 'string' ? opts.fallbackScopeNote : '';
     const out = [];
     for (const raw of entries.slice(0, limit)) {
       if (!raw || typeof raw !== 'object') continue;
@@ -15824,16 +16810,35 @@
         e.status === 'applied'
           ? '`applied`'
           : `\`${e.status || '-'}\`${e.reason ? ` (\`${e.reason}\`)` : ''}`;
+      let scopeTag = '';
+      if (typeof e.scopeFallbackLabel === 'string' && e.scopeFallbackLabel.trim()) {
+        scopeTag = ` [${redactSensitiveText(safeSlice(e.scopeFallbackLabel.trim(), 48))}]`;
+      } else if (fallbackNote) {
+        scopeTag = ` [${redactSensitiveText(safeSlice(fallbackNote, 48))}]`;
+      } else if (activeCk && e.chatKey && e.chatKey !== activeCk) {
+        scopeTag = ` [다른 채팅 이력 폴백:${redactSensitiveText(safeSlice(String(e.chatKey), 24))}]`;
+      }
       const labelPart = redactSensitiveText(safeSlice(e.label || '-', 110));
       const placePart =
         (Number(e.staticAnchorReplayedCount) || 0) > 0 && e.staticAnchorPlacement
           ? ` [${e.staticAnchorPlacement}]`
           : '';
+      const beforeTok = Number(e.beforeEstTokens) || 0;
+      const afterTok = Number(e.afterEstTokens) || 0;
+      const tailTok = Number(e.trailingPostEstTokens) || 0;
+      const tokPieces = [];
+      if (beforeTok > 0 || afterTok > 0) {
+        tokPieces.push(`~${formatNumber(beforeTok)}→${formatNumber(afterTok)} tok`);
+      }
+      if (tailTok > 0) {
+        tokPieces.push(`꼬리 ~${formatNumber(tailTok)} tok`);
+      }
+      const tokPart = tokPieces.length > 0 ? ` · ${tokPieces.join(', ')}` : '';
       const errPart = e.error ? ` · 오류=${redactSensitiveText(safeSlice(e.error, 80))}` : '';
       const diagPart = e.modelDiag
         ? ` | 판별=${e.modelDiag.source || 'none'}:${safeSlice(redactSensitiveText(e.modelDiag.model || '-'), 32)}/${e.modelDiag.format || 'unknown'}`
         : '';
-      out.push(`- \`${timeStr}\` | ${statusPart} | ${labelPart}${placePart}${errPart}${diagPart}`);
+      out.push(`- \`${timeStr}\` | ${statusPart}${scopeTag} | ${labelPart}${placePart}${tokPart}${errPart}${diagPart}`);
     }
     return out;
   }
@@ -16038,6 +17043,14 @@
     detectLorebookAction,
     formatLoreDeltaLines,
     clearObservedAlwaysLoreRamCache,
+    // v0.8.2 RisuBard/BardWiki · 대형 pre user · 스토리지/스냅샷 Pure API
+    cloneChatAssistState,
+    looksLikeBardWikiBlock,
+    classifyBardWikiSlotKind,
+    splitLtmEntries,
+    isAnchorableStaticBlock,
+    isQualifyingStaticPreUserItem,
+    applyStaticAnchorGovernance,
   };
   CoreAPI.__TEST_EXPORTS__ = CoreAPI;
   if (typeof module !== 'undefined' && module.exports) {
@@ -17052,6 +18065,29 @@
       if (single) {
         const compact = compactAssistTelemetryForHistory(single);
         return compact ? [compact] : [];
+      }
+      // 현재 키가 default이거나 이력이 비어 있으면 최신 다른 채팅 이력을 명시적 스코프 라벨과 함께 폴백 반환
+      let bestKey = '';
+      let bestList = null;
+      let bestTs = -1;
+      for (const [k, arr] of assistTelemetryHistoryByChat.entries()) {
+        if (!Array.isArray(arr) || arr.length === 0) continue;
+        const ts = Number(arr[0]?.ts) || 0;
+        if (ts > bestTs) {
+          bestTs = ts;
+          bestKey = k;
+          bestList = arr;
+        }
+      }
+      if (bestList && bestList.length > 0) {
+        const scopeLabel = `다른 채팅 이력 폴백:${bestKey}`;
+        return bestList.map((item) => ({ ...item, scopeFallbackLabel: scopeLabel }));
+      }
+      if (assistLastTelemetry) {
+        const compact = compactAssistTelemetryForHistory(assistLastTelemetry);
+        if (compact) {
+          return [{ ...compact, scopeFallbackLabel: `다른 채팅 이력 폴백:${compact.chatKey || 'unknown'}` }];
+        }
       }
       return [];
     }

@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.1` | 오프라인 KV 캐시 감시관 + 하이브리드 CBS 로어북 매처(`1C` 안전 청크 평가·`1B` 정적 AST 폴백·RisuAI 176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`·중립 사실형 스냅샷 델타·25턴/25% 자동 리베이스라인) + `@@depth 0` 랜덤 이벤트 즉시 꼬리 이관 + `mutated_cbs` 정밀 진단 + 대형 로어북 앵커 200건 앞단 불변 보호 및 512KB 2단계 폴백 저장(`v0.8.1`) + 공식 RisuAI Tauri `pipeFetchLog` 밀림 고아 응답 5중 가드 자동 회수(`밀림 복구`) + 웹·Node 로컬리스 `nativeFetch` `프리픽스 감시 모드` UX + 화이트리스트 2중 메인 채팅 판별 + PocketRisu 2MB 로그 절단 2단계 자동 복구 + Gemini 암시적 캐싱 보정(전체 해시·LTM 중첩/경계 보호·2,049 데드존 억제·정적 앵커 승격·체크포인트 #1 안전망·Step 0 저장소 보호·외부 LTM 이중 절삭 회피) + 프라이버시 전 경로 마스킹 및 범용 장기기억(LTM) 호환 엔진 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.2` | 오프라인 KV 캐시 감시관 + RisuBard·BardWiki 풀 호환(`bardwiki_sources` 분할·대형 위키 앞단 승격·M4 이중 절삭 회피·브리지 로그 필터) + 대형 `pre user` 본체(`#2 user #1`) 상시 CBS·LTM·동결 보호 + AC2 `narrative guide` 재진입 중복 제거·최신 교체 + 정적 앵커 vs 꼬리 중복 출력 봉합 + OpenRouter Responses API 데드존·`system_appended` 진단 + 하이브리드 CBS 로어북 매처(`1C`·`1B`·176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`) + 대형 로어북 앵커 200건 앞단 불변 보호 및 512KB 2단계 저장 + 공식 RisuAI Tauri 밀림 회수·웹/Node 프리픽스 감시 모드 + PocketRisu 2MB 로그 절단 자동 복구 + 선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
 
 ---
 
@@ -33,14 +33,20 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
   - **대규모 무결성·정확도·저장소 안정화 (`v0.7.11`)**: `beforeRequest` 캐시 보정의 인라인 LTM 중첩·줄 시작 경계 보호 및 전체 해시(`fullHashWithLen`) 전환으로 1KB 초과 로어북·LTM·상태창 편집 반영 누락과 안내 태그 캐릭터 카드 오추출을 원천 차단했습니다. 플로팅 위젯 드래그 `epoch` 격리, 이중·삼중 이스케이프 JSON URL·`\"` 시크릿 선형 마스킹, 장치 설정 저장소 손상 시 보호 모드 복구 배너·초기화 버튼 신설, Anthropic + `total_tokens` 게이트웨이 및 장기 RP 말미 감정 지침·PocketRisu 2MB 비-SSE 응답 정확도까지 보강했습니다.
   - **동적 CBS · 상시 가변 로어북 완전 자동 보정 (`v0.8.0`)**: 선두 `@@` 제거 + O(n) 균형 CBS 스캐너(RisuAI 공식 대소문자·`_`·`-`·공백 무시 정규화 및 인라인·블록형 위험 매크로 차단)와 소형 청크 난수 센티넬 평가(`1C`) + 정적 AST 폴백(`1B`)으로 중첩 CBS 키워드 로어북과 `mode: 'child'`/`@@additional_keys`를 구출합니다. Turn 1 무변조 관측으로 정적 설정 로어북 오탐을 `0%`로 막은 뒤 실제 변동이 감지된 상시(`alwaysActive`) CBS 로어북을 크기·누적 꼬리 예산(`<= 1,400 tok`)에 따라 `TAIL_STRIPPED` 또는 `DELTA_FROZEN`(Turn-1 인플레이스 복원 + 중립 사실형 스냅샷 델타 + 25턴/25% 자동 리베이스라인)으로 자동 보호하고, Turn 2+ 신규 `post` `role: 'system'`(`@@depth 0` `{{roll}}` 등)은 즉시 꼬리로 이관합니다. 보정 OFF 상태에서도 `WeakMap` 기반 32KB 앵커 진단으로 상시 CBS 내부 변동(`mutated_cbs`)을 정확히 지목하며, 저장소 Step 0 우선 정리·`2B-auto` Step 6.2 재배치·M3 동기화까지 함께 봉합했습니다.
   - **대형 로어북 앵커 앞단 불변 보호 · 512KB 2단계 저장 핫픽스 (`v0.8.1`)**: 동적 로어북이 60건을 초과할 때 앞단 앵커를 `slice(-60)`으로 잘라내며 매 턴 첫 앵커가 밀려나던 무한 회전초밥 버그를 근본 수정했습니다. `MAX_LORE_ANCHORS`를 `200`건으로 상향하고, 상한 도달 시에도 기존 앞단 앵커를 절대 삭제하지 않고 초과 항목만 꼬리로 무유실 우회합니다. 또한 보정 저장소 한도를 `512 KB`로 확장(`QuotaExceededError` 시 `60 KB` 안전 폴백 1회 재시도)하고, 용량 축소 시 타 채팅방을 우선 정리하며 단일 방 축소에서도 `pop()`으로 뒤쪽부터 줄여 앞단 캐시 프리픽스를 보호합니다. 키워드 로어북을 나중에 상시(`alwaysActive`)로 전환했을 때 기존 `loreLedger`와 중복 주입되는 문제도 함께 정리했습니다.
-- **옵트인 Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
+  - **RisuBard·BardWiki 풀 호환 · 대형 `pre user` 본체 보호 · 정적 앵커/AC2 중복 봉합 (`v0.8.2`)**:
+    - **RisuBard + BardWiki 호환**: 공개 와이어 포맷 기반 BardWiki LTM 공식 인식 및 `isAnchorableStaticBlock` 정적 앵커 오탐 차단, `bardwiki_sources` 항목 분할, `캐싱 친화적 구조` ON 대형(`> 1,400 tok`) 위키의 `pre` 기준선 승격(신규 항목만 꼬리 델타 `< 2,049 tok` · 1~2항목 2턴 안정성 게이트 · 교차 슬롯/용량 거절 시 무유실 꼬리 복구 · 진성 되감기/ON→OFF 정리), RisuBard 호스트 절삭 시 M4 이중 절삭 자동 회피, 비표준 URL `prompt_chat` 브리지 로그 정리(`미인식` 노이즈 제거), 저장소 활성 방 LTM/상시 슬롯 최후 보존(`MAX_LTM_FROZEN_SLOTS=6`, 방당 `128 KB`).
+    - **대형 `pre user` 본체(`#2 user #1`) 지원 & Export 보강**: `#1 system`이 짧고 진짜 본체(3만+ 토큰)가 `#2 user #1`에 들어가는 프리셋에서도 상시 동적 CBS 보호(Step 6b)·인라인/미등록 LTM(Step 2B/6.2)·시스템 미세변동 동결(M3)이 작동하도록 공통 Few-shot 안전 가드로 확장하고 Step 6.8 `체크포인트 #1 승격` 거짓 롤백을 차단했습니다. `AI 상담 Export`에도 최근 보정 실행 이력 토큰·꼬리 지표와 병합된 `[Dynamic Tail ~X tok]` 표기(유저 대화 원문 0유출)를 보강했습니다.
+    - **정적 앵커 vs 꼬리 중복 & AC2 재진입 가이드 중복 봉합**: 기승격 `post system`이 `anchan_assist_tail`에 이중 출력되던 버그 3지점(1B non-delta 우선 중복 제거·2D→1A 이관·Stage 4 동턴 퇴출 차단)과 `Archive Center 2` 병용 시 `beforeRequest` 재진입(`already_assisted`)에서 `narrative guide`가 구버전+신버전 2개로 중복 출력되던 문제를 최신 1개 꼬리 교체(`records` 인라인 합본 분리 포함)로 완전 봉합했습니다.
+    - **진단 정밀도 보강**: OpenRouter Responses API(`openai_responses`) Gemini 4 `2,049` 데드존 진단 추가 및 `#1(system)` 순수 꼬리 적층(`system_appended`) 분리(프라이버시 마스킹·`systemFreeze` 오추천 차단).
+- **선택 기능(기본 OFF) Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
   - 동적 로어북 턴-앵커 승격(M1), Depth·장기기억 꼬리 재배치 및 대형 LTM 스마트 프리픽스+델타 분할(M2), 시스템 선두 미세변동 동결(M3, 실험), 올인원 청크 단위 슬라이딩 윈도우(M4 · `15~30%` · 자동 감지 및 수동 상한 `8,000~2,000,000 tok` · `assistant` 고아 정렬 · `cachePoint` 승계 · LTM 요약 컷 이중 절삭 자동 회피).
   - M1/M2 정적 꼬리·Depth 카드 1회 앞단 고정 앵커링으로 Gemini 4 `2,049` 토큰 데드존 자동 억제.
   - 선택형 체크포인트 #1 안전망(기본 OFF): `#2 user #1` 대형 정적 설정 블록을 `systemInstruction`으로 승격(변동 감지 시 자동 롤백).
   - Gemini 4 `2,049` 토큰 데드존 초과 자동 진단·대시보드 경보·AI 상담 로그 출력.
-  - 순정 `HypaV3`/`HypaV2`/`SupaMemory`, `HypaPlus`, `JevArchive`, `Librarian`, `Archive Center 2`, 사용자 커스텀 규칙 및 미등록 LTM 자동 감지 지원.
+  - 순정 `HypaV3`/`HypaV2`/`SupaMemory`, `HypaPlus`, `JevArchive`, `Librarian`, `Archive Center 2`, `RisuBard (BardWiki)`, 사용자 커스텀 규칙 및 미등록 LTM 자동 감지 지원.
   - 4계층 `beforeRequest` 맨 뒤 실행 순서 안정화 및 `fetchLogs` 폐루프 드리프트 감지.
-  - **청크 윈도우(M4) 권장 세팅**: 자체 자동 커팅이 있는 하이파 계열(`HypaV3`·`HypaPlus`·`SupaMemory`)은 `OFF` 또는 수동 상한 `0 (자동)` 고정, 자체 커팅이 없는 외부 LTM(`AC2`·`JevArchive`·`Librarian` 등)이나 LTM 미사용 환경은 수동 상한(예: `100000`) + `20~30%` 절삭을 권장합니다. 별도 컨텍스트 커터 모듈과 병용할 경우 `OFF`가 깔끔하며, 켜 두어도 `v0.7.7`부터 외부 대량 컷 이중 절삭을 자동 회피합니다.
+  - **RisuBard + BardWiki 권장 세팅**: RisuBard 쪽은 `캐싱 친화적 구조 ON` · `항상 활성화 로어 채팅 앞 배치 ON` · `대화 뒤쪽 시스템 제자리 유지 ON`, 안쨩 쪽은 `LTM 전략: auto (권장)` · **`청크 윈도우(M4) OFF`**를 권장합니다(`LTM: tail`은 대형 위키가 2,049 데드존을 넘어 체크포인트 #2가 꺼지므로 비권장).
+  - **청크 윈도우(M4) 권장 세팅**: 자체 자동 커팅이 있는 하이파 계열(`HypaV3`·`HypaPlus`·`SupaMemory`) 및 `RisuBard`는 `OFF` 또는 수동 상한 `0 (자동)` 고정, 자체 커팅이 없는 외부 LTM(`AC2`·`JevArchive`·`Librarian` 등)이나 LTM 미사용 환경은 수동 상한(예: `100000`) + `20~30%` 절삭을 권장합니다. 별도 컨텍스트 커터 모듈과 병용할 경우 `OFF`가 깔끔하며, 켜 두어도 외부 대량 컷 이중 절삭을 자동 회피합니다.
 - **AI 상담용 로그 Export 및 턴별 보정 실행 이력**: API 키·사설 호스트·일반 대화 본문을 자동 마스킹해 진단 보고서를 생성하며, 채팅방별 최근 보정 실행 이력(세션 메모리 최대 10건 · 리포트 최근 5건 자동 포함)과 `[캐시 보정]` 탭 접이식 이력 뷰를 제공합니다.
 
 ### 사용 전 참고할 환경 조건 및 트레이드오프
@@ -59,7 +65,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`228/228 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`241/241 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs

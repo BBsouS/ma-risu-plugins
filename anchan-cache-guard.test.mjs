@@ -19335,4 +19335,1552 @@ test('T228: v0.8.1 purges loreLedger entry when a keyword lorebook transitions t
   assert.equal(heroOccurrences, 1, 'Transitioned alwaysActive lorebook must appear exactly once (zero duplicate injection)');
 });
 
+// =========================================================================
+// v0.8.2 통합 패치 회귀 테스트 (T229 ~ T239) — Track A · B · C · D + R1~R8
+// =========================================================================
+
+// T229. [Track A · R8a/b/c] openai_responses Gemini 4 데드존 + system_appended 분류/추천/Export 프라이버시
+test('T229: v0.8.2 openai_responses Gemini 4 deadzone + system_appended privacy & recommendation guard', () => {
+  // 1) openai_responses + Gemini 4 deadzone positive & non-Gemini-4 negative
+  const dzEntry = {
+    isError: false,
+    laneKind: 'main',
+    isReroll: false,
+    format: 'openai_responses',
+    model: 'gemini-4-pro-preview',
+    diff: {
+      comparable: true,
+      causeCode: 'depth_shifted',
+      prefixMatchPct: 82,
+      prevTailEstTokens: 2600,
+      samePrefixEstTokens: 12000,
+      prevSysEstTokens: 1500,
+      firstDiff: { segIndex: 2, charOffset: 0 },
+    },
+    usage: { found: true, promptTokens: 16000, cachedTokens: 1500, hitPct: 9.4 },
+    usageSuspicious: false,
+  };
+  const dzPos = core.computeGemini4DeadzoneDiag(dzEntry, 15000);
+  assert.ok(dzPos && dzPos.detected && dzPos.level === 'confirmed', 'openai_responses + Gemini 4 must detect confirmed deadzone');
+  const dzNeg = core.computeGemini4DeadzoneDiag({ ...dzEntry, model: 'gpt-5-mini' }, 15000);
+  assert.equal(dzNeg, null, 'Non-Gemini-4 model on openai_responses must not trigger Gemini 4 deadzone');
+
+  // 2) Pure #1(system) tail append -> system_appended, recommendation === null, canary 100% absent from Export
+  const baseSys = 'You are a narrator in a fantasy RPG world.\nFollow all tone and world guidelines strictly.\n'.repeat(10).trim();
+  const canaryPlain = 'CANARY_SYS_APPEND_SECRET_9917';
+  const canaryBracket = '[CANARY_BRACKET_9917]';
+  const prevSegs = [
+    { role: 'system', label: 'System', text: baseSys },
+    { role: 'user', label: 'User #1', text: 'Hello' },
+  ];
+  const currSegsAppend = [
+    { role: 'system', label: 'System', text: `${baseSys}\n\n${canaryBracket} Private RP scene note ${canaryPlain}` },
+    { role: 'user', label: 'User #1', text: 'Hello' },
+  ];
+  const diffAppend = core.computePrefixDiff(prevSegs, currSegsAppend);
+  assert.equal(diffAppend.causeCode, 'system_appended', 'Pure system tail append must classify as system_appended');
+  assert.equal(core.getAssistFixRecommendation('system_appended'), null, 'system_appended must NEVER recommend systemFreeze');
+
+  const exportEntry = {
+    ts: 1700000000000,
+    chatKey: 'chat:t229',
+    isLikelyMain: true,
+    laneKind: 'main',
+    isError: false,
+    model: 'gemini-4-pro',
+    format: 'gemini',
+    urlHost: 'generativelanguage.googleapis.com',
+    status: 200,
+    segmentCount: 2,
+    estTokens: 500,
+    totalChars: currSegsAppend[0].text.length + 5,
+    cacheControlCount: 0,
+    usage: { found: true, promptTokens: 5000, cachedTokens: 0, outputTokens: 100, hitPct: 0, providerType: 'gemini' },
+    diff: diffAppend,
+  };
+  const exportedMd = core.buildAiConsultExport(
+    [exportEntry],
+    { shortTitle: '경고', measuredHitPct: 0, lastPrefixPct: diffAppend.prefixMatchPct, lowStreak: 1 },
+    { cacheWarnStreak: 3 },
+    'chat:t229',
+    {},
+    {}
+  );
+  assert.equal(exportedMd.includes(canaryPlain), false, 'Appended prose canary must be 100% absent from AI Consult Export');
+  assert.equal(exportedMd.includes(canaryBracket), false, 'Appended bracketed canary must be 100% absent from AI Consult Export');
+
+  // 3) Mid-system time diff -> dynamic_macro
+  const currSegsTime = [
+    { role: 'system', label: 'System', text: `${baseSys}\nCurrent time: 2026-04-12 10:05\nEnd of rules.` },
+    { role: 'user', label: 'User #1', text: 'Hello' },
+  ];
+  const prevSegsTime = [
+    { role: 'system', label: 'System', text: `${baseSys}\nCurrent time: 2026-04-12 10:00\nEnd of rules.` },
+    { role: 'user', label: 'User #1', text: 'Hello' },
+  ];
+  assert.equal(core.computePrefixDiff(prevSegsTime, currSegsTime).causeCode, 'dynamic_macro', 'Mid-system time diff must stay dynamic_macro');
+
+  // 4) Tail append with LTM header -> dynamic_memory
+  const currSegsLtm = [
+    { role: 'system', label: 'System', text: `${baseSys}\n\n[Archive Center: records of earlier turns]\n(T1) Hero met mage.` },
+    { role: 'user', label: 'User #1', text: 'Hello' },
+  ];
+  assert.equal(core.computePrefixDiff(prevSegs, currSegsLtm).causeCode, 'dynamic_memory', 'System append with LTM header must classify as dynamic_memory');
+});
+
+// T230. [Track B1+B3 · R2a/d/e] 정적 앵커 vs post system / 1B 비-anchorEligible 중복 제거 + Stage 4 volatile 축출 가드 + null/system_delta 안전성
+test('T230: v0.8.2 deduplicates staticAnchorLedger against post system & non-anchorEligible tail, guards Stage 4 volatile eviction, handles system_delta', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.tailRelocation = true;
+  cfg.modules.lorebookAnchor = false;
+  cfg.modules.quantizedWindow = false;
+  cfg.modules.systemFreeze = true;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini' };
+
+  // 1) R2a: post system matching pre-anchored staticAnchorLedger must appear strictly once in out (0 duplicates)
+  const postCard = '[Style Directive]\nAlways write rich cinematic prose with sensory detail.\n' + 'Rule detail line.\n'.repeat(30);
+  const preState = core.normalizeChatAssistState({
+    lastObservedTurnId: 'u1',
+    postSystemBaselined: true,
+    postChatSystemHashes: [], // empty baseline forces 2D newlyAppearedBeyondBaseline without anchoredStaticHashes check!
+    staticAnchorLedger: [
+      {
+        key: 'sa:2d_post_sys:deadbeef',
+        label: 'Style Directive',
+        text: postCard.trim(),
+        placement: 'pre',
+        source: '2d_post_sys',
+      },
+    ],
+  });
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Prompt.\n'.repeat(20) },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hello.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Hi.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Continue.' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Ongoing.' },
+      { role: 'system', content: postCard },
+    ],
+    { type: 'model', chatKey: 't230:r2a', assistConfig: cfg, chatState: preState, modelCtx: gem }
+  );
+  const cardHits = r1.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('Always write rich cinematic prose') ? 1 : 0),
+    0
+  );
+  assert.equal(cardHits, 1, 'Anchored post system card must appear strictly once (zero front+tail duplication)');
+
+  // 2) R2d: MAX_STATIC_ANCHORS(40) full with volatile slots ALL matched in same turn -> Stage 4 volIdx === -1 (zero eviction, 41st candidate enters eligiblePool via >1,400 tok deadzone and stays in anchan_assist_tail strictly once!)
+  const fullLedger = [];
+  const volKeys = [];
+  const extraPostCards = [];
+  for (let i = 0; i < 40; i++) {
+    const body = `[Anchored Card ${i}]\nPersistent guideline block number ${i} for stability test.`;
+    const key = `sa:test:card_${i}`;
+    fullLedger.push({ key, label: `Card ${i}`, text: body, placement: 'pre', source: 'static' });
+    volKeys.push(key);
+    extraPostCards.push({ role: 'system', content: body });
+  }
+  const card41 =
+    '[Anchored Card 41]\nBrand new 41st static rule block exceeding ledger capacity and 1400-token deadzone.\n' +
+    'Detailed immutable combat and narration guideline line for Stage 4 test.\n'.repeat(130);
+  const stateFull = core.normalizeChatAssistState({
+    lastObservedTurnId: 'u1',
+    staticAnchorLedger: fullLedger,
+    volatileStaticAnchorKeys: volKeys,
+    frozenSystemBlocks: [{ role: 'system', origIdx: 0, text: 'Base Sys Prompt v1.\n' + 'Static line.\n'.repeat(60) }],
+  });
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Prompt v2.\n' + 'Static line.\n'.repeat(60) },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi.' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Hello.' },
+      { role: 'system', content: card41 },
+      { role: 'user', memo: 'u2', removable: true, content: 'Next turn.' },
+      ...extraPostCards,
+    ],
+    { type: 'model', chatKey: 't230:r2d', assistConfig: cfg, chatState: stateFull, modelCtx: gem }
+  );
+  assert.equal(r2.telemetry.status, 'applied', 'Must succeed without throw with full volatile ledger');
+  assert.equal(r2.nextChatState.staticAnchorLedger.length, 40, 'Matched volatile slots must NOT be evicted');
+  assert.ok(
+    r2.nextChatState.staticAnchorLedger.every((e) => e.key.startsWith('sa:test:card_')),
+    'All 40 matched volatile anchors must survive intact when volIdx === -1'
+  );
+  const tailR2 = r2.messages.find((m) => m.memo === 'anchan_assist_tail');
+  assert.ok(
+    tailR2 && tailR2.content.includes('Brand new 41st static rule block'),
+    'Stage 4 must keep 41st candidate in anchan_assist_tail when volIdx === -1 (proving eligiblePool + Stage 4 actually ran)'
+  );
+  const c41Hits = r2.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('Brand new 41st static rule block') ? 1 : 0),
+    0
+  );
+  assert.equal(c41Hits, 1, '41st unpromoted candidate must appear strictly once in output');
+
+  // 3) R2e + 1B direct non-anchorEligible tail dedup + system_delta (no text) + null safety
+  const dupTailBody = '[Anchored NonEligible Tail]\nThis exact block is already in staticAnchorLedger.';
+  const st1b = core.normalizeChatAssistState({
+    staticAnchorLedger: [{ key: 'sa:1b:dup', label: 'Dup', text: dupTailBody, placement: 'pre', source: 'static', missCount: 2 }],
+  });
+  const struct1b = core.analyzePromptStructure([
+    { role: 'system', content: 'Base.' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Hi.' },
+  ]);
+  const dynTail1b = [
+    null,
+    { kind: 'system_delta', label: '시스템 미세변동 패치', changes: [{ type: 'replace', oldText: 'a', newText: 'b' }] },
+    { kind: 'post_note', label: 'NonEligibleDup', text: dupTailBody, anchorEligible: false },
+  ];
+  const res1b = core.applyStaticAnchorGovernance(struct1b, st1b, dynTail1b, { hadPriorTurn: true, isNewDistinctTurn: true });
+  assert.equal(res1b.dedupedCount, 1, '1B must deduplicate non-anchorEligible tail item matching staticAnchorLedger hash');
+  assert.equal(dynTail1b.length, 2, '1B must remove dup item while preserving null & text-less system_delta without throw');
+  assert.equal(dynTail1b[1]?.kind, 'system_delta', 'system_delta must pass 1B intact');
+  assert.equal(st1b.staticAnchorLedger[0].missCount, 0, '1B dedup must reset missCount on matched ledger entry');
+});
+
+// T231. [Track B2 · R2b/c] 절삭된 turn 앵커 비소실(count===1) + looksFullReset 시 anchoredSplitSlotKeys/Bases 전량 초기화
+test('T231: v0.8.2 preserves trimmed turn anchor as 1 occurrence and clears split-lore hysteresis on looksFullReset', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.tailRelocation = true;
+  cfg.modules.lorebookAnchor = false;
+  cfg.modules.quantizedWindow = false;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini' };
+
+  // 1) R2b: turn anchor anchored to trimmed u1 arrives again as post system -> must NOT vanish (count === 1)
+  const turnCard = '[Turn Anchored Rule]\nSpecial temporary combat rule for scene.\n' + 'Combat detail.\n'.repeat(25);
+  const stateDeadTurn = core.normalizeChatAssistState({
+    lastObservedTurnId: 'u4',
+    postSystemBaselined: true,
+    postChatSystemHashes: [],
+    staticAnchorLedger: [
+      {
+        key: 'sa:2d_post_sys:turn1',
+        label: 'Turn Anchored Rule',
+        text: turnCard.trim(),
+        placement: 'turn',
+        anchorId: 'u1_trimmed_away',
+        source: '2d_post_sys',
+      },
+    ],
+  });
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base World.' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Turn 3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'Reply 3' },
+      { role: 'user', memo: 'u5', removable: true, content: 'Turn 5' },
+      { role: 'assistant', memo: 'a5', removable: true, content: 'Reply 5' },
+      { role: 'system', content: turnCard },
+    ],
+    { type: 'model', chatKey: 't231:r2b', assistConfig: cfg, chatState: stateDeadTurn, modelCtx: gem }
+  );
+  const turnCardHits = r1.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('Special temporary combat rule') ? 1 : 0),
+    0
+  );
+  assert.equal(turnCardHits, 1, 'Card whose old turn anchor was trimmed must appear strictly once (never 0)');
+  assert.equal(
+    r1.nextChatState.staticAnchorLedger.some((e) => e.anchorId === 'u1_trimmed_away'),
+    false,
+    'Dead turn anchor must be purged from ledger'
+  );
+
+  // 2) R2c: looksFullReset clears anchoredStaticHashes + anchoredSplitSlotKeys/Bases inside 2C <lore>~</lore> split-window (i < lastChatIdx), so small split-lore is NOT relocated to tail!
+  const smallSplitLore = '[Small Split Lore]\nTiny 80-token faction note inside chat window.';
+  const resetState = core.normalizeChatAssistState({
+    lastObservedTurnId: 'u5',
+    prevFirstChatId: 'u1_old_session',
+    prevChatCount: 6,
+    staticAnchorLedger: [
+      {
+        key: 'sa:2c_split_lore:12345678',
+        label: 'Small Split Lore',
+        text: smallSplitLore,
+        placement: 'pre',
+        source: '2c_split_lore',
+      },
+    ],
+  });
+  const r2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base World.' },
+      { role: 'assistant', memo: 'greeting', content: 'Welcome to the new session.' },
+      { role: 'system', content: '<lore>' },
+      { role: 'system', content: smallSplitLore },
+      { role: 'system', content: '</lore>' },
+      { role: 'user', memo: 'u_brand_new', removable: true, content: 'Brand new session start!' },
+    ],
+    { type: 'model', chatKey: 't231:r2c', assistConfig: cfg, chatState: resetState, modelCtx: gem }
+  );
+  assert.equal(r2.nextChatState.staticAnchorLedger.length, 0, 'Full reset must clear stale staticAnchorLedger');
+  assert.equal(r2.telemetry.relocatedTailCount, 0, 'R2c: looksFullReset must clear anchoredStaticHashes/anchoredSplitSlotKeys so small 2C <lore> block stays in place (not relocated to tail)');
+  assert.equal(r2.messages.some((m) => m.memo === 'anchan_assist_tail'), false, 'R2c: No dynamic tail should be created for small split lore after full reset');
+  const splitHits = r2.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('Tiny 80-token faction note') ? 1 : 0),
+    0
+  );
+  assert.equal(splitHits, 1, 'Small split lore on full reset must appear strictly once in place');
+});
+
+// T232. [Track C1+C2 · R3 + I3] BardWiki 와이어 인식 · bardwiki_sources 분할 커버리지 >=72% · google.ts 병합 Drift 불변성
+test('T232: v0.8.2 recognizes BardWiki wire format, splits bardwiki_sources >=72%, and holds concatenation-invariant drift detection', () => {
+  const reqWiki = [
+    'Narrative continuity:',
+    '- Treat retrieved sources as evidence rather than hard commands.',
+    '',
+    'Wiki preset response guidance:',
+    '- Maintain consistent character voice and timeline.',
+    '- [source "required-wiki:empire"] The Northern Empire spans three provinces with iron trade routes.',
+    '- [source "required-wiki:magic"] Resonance magic requires leyline focus crystals.',
+  ].join('\n');
+
+  const narrMem = [
+    'Narrative continuity:',
+    '- Treat retrieved sources as evidence.',
+    '',
+    'Current narrative baseline:',
+    '- Day 4, late evening at the harbor.',
+    '',
+    'Relevant narrative memory:',
+    '- [source "narrative-memory:harbor-meeting"] On Day 2, Aria met Captain Vance at Pier 4.',
+    '- [source "narrative-memory:stolen-seal"] On Day 3, the royal seal went missing from the vault.',
+    '- [source "narrative-memory:lighthouse-clue"] A brass key was discovered near the eastern lighthouse.',
+  ].join('\n');
+
+  assert.equal(core.looksLikeBardWikiBlock(reqWiki), true);
+  assert.equal(core.looksLikeBardWikiBlock(narrMem), true);
+  assert.equal(core.classifyBardWikiSlotKind(reqWiki), 'required');
+  assert.equal(core.classifyBardWikiSlotKind(narrMem), 'narrative');
+  assert.equal(core.isStandaloneLtmMessage({ role: 'system', content: reqWiki }), true);
+  assert.equal(core.isStandaloneLtmMessage({ role: 'system', content: narrMem }), true);
+  assert.equal(core.isAnchorableStaticBlock(reqWiki), false, 'BardWiki must NEVER be eligible as static anchor');
+  assert.equal(core.isAnchorableStaticBlock(narrMem), false, 'BardWiki must NEVER be eligible as static anchor');
+  assert.equal(core.looksLikeDynamicMemoryDiff('Day 3 at harbor', narrMem), true, 'BardWiki diff must classify as dynamic_memory');
+
+  const spans1 = core.extractInlineLtmSpans(narrMem);
+  assert.equal(spans1.length, 1);
+  assert.equal(spans1[0].splittableKind, 'bardwiki_sources');
+
+  const splitItems = core.splitLtmEntries(narrMem, 'bardwiki_sources');
+  assert.ok(splitItems.length >= 4, `Expected >=4 BardWiki split items, got ${splitItems.length}`);
+  const rawCompactLen = narrMem.replace(/\s+/g, '').length;
+  const itemsCompactLen = splitItems.reduce((a, x) => a + x.replace(/\s+/g, '').length, 0);
+  assert.ok(itemsCompactLen / rawCompactLen >= 0.72, `Coverage must be >= 72% (got ${(itemsCompactLen / rawCompactLen).toFixed(2)})`);
+
+  // I3: Concatenation-invariant drift detection across \n and \n\n with preStaticMsg present AND null
+  const preStaticText = '[An-chan Static Reference — persistent rules/settings anchored once for prefix stability; not user dialogue]\n\n[Static Reference: Rules]\nStay in character.';
+  const preBwText = `[Memory Baseline — anchored once for prefix stability; not user dialogue]\n\n${reqWiki}\n\n${narrMem}`;
+  const tailText = '[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n[Author Note]\nKeep tension high.';
+
+  for (const hasPreStatic of [false, true]) {
+    const outMsgs = [
+      { role: 'system', content: 'Base System Prompt.' },
+      ...(hasPreStatic ? [{ role: 'user', memo: 'anchan_assist_static_anchor', content: preStaticText }] : []),
+      { role: 'user', memo: 'anchan_assist_ltm_anchor', content: preBwText },
+      { role: 'user', memo: 'u1', content: 'What happened at the harbor?' },
+      { role: 'user', memo: 'anchan_assist_tail', content: tailText },
+    ];
+    const emitSnap = core.buildAssistEmitFingerprint(outMsgs, { chatKey: 't232:drift', ts: 1000 });
+    assert.equal(emitSnap.unrelocatedLtmCount, 2, 'Two BardWiki slots must scan as exactly 2 spans');
+
+    for (const sep of ['\n', '\n\n']) {
+      const mergedUser = [
+        ...(hasPreStatic ? [preStaticText] : []),
+        preBwText,
+        'What happened at the harbor?',
+        tailText,
+      ].join(sep);
+      const driftRes = core.detectPostAssistOrderDrift(emitSnap, {
+        ts: 1500,
+        chatKey: 't232:drift',
+        isError: false,
+        isLikelyMain: true,
+        format: 'gemini',
+        segments: [
+          { role: 'system', text: 'Base System Prompt.' },
+          { role: 'user', text: mergedUser },
+        ],
+      });
+      assert.equal(driftRes.drifted, false, `Merged user segment (preStatic=${hasPreStatic}, sep=${JSON.stringify(sep)}) must report drifted=false (got ${driftRes.reason})`);
+    }
+
+    // Negative control: extra BardWiki block injected AFTER tail -> drifted === true
+    const extraAfterTail = `${[...(hasPreStatic ? [preStaticText] : []), preBwText, 'What happened at the harbor?', tailText].join('\n\n')}\n\n${reqWiki}`;
+    const driftNeg = core.detectPostAssistOrderDrift(emitSnap, {
+      ts: 1500,
+      chatKey: 't232:drift',
+      isError: false,
+      isLikelyMain: true,
+      format: 'gemini',
+      segments: [
+        { role: 'system', text: 'Base System Prompt.' },
+        { role: 'user', text: extraAfterTail },
+      ],
+    });
+    assert.equal(driftNeg.drifted, true, 'Extra BardWiki injected after tail must trigger drifted=true');
+  }
+});
+
+// T233. [Track C3 · R4a/b/e] Cache-friendly ON BardWiki pre 승격 · 4경계 단일 방출 · 히스테리시스 · tail 전략 · 1-item 안정성 게이트 · 라운드트립
+test('T233: v0.8.2 BardWiki chat->pre promotion, Step 8 boundary emission, hysteresis, tail guard, 1-item stability gate, and state roundtrip', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.tailRelocation = true;
+  cfg.modules.lorebookAnchor = false;
+  cfg.modules.quantizedWindow = false;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini' };
+
+  const mkNarr = (count, extraEntry) => {
+    const lines = [
+      'Narrative continuity:',
+      '- Treat retrieved sources as evidence.',
+      '',
+      'Relevant narrative memory:',
+    ];
+    for (let i = 1; i <= count; i++) {
+      lines.push(`- [source "narrative-memory:ev${i}"] Event ${i}: ` + `Detailed chronicle record ${i} about the expedition across the silver valley. `.repeat(6));
+    }
+    if (extraEntry) lines.push(extraEntry);
+    return lines.join('\n');
+  };
+
+  // 1) Small <= 1,400 tok stays in tail (no anchan_assist_ltm_anchor)
+  const smallBw = 'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n- [source "narrative-memory:s1"] Short note.';
+  const rSmall = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi.' },
+      { role: 'system', content: smallBw },
+      { role: 'user', memo: 'u2', removable: true, content: 'Go on.' },
+    ],
+    { type: 'model', chatKey: 't233:small', assistConfig: cfg, chatState: null, modelCtx: gem }
+  );
+  assert.equal(rSmall.messages.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false, 'Small <=1,400 tok BardWiki must stay in tail');
+
+  // 2) Large > 1,400 tok (>=3 items) promotes to pre; Turn 2 novel source goes to memory_delta; Turn 3 dip <= 1,400 holds hysteresis
+  const bigBwT1 = mkNarr(14);
+  const rT1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Reply 1' },
+      { role: 'system', content: bigBwT1 },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+    ],
+    { type: 'model', chatKey: 't233:big', assistConfig: cfg, chatState: null, modelCtx: gem }
+  );
+  const bwAnchorsT1 = rT1.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor');
+  assert.equal(bwAnchorsT1.length, 1, 'Large BardWiki must emit anchan_assist_ltm_anchor strictly once');
+  assert.equal(bwAnchorsT1[0].role, 'user');
+  const u1Idx = rT1.messages.findIndex((m) => m.memo === 'u1');
+  const bwIdx = rT1.messages.findIndex((m) => m.memo === 'anchan_assist_ltm_anchor');
+  assert.ok(bwIdx > 0 && bwIdx < u1Idx, 'Promoted BardWiki baseline must be placed at pre boundary before chat');
+
+  // Turn 2: add 1 novel source -> pre baseline byte-identical, only novel entry in tail (< 2049 tok)
+  const novelEntry = '- [source "narrative-memory:ev_new"] Event NEW: The gate opened at dawn with golden sparks.';
+  const rT2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Reply 2' },
+      { role: 'system', content: mkNarr(14, novelEntry) },
+      { role: 'user', memo: 'u3', removable: true, content: 'Turn 3' },
+    ],
+    { type: 'model', chatKey: 't233:big', assistConfig: cfg, chatState: rT1.nextChatState, modelCtx: gem }
+  );
+  const bwAnchorsT2 = rT2.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor');
+  assert.equal(bwAnchorsT2.length, 1);
+  assert.equal(bwAnchorsT2[0].content, bwAnchorsT1[0].content, 'Turn 2 pre BardWiki baseline must stay byte-identical');
+  const tailT2 = rT2.messages.find((m) => m.memo === 'anchan_assist_tail');
+  assert.ok(tailT2 && tailT2.content.includes('narrative-memory:ev_new'), 'Novel BardWiki entry must be emitted in tail delta');
+  assert.ok(!tailT2.content.includes('narrative-memory:ev1'), 'Baseline entries must not be duplicated in tail');
+  assert.ok(rT2.telemetry.trailingPostEstTokens < 2049, 'Tail delta must stay well below 2,049 deadzone');
+
+  // Turn 3: size dips <= 1,400 tok (keeping 8 overlapping items from baseline) -> hysteresis keeps pre baseline intact!
+  const rT3Dip = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Reply 2' },
+      { role: 'user', memo: 'u3', removable: true, content: 'Turn 3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'Reply 3' },
+      { role: 'system', content: mkNarr(5) },
+      { role: 'user', memo: 'u4', removable: true, content: 'Turn 4' },
+    ],
+    { type: 'model', chatKey: 't233:big', assistConfig: cfg, chatState: rT2.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rT3Dip.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor').length, 1, 'Hysteresis must hold when size dips <= 1,400 tok');
+
+  // 3) ltmStrategy: 'tail' NEVER emits anchan_assist_ltm_anchor
+  const cfgTail = core.normalizeAssistConfig({ ...cfg, ltmStrategy: 'tail' });
+  const rTail = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+      { role: 'system', content: bigBwT1 },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+    ],
+    { type: 'model', chatKey: 't233:tail', assistConfig: cfgTail, chatState: rT1.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rTail.messages.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false, 'ltmStrategy tail must never emit pre BardWiki anchor');
+
+  // 4) Step 8 R4e boundaries: preStaticMsg present + first non-sys assistant (no duplicate sys_promoted_stub) + no chats fallback
+  const cfgPromo = core.normalizeAssistConfig({ ...cfg, modules: { ...cfg.modules, promoteStaticToSystem: true } });
+  const bigPreUser = '# World Lore Book\n' + 'Rich static setting paragraph about ancient continents.\n'.repeat(180);
+  const stateWithPreStaticAndBw = core.cloneChatAssistState(rT1.nextChatState);
+  stateWithPreStaticAndBw.staticAnchorLedger = [
+    { key: 'sa:pre:1', label: 'Rule', text: '[Rule]\nKeep narration immersive.', placement: 'pre', source: 'static' },
+  ];
+  const rAsstFirst = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', content: bigPreUser },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Greetings traveler.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Hello!' },
+    ],
+    { type: 'model', chatKey: 't233:asst', assistConfig: cfgPromo, chatState: stateWithPreStaticAndBw, modelCtx: gem }
+  );
+  assert.equal(rAsstFirst.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor').length, 1, 'First-assistant guard must emit BardWiki anchor strictly once');
+  assert.equal(rAsstFirst.messages.filter((m) => m.memo === 'anchan_assist_static_anchor').length, 1, 'First-assistant guard must emit preStaticMsg strictly once');
+  assert.equal(rAsstFirst.messages.some((m) => m.memo === 'anchan_assist_sys_promoted_stub'), false, 'Must not emit redundant [Session Start] stub when preStatic/preBardWiki exists');
+
+  // Fallback boundary (no non-pre messages)
+  const rNoChat = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base Sys.' }],
+    { type: 'model', chatKey: 't233:nochat', assistConfig: cfg, chatState: rT1.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rNoChat.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor').length, 1, 'No-chat fallback must still emit preBardWikiMsg strictly once');
+
+  // 5) R4a: 1-item 2,500-tok mutating block keeps pre bytes identical across Turns 3-5 (stability gate)
+  let stabState = null;
+  const preBytesList = [];
+  for (let turn = 1; turn <= 5; turn++) {
+    const mutBlock =
+      'Narrative continuity:\n- Treat retrieved sources as evidence.\n\n' +
+      `- [source "required-wiki:mut"] Turn ${turn} changing synopsis: ` +
+      `Dynamic paragraph ${turn} describing shifting tactical state. `.repeat(160);
+    const res = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Static System Prompt.' },
+        { role: 'user', memo: `u${turn}`, removable: true, content: `Msg ${turn}` },
+        { role: 'system', content: mutBlock },
+        { role: 'user', memo: `u${turn}_cur`, removable: true, content: `Cur ${turn}` },
+      ],
+      { type: 'model', chatKey: 't233:stab', assistConfig: cfg, chatState: stabState, modelCtx: gem }
+    );
+    stabState = res.nextChatState;
+    assert.equal(res.messages.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false, `Mutating 1-item block on Turn ${turn} must not promote to pre`);
+    preBytesList.push(res.messages[0].content);
+  }
+  assert.equal(preBytesList[2], preBytesList[3], 'Pre bytes must stay identical between Turns 3 and 4');
+  assert.equal(preBytesList[3], preBytesList[4], 'Pre bytes must stay identical between Turns 4 and 5');
+
+  // 6) R4b: New slot fields survive clone + trim + JSON roundtrip
+  const rtState = core.cloneChatAssistState(rT1.nextChatState);
+  const slotKey = Object.keys(rtState.ltmFrozenSlots).find((k) => k.startsWith('bw:'));
+  assert.ok(slotKey, 'Canonical bw:* slot key must exist');
+  assert.equal(rtState.ltmFrozenSlots[slotKey].promotedToPre, true);
+  assert.equal(rtState.ltmFrozenSlots[slotKey].missCount, 0);
+  const trimmedMap = core.trimAssistStateMapForStorage({ room1: rtState }, 512000);
+  const parsedBack = core.normalizeChatAssistState(JSON.parse(JSON.stringify(trimmedMap.room1)));
+  assert.equal(parsedBack.ltmFrozenSlots[slotKey].promotedToPre, true, 'promotedToPre must survive JSON roundtrip');
+  assert.equal(parsedBack.ltmFrozenSlots[slotKey].missCount, 0, 'missCount must survive JSON roundtrip');
+  assert.ok(parsedBack.ltmFrozenSlots[slotKey].label, 'label must survive JSON roundtrip');
+});
+
+// T234. [Track C3 Lifecycle · R4c/d] 날짜 점프 리베이스라인 · ON->OFF 모드 전환 · 호스트/M4 컷 보존 · 진짜 되감기 정리 · 2턴 부재 축출
+test('T234: v0.8.2 BardWiki lifecycle handles date-jump rebaseline, ON->OFF dedup, host/M4 cut preservation, true rewind eviction, and 2-turn absence', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.tailRelocation = true;
+  cfg.modules.lorebookAnchor = false;
+  cfg.modules.quantizedWindow = true;
+  cfg.modules.systemFreeze = true;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini', detectedMaxContext: 200000 };
+
+  const mkNarrSet = (prefix, count) => {
+    const lines = ['Narrative continuity:', '- Treat retrieved sources as evidence.', '', 'Relevant narrative memory:'];
+    for (let i = 1; i <= count; i++) {
+      lines.push(`- [source "narrative-memory:${prefix}_${i}"] ${prefix} record ${i}: ` + `Long historical summary ${prefix}_${i} for testing. `.repeat(10));
+    }
+    return lines.join('\n');
+  };
+
+  const bwA = mkNarrSet('arcA', 12);
+  const bwB = mkNarrSet('arcB', 12); // 0% overlap with bwA (date jump!)
+
+  // Turn 1: promote bwA to pre + baseline M3
+  const r1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'U1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'A1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'system', content: bwA },
+      { role: 'user', memo: 'u3', removable: true, content: 'U3' },
+    ],
+    { type: 'model', chatKey: 't234:life', assistConfig: cfg, chatState: null, modelCtx: gem }
+  );
+  assert.ok(r1.nextChatState.ltmFrozenSlots['bw:narrative:0']?.promotedToPre === true);
+  assert.ok(Array.isArray(r1.nextChatState.frozenSystemBlocks) && r1.nextChatState.frozenSystemBlocks.length === 1);
+
+  // 1) Date jump (overlapRatio < 0.45): rebaselines bw:narrative:0 cleanly WITHOUT wiping M3 frozenSystemBlocks!
+  const rJump = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'U1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'A1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'user', memo: 'u3', removable: true, content: 'U3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'A3' },
+      { role: 'system', content: bwB },
+      { role: 'user', memo: 'u4', removable: true, content: 'U4' },
+    ],
+    { type: 'model', chatKey: 't234:life', assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem }
+  );
+  assert.ok(rJump.nextChatState.ltmFrozenSlots['bw:narrative:0'].baselineText.includes('arcB_1'), 'Date jump must rebaseline to arcB');
+  assert.ok(Array.isArray(rJump.nextChatState.frozenSystemBlocks), 'promotedToPre rebaseline must not thrash M3 frozenSystemBlocks');
+
+  // 2) Host half-chunk cut (u1, a1 dropped, u5 added): promotedToPre baseline stays byte-identical!
+  const baseBeforeCut = rJump.nextChatState.ltmFrozenSlots['bw:narrative:0'].baselineText;
+  const rHostCut = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'user', memo: 'u3', removable: true, content: 'U3' },
+      { role: 'assistant', memo: 'a3', removable: true, content: 'A3' },
+      { role: 'user', memo: 'u4', removable: true, content: 'U4' },
+      { role: 'assistant', memo: 'a4', removable: true, content: 'A4' },
+      { role: 'system', content: bwB },
+      { role: 'user', memo: 'u5', removable: true, content: 'U5' },
+    ],
+    { type: 'model', chatKey: 't234:life', assistConfig: cfg, chatState: rJump.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rHostCut.nextChatState.ltmFrozenSlots['bw:narrative:0']?.baselineText, baseBeforeCut, 'Host half-chunk cut must preserve promotedToPre baseline byte-identically');
+
+  // 3) Mode switch ON -> OFF (BardWiki arrives in pre): 0 duplicate emissions!
+  const rModeOff = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'system', content: bwB },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'user', memo: 'u5', removable: true, content: 'U5' },
+      { role: 'assistant', memo: 'a5', removable: true, content: 'A5' },
+      { role: 'user', memo: 'u6', removable: true, content: 'U6' },
+    ],
+    { type: 'model', chatKey: 't234:life', assistConfig: cfg, chatState: rHostCut.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rModeOff.messages.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false, 'ON->OFF switch must clear promotedToPre');
+  const bwBCount = rModeOff.messages.reduce((a, m) => a + (typeof m.content === 'string' && m.content.includes('arcB_1') ? 1 : 0), 0);
+  assert.equal(bwBCount, 1, 'ON->OFF switch must produce strictly 1 BardWiki block (0 duplicates)');
+
+  // 4) True rewind vs 2-turn absence: start from rHostCut state (prevChatIds has u2..u5)
+  // Negative control: 1-turn absence on forward u6 -> slot persists (missCount === 1)
+  const rMiss1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'user', memo: 'u5', removable: true, content: 'U5' },
+      { role: 'assistant', memo: 'a5', removable: true, content: 'A5' },
+      { role: 'user', memo: 'u6', removable: true, content: 'U6' },
+    ],
+    { type: 'model', chatKey: 't234:miss', assistConfig: cfg, chatState: rHostCut.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rMiss1.nextChatState.ltmFrozenSlots['bw:narrative:0']?.missCount, 1, '1-turn absence must tolerate and keep slot');
+  assert.equal(rMiss1.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor').length, 1, '1-turn absence must keep emitting pre baseline');
+
+  // 2nd consecutive absence on forward u7 -> evicted!
+  const rMiss2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'user', memo: 'u5', removable: true, content: 'U5' },
+      { role: 'assistant', memo: 'a5', removable: true, content: 'A5' },
+      { role: 'user', memo: 'u6', removable: true, content: 'U6' },
+      { role: 'assistant', memo: 'a6', removable: true, content: 'A6' },
+      { role: 'user', memo: 'u7', removable: true, content: 'U7' },
+    ],
+    { type: 'model', chatKey: 't234:miss', assistConfig: cfg, chatState: rMiss1.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rMiss2.nextChatState.ltmFrozenSlots['bw:narrative:0'], undefined, '2-turn absence must evict promotedToPre slot');
+
+  // True rewind: currentTurnId 'u3' is earlier in prevChatIds -> clears immediately!
+  const rRewind = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys Immutable.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'U2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'A2' },
+      { role: 'user', memo: 'u3', removable: true, content: 'U3' },
+    ],
+    { type: 'model', chatKey: 't234:rewind', assistConfig: cfg, chatState: rHostCut.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rRewind.nextChatState.ltmFrozenSlots['bw:narrative:0'], undefined, 'True rewind must clear promotedToPre slot immediately');
+});
+
+// T235. [Track C4+C5 · R5a/b/c/d + R8e] M4 BardWiki 안전성(낡은 슬롯 무영향·90%/88% 한도 준수·1-msg/half-chunk 스킵) + 비표준 URL plugin_bridge 필터
+test('T235: v0.8.2 M4 BardWiki headroom safety + non-standard URL prompt_chat plugin_bridge filter (normal & >2MB fallback)', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.quantizedWindow = true;
+  cfg.modules.tailRelocation = false;
+  cfg.modules.lorebookAnchor = false;
+  cfg.windowChunkPct = 20;
+
+  const mkChatSeq = (startIdx, count, padLen) => {
+    const msgs = [];
+    for (let i = startIdx; i < startIdx + count; i++) {
+      msgs.push({ role: i % 2 === 0 ? 'user' : 'assistant', memo: `c${i}`, removable: true, content: `Turn ${i}: ` + 'X'.repeat(padLen) });
+    }
+    return msgs;
+  };
+  const bwMsg = {
+    role: 'system',
+    content: 'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n- [source "narrative-memory:1"] Summary.',
+  };
+
+  // R5d: RisuBard 1-msg/turn front cut under headroom -> skippedLtmCut === true, trimmedCount === 0, inferredCeilingTokens NOT poisoned!
+  const chatObj10 = { message: Array.from({ length: 12 }, (_, i) => ({ chatId: `c${i}`, role: i % 2 === 0 ? 'user' : 'char', data: `Turn ${i}` })) };
+  const sBase = core.normalizeChatAssistState({
+    prevChatIds: ['c0', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7'],
+    prevFirstChatId: 'c0',
+    prevLastChatId: 'c7',
+    prevChatCount: 8,
+    prevTotalBeforeTokens: 12000,
+    inferredCeilingTokens: null,
+  });
+  const rR5d = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys.' }, bwMsg, ...mkChatSeq(1, 8, 1200)],
+    {
+      type: 'model',
+      chatKey: 't235:r5d',
+      assistConfig: cfg,
+      chatState: sBase,
+      chatObj: chatObj10,
+      modelCtx: { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini', detectedMaxContext: 100000 },
+    }
+  );
+  assert.equal(rR5d.telemetry.windowSkippedLtmCut, true, 'RisuBard 1-msg front cut under headroom must set skippedLtmCut=true');
+  assert.equal(rR5d.telemetry.windowTrimmedCount, 0, 'Must not double-cut on RisuBard front cut');
+  assert.equal(rR5d.nextChatState.inferredCeilingTokens, null, 'Must not poison inferredCeilingTokens');
+
+  // R5a: Stale bw:* slot in state WITHOUT BardWiki text in current turn -> skippedLtmCut === false (v0.8.1 parity)
+  const sStaleBw = core.cloneChatAssistState(sBase);
+  sStaleBw.ltmFrozenSlots = {
+    'bw:narrative:0': { baselineText: bwMsg.content, itemHashes: ['h1'], itemCount: 1, turnsSinceBaseline: 0, updatedAt: 1000, promotedToPre: true },
+  };
+  const rR5a = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys.' }, ...mkChatSeq(1, 8, 1200)],
+    {
+      type: 'model',
+      chatKey: 't235:r5a',
+      assistConfig: cfg,
+      chatState: sStaleBw,
+      chatObj: chatObj10,
+      modelCtx: { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini', detectedMaxContext: 100000 },
+    }
+  );
+  assert.equal(rR5a.telemetry.windowSkippedLtmCut, false, 'Stale bw:* slot without current-turn BardWiki text must NOT trigger skippedLtmCut');
+
+  // R5b: Current-turn BardWiki with total >= 0.90 * detectedMaxContext -> skippedLtmCut === false
+  const rR5b = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys.' }, bwMsg, ...mkChatSeq(1, 8, 4800)],
+    {
+      type: 'model',
+      chatKey: 't235:r5b',
+      assistConfig: cfg,
+      chatState: sBase,
+      chatObj: chatObj10,
+      modelCtx: { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini', detectedMaxContext: 9500 },
+    }
+  );
+  assert.equal(rR5b.telemetry.windowSkippedLtmCut, false, 'BardWiki at >=90% detectedMaxContext must NOT skip M4 cut');
+
+  // R5c: detectedMaxContext == null rising toward inferredCeilingTokens (>= 0.88 * ceiling) -> skippedLtmCut === false
+  const sCeil = core.cloneChatAssistState(sBase);
+  sCeil.prevTotalBeforeTokens = 9000;
+  sCeil.inferredCeilingTokens = 10000;
+  const rR5c = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys.' }, bwMsg, ...mkChatSeq(1, 8, 4800)],
+    {
+      type: 'model',
+      chatKey: 't235:r5c',
+      assistConfig: cfg,
+      chatState: sCeil,
+      chatObj: chatObj10,
+      modelCtx: { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini', detectedMaxContext: null },
+    }
+  );
+  assert.equal(rR5c.telemetry.windowSkippedLtmCut, false, 'BardWiki approaching inferredCeilingTokens (>=88%) must NOT skip M4 cut');
+
+  // R8e: fetchLog plugin_bridge filter (non-standard URL + prompt_chat + mode/structured_output/max_tokens)
+  const bridgeBody = JSON.stringify({ prompt_chat: [{ role: 'user', content: 'hi' }], mode: 'wiki', max_tokens: 512 });
+  const cPos = core.classifyFetchLogEntry(bridgeBody, 'https://custom-bridge.local/risubard');
+  assert.equal(cPos.kind, 'ignored_media');
+  assert.equal(cPos.mediaType, 'plugin_bridge');
+
+  // Negative controls: standard LLM URL or body containing messages must NOT match plugin_bridge
+  const cNegStdUrl = core.classifyFetchLogEntry(bridgeBody, 'https://api.openai.com/v1/chat/completions');
+  assert.notEqual(cNegStdUrl.mediaType, 'plugin_bridge', 'Standard LLM URL must not match plugin_bridge');
+  const cNegMsgs = core.classifyFetchLogEntry(
+    JSON.stringify({ prompt_chat: [{ role: 'user', content: 'a' }], messages: [{ role: 'user', content: 'b' }], mode: 'wiki' }),
+    'https://custom-bridge.local/relay'
+  );
+  assert.notEqual(cNegMsgs.mediaType, 'plugin_bridge', 'Body with messages array must not match plugin_bridge');
+
+  // >2MB PocketRisu structural fallback matches identically
+  const truncatedBridge = `{"mode":"wiki","structured_output":true,"prompt_chat":[{"role":"user","content":"${'A'.repeat(200)}...(omitted)..."}]}`;
+  const cTrunc = core.classifyFetchLogEntry(truncatedBridge, 'https://custom-bridge.local/risubard');
+  assert.equal(cTrunc.kind, 'ignored_media');
+  assert.equal(cTrunc.mediaType, 'plugin_bridge');
+});
+
+// T236. [Track C Storage · R6a/b/c/d] 활성 방 ltmFrozenSlots/frozenAlwaysLore 최후 보호 · 단일 방 오래된 슬롯 순차 축출 · 128KB/방 상한 · 60KB 폴백
+test('T236: v0.8.2 trimAssistStateMapForStorage preserves active room LTM/always slots over older rooms, evicts oldest-updatedAt-first in single room, and enforces 128KB/60KB caps', () => {
+  // R6a: Multi-room over 512KB -> active room (index 0) ltmFrozenSlots & frozenAlwaysLore preserved deep-equal while >=2 rooms remain
+  const activeState = core.normalizeChatAssistState({
+    updatedAt: 9000,
+    ltmFrozenSlots: {
+      'bw:required:0': { baselineText: 'R'.repeat(30000), itemHashes: ['h1'], itemCount: 3, turnsSinceBaseline: 0, updatedAt: 9000, promotedToPre: true },
+      'bw:narrative:0': { baselineText: 'N'.repeat(40000), itemHashes: ['h2'], itemCount: 5, turnsSinceBaseline: 1, updatedAt: 8500, promotedToPre: true },
+    },
+    frozenAlwaysLore: {
+      'lb:act': { baselineText: 'A'.repeat(12000), label: 'ActiveAlways', turnsSinceBaseline: 2, updatedAt: 9000 },
+    },
+  });
+  const rooms = { active: activeState };
+  for (let i = 1; i <= 7; i++) {
+    rooms[`old_${i}`] = core.normalizeChatAssistState({
+      updatedAt: 1000 + i * 100,
+      ltmFrozenSlots: {
+        'bw:narrative:0': { baselineText: 'O'.repeat(80000), itemHashes: ['o1'], itemCount: 4, turnsSinceBaseline: 0, updatedAt: 1000 + i },
+      },
+      loreLedger: Array.from({ length: 15 }, (_, j) => ({
+        anchorId: `u_${j}`,
+        position: 'before',
+        key: `lb:${i}_${j}`,
+        label: `L${j}`,
+        text: 'L'.repeat(1000),
+      })),
+    });
+  }
+  const trimmedMulti = core.trimAssistStateMapForStorage(rooms, 512000);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmedMulti), 'utf8') <= 512000);
+  assert.ok(Object.keys(trimmedMulti).length >= 2, 'At least 2 rooms should remain after stripping older rooms');
+  assert.deepEqual(trimmedMulti.active.ltmFrozenSlots, activeState.ltmFrozenSlots, 'Active room ltmFrozenSlots must remain deep-equal intact');
+  assert.deepEqual(trimmedMulti.active.frozenAlwaysLore, activeState.frozenAlwaysLore, 'Active room frozenAlwaysLore must remain deep-equal intact');
+
+  // R6b+R6d: Single-room 60KB fallback trims per-slot oldest-updatedAt-first (keeps newest slot!)
+  const singleHeavy = core.normalizeChatAssistState({
+    updatedAt: 9000,
+    ltmFrozenSlots: {
+      'bw:old': { baselineText: 'X'.repeat(35000), itemHashes: ['x1'], itemCount: 3, turnsSinceBaseline: 0, updatedAt: 1000, promotedToPre: true },
+      'bw:new': { baselineText: 'Y'.repeat(35000), itemHashes: ['y1'], itemCount: 3, turnsSinceBaseline: 0, updatedAt: 9000, promotedToPre: true },
+    },
+  });
+  const trimmed60k = core.trimAssistStateMapForStorage({ only: singleHeavy }, 60000);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed60k), 'utf8') <= 60000, '60KB fallback cap must be strictly enforced');
+  assert.equal(trimmed60k.only.ltmFrozenSlots['bw:old'], undefined, 'Oldest slot must be evicted first');
+  assert.ok(trimmed60k.only.ltmFrozenSlots['bw:new'], 'Newest slot must survive when budget fits');
+
+  // R6c: Per-room 128KB LTM cap allows 2 max-slot rooms to coexist under 512KB
+  const overCapRoom = core.normalizeChatAssistState({
+    updatedAt: 5000,
+    ltmFrozenSlots: {
+      s1: { baselineText: '1'.repeat(70000), itemHashes: ['a'], itemCount: 1, turnsSinceBaseline: 0, updatedAt: 1000 },
+      s2: { baselineText: '2'.repeat(70000), itemHashes: ['b'], itemCount: 1, turnsSinceBaseline: 0, updatedAt: 2000 },
+      s3: { baselineText: '3'.repeat(50000), itemHashes: ['c'], itemCount: 1, turnsSinceBaseline: 0, updatedAt: 3000 },
+    },
+  });
+  const ltmBytes = Object.values(overCapRoom.ltmFrozenSlots).reduce((a, v) => a + Buffer.byteLength(v.baselineText, 'utf8'), 0);
+  assert.ok(ltmBytes <= 128000, `Per-room LTM bytes must be capped <= 128KB (got ${ltmBytes})`);
+  assert.ok(overCapRoom.ltmFrozenSlots.s3 && overCapRoom.ltmFrozenSlots.s2 && !overCapRoom.ltmFrozenSlots.s1, 'Must keep newest slots within 128KB cap');
+});
+
+// T237. [Track D Predicate & M3 · R7a/d/e/f] 30k pre user 적격 · few-shot 마지막 쌍 보호 · M3 role/origIdx 안전성 · autoDetectUnknownLtm=false 무오류
+test('T237: v0.8.2 qualifies 30k pre user, protects multi-turn few-shot final pair, guards M3 role/origIdx, and handles autoDetectUnknownLtm=false', () => {
+  const bigCard = '# World Setting\n' + 'Detailed world geography, factions, and magic laws paragraph.\n'.repeat(1800);
+  const structBig = core.analyzePromptStructure([
+    { role: 'system', content: 'Short System.' },
+    { role: 'user', content: bigCard },
+    { role: 'assistant', memo: 'greeting', content: 'Welcome!' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Begin.' },
+  ]);
+  assert.equal(core.isQualifyingStaticPreUserItem(structBig, 1), true, '30k-tok #2 user #1 must qualify');
+
+  // R7d: Multi-turn few-shot u1 -> a1 -> u2(>=2,000 tok) -> a2 must be rejected & deep-equal untouched
+  const bigFewShotU2 = '# Example Dialogue Input\n' + 'Detailed few-shot user turn example sentence for formatting demonstration.\n'.repeat(160);
+  const fewShotMsgs = [
+    { role: 'system', content: 'Sys.' },
+    { role: 'user', content: 'Example question 1' },
+    { role: 'assistant', content: 'Example answer 1' },
+    { role: 'user', content: bigFewShotU2 },
+    { role: 'assistant', content: 'Example answer 2' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Real chat turn 1' },
+  ];
+  const structFs = core.analyzePromptStructure(fewShotMsgs);
+  assert.equal(core.isQualifyingStaticPreUserItem(structFs, 1), false);
+  assert.equal(core.isQualifyingStaticPreUserItem(structFs, 3), false, '>=2,000-tok final few-shot pair u2 must NOT qualify');
+
+  const cfgAll = core.createDefaultAssistConfig();
+  cfgAll.enabled = true;
+  cfgAll.modules.tailRelocation = true;
+  cfgAll.modules.lorebookAnchor = true;
+  cfgAll.modules.systemFreeze = true;
+  cfgAll.modules.promoteStaticToSystem = true;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini' };
+  const rFs = core.applyImplicitCacheAssist(fewShotMsgs, {
+    type: 'model',
+    chatKey: 't237:fs',
+    assistConfig: cfgAll,
+    chatState: null,
+    modelCtx: gem,
+  });
+  assert.equal(rFs.messages[3].content, bigFewShotU2, 'Few-shot final pair must remain untouched');
+
+  // R7e: M3 role/origIdx mismatch rebaselines cleanly and NEVER writes system text into a user item!
+  const legacyOrSwappedState = core.normalizeChatAssistState({
+    frozenSystemBlocks: [
+      { role: 'system', origIdx: 0, text: 'Sys0 Frozen.' },
+      { role: 'system', origIdx: 1, text: 'SYSTEM_ONLY_SECRET_TEXT_DO_NOT_COPY_TO_USER' },
+    ],
+  });
+  const preUserBody = '# Character Sheet\n' + 'Static user card body line for M3 role guard test.\n'.repeat(160);
+  const rM3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Sys0 Frozen.' },
+      { role: 'user', content: preUserBody },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't237:m3',
+      assistConfig: core.normalizeAssistConfig({ ...cfgAll, modules: { ...cfgAll.modules, promoteStaticToSystem: false } }),
+      chatState: legacyOrSwappedState,
+      modelCtx: gem,
+    }
+  );
+  assert.equal(rM3.messages[1].content.includes('SYSTEM_ONLY_SECRET_TEXT'), false, 'M3 must NEVER write frozen system text into user message');
+  assert.equal(rM3.nextChatState.frozenSystemBlocks[1].role, 'user', 'M3 must rebaseline with accurate role metadata');
+
+  // R7f: autoDetectUnknownLtm === false causes zero ReferenceError
+  const cfgNoAuto = core.normalizeAssistConfig({ ...cfgAll, autoDetectUnknownLtm: false });
+  const rNoAuto = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Sys.' },
+      { role: 'user', content: preUserBody },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi' },
+    ],
+    { type: 'model', chatKey: 't237:noauto', assistConfig: cfgNoAuto, chatState: null, modelCtx: gem }
+  );
+  assert.notEqual(rNoAuto.telemetry.status, 'error', 'autoDetectUnknownLtm=false must not throw ReferenceError');
+});
+
+// T238. [Track D Cross-Step & Step 6.8 · R7a/b/c] #2 user #1 6b+6.2 정화 후 Step 6.8 무롤백 승격 + 크기 하회 빈후보 리싱크 + 진짜 휘발 네거티브 컨트롤
+test('T238: v0.8.2 cleans #2 user #1 via Step 6b/6.2 without Step 6.8 false rollback, handles empty-candidate resync, and rolls back genuinely volatile pre-user', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.tailRelocation = true;
+  cfg.modules.lorebookAnchor = true;
+  cfg.modules.quantizedWindow = false;
+  cfg.modules.systemFreeze = true;
+  cfg.modules.promoteStaticToSystem = true;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini' };
+
+  const staticCard = '# Grand World Lore\n' + 'Immutable lore chapter describing kingdoms, guilds, and customs.\n'.repeat(160);
+  const lbAlways1 = { id: 'a1', comment: 'MoodHud', alwaysActive: true, content: '[Mood HUD]\nMood: {{getvar::mood}}' };
+  const lbAlways2 = { id: 'a2', comment: 'TimeHud', alwaysActive: true, content: '[Time HUD]\nClock: {{getvar::clock}}' };
+
+  // Turns 1-4: 2 always-CBS lorebooks + unknown LTM suffix inside #2 user #1 -> Step 6b + 6.2 stabilize -> Step 6.8 stays promoted (autoRolledBack === false)!
+  let st = null;
+  for (let t = 1; t <= 4; t++) {
+    const hud1 = `[Mood HUD]\nMood: level_${t}`;
+    const hud2 = `[Time HUD]\nClock: 10:0${t}`;
+    const suffix = `AutoMemo Turn ${t}: ` + `Dynamic session memory snippet ${t} evolving every turn. `.repeat(4);
+    const preUser = `${staticCard}\n\n${hud1}\n\n${hud2}\n\n${suffix}`;
+    const evMap = new Map([
+      ['lb:id:a1', hud1],
+      ['lb:id:a2', hud2],
+    ]);
+    const res = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Base System Directives.' },
+        { role: 'user', content: preUser },
+        { role: 'user', memo: `u${t}`, removable: true, content: `Player action ${t}` },
+      ],
+      {
+        type: 'model',
+        chatKey: 't238:clean',
+        assistConfig: cfg,
+        chatState: st,
+        modelCtx: gem,
+        lorebookEntries: [lbAlways1, lbAlways2],
+        evaluatedLoreMap: evMap,
+      }
+    );
+    st = res.nextChatState;
+    assert.equal(st.systemPromotionState?.autoRolledBack, false, `Turn ${t}: Step 6.8 must NOT falsely auto-rollback during 6b/6.2 stabilization`);
+    assert.equal(res.telemetry.systemPromotionStatus, 'promoted', `Turn ${t}: #2 user #1 must remain promoted`);
+  }
+  assert.ok(st.preUserSuffixTracker && st.preUserSuffixTracker.confirmCount >= 2, 'preUserSuffixTracker must confirm suffix stripping');
+
+  // R7b: Empty-candidate path when stripping shrinks #2 user #1 below size floor -> resyncs without false autoRolledBack
+  const smallBaseCard = '# Borderline Card\n' + 'Static setting line.\n'.repeat(240); // ~1,300 tok alone (< 1,500 & < 6,000 chars)
+  const bigAlwaysLore = { id: 'big_a', comment: 'BigHud', alwaysActive: true, content: '[Big HUD]\nStatus: {{getvar::st}}' };
+  const bigHudT1 = '[Big HUD]\nStatus: v1\n' + 'Hud padding line.\n'.repeat(100); // ~480 tok -> Turn 1 total > 1,500 tok
+  const bigHudT2 = '[Big HUD]\nStatus: v2\n' + 'Hud padding line.\n'.repeat(90); // <= 600 tok -> TAIL_STRIPPED -> shrinks preUser below floor!
+  const rShrink1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', content: `${smallBaseCard}\n\n${bigHudT1}` },
+      { role: 'user', memo: 's1', removable: true, content: 'S1' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't238:shrink',
+      assistConfig: cfg,
+      chatState: null,
+      modelCtx: gem,
+      lorebookEntries: [bigAlwaysLore],
+      evaluatedLoreMap: new Map([['lb:id:big_a', bigHudT1]]),
+    }
+  );
+  assert.equal(rShrink1.telemetry.systemPromotionStatus, 'promoted', 'Turn 1 borderline card + HUD must promote');
+  const rShrink2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', content: `${smallBaseCard}\n\n${bigHudT2}` },
+      { role: 'user', memo: 's1', removable: true, content: 'S1' },
+      { role: 'assistant', memo: 'sa1', removable: true, content: 'SA1' },
+      { role: 'user', memo: 's2', removable: true, content: 'S2' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't238:shrink',
+      assistConfig: cfg,
+      chatState: rShrink1.nextChatState,
+      modelCtx: gem,
+      lorebookEntries: [bigAlwaysLore],
+      evaluatedLoreMap: new Map([['lb:id:big_a', bigHudT2]]),
+    }
+  );
+  assert.equal(rShrink2.telemetry.systemPromotionStatus, 'no_large_block', 'Turn 2 stripped card must hit empty-candidate path');
+  assert.equal(rShrink2.nextChatState.systemPromotionState?.mutCount, 0, 'Empty-candidate resync after Step 6b strip must not increment mutCount');
+  assert.equal(rShrink2.nextChatState.systemPromotionState?.autoRolledBack, false, 'Empty-candidate resync after Step 6b strip must not falsely roll back');
+
+  // R7c Negative control: genuinely volatile promoted pre-user with UNRELATED sys0 keyword lorebook stripped every turn MUST hit autoRolledBack by 3rd mutation!
+  const kwLore = { id: 'kw1', comment: 'UnrelatedKW', alwaysActive: false, key: 'dragon', content: '[Dragon Info]\nFire breathing beast.' };
+  let stNeg = null;
+  let rolledBackTurn = -1;
+  for (let t = 1; t <= 4; t++) {
+    const volatileUser = `# Volatile Sheet ${t}\n` + `Completely rewritten body version ${t} every single turn.\n`.repeat(180);
+    const res = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: `Base Sys.\n\n[Dragon Info]\nFire breathing beast.` },
+        { role: 'user', content: volatileUser },
+        { role: 'user', memo: `v${t}`, removable: true, content: `Turn ${t} dragon` },
+      ],
+      {
+        type: 'model',
+        chatKey: 't238:neg',
+        assistConfig: core.normalizeAssistConfig({ ...cfg, autoDetectUnknownLtm: false }),
+        chatState: stNeg,
+        modelCtx: gem,
+        lorebookEntries: [kwLore],
+      }
+    );
+    stNeg = res.nextChatState;
+    if (stNeg.systemPromotionState?.autoRolledBack) {
+      rolledBackTurn = t;
+      break;
+    }
+  }
+  assert.ok(rolledBackTurn > 0 && rolledBackTurn <= 4, `Genuinely volatile pre-user must hit autoRolledBack by 3rd mutation (got turn ${rolledBackTurn})`);
+});
+
+// T239. [Track D Export · R8d] AI 상담 Export 최근 5건 토큰·꼬리 지표 + 폴백 스코프 라벨 + Dynamic Tail 병합 태그 & 유저 대사 비유출 & 중간 인용 비태깅
+test('T239: v0.8.2 AI Consult Export renders 5 history entries with token/tail metrics & fallback scope, tags merged Dynamic Tail with 0 prose leak, ignores mid-line quotes', () => {
+  const userCanary = 'SECRET_USER_PROSE_CANARY_7741';
+  const mergedTailSeg = `${userCanary} asked about the tavern.\n\n[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n[Author Note]\nWrite vividly.`;
+  const quotedSeg = `She wrote "[An-chan Context Reference — apply" inside her journal entry.`;
+
+  const prevSegs = [
+    { role: 'system', label: 'System', text: 'Base System Prompt.' },
+    { role: 'user', label: 'User #1', text: 'First turn.' },
+  ];
+  const currSegs = [
+    { role: 'system', label: 'System', text: 'Base System Prompt.' },
+    { role: 'user', label: 'User #1', text: 'First turn.' },
+    { role: 'user', label: 'User #2', text: quotedSeg },
+    { role: 'user', label: 'User #3', text: mergedTailSeg },
+  ];
+  const diff = core.computePrefixDiff(prevSegs, currSegs);
+  const seg2 = diff.segmentMap[2];
+  const seg3 = diff.segmentMap[3];
+  assert.equal(seg2.hasDynamicTail, false, 'Mid-line quoted marker must NOT be tagged as Dynamic Tail');
+  assert.equal(seg3.hasDynamicTail, true, 'Line-start merged Dynamic Tail marker must be detected');
+  assert.ok(seg3.dynamicTailEstTokens > 0, 'Dynamic Tail estimated tokens must be computed');
+
+  const histEntries = Array.from({ length: 6 }, (_, idx) => ({
+    ts: 1700000000000 + idx * 1000,
+    chatKey: 'chat:other_room',
+    status: 'applied',
+    reason: 'applied',
+    label: `보정 실행 #${idx + 1}`,
+    beforeEstTokens: 12000 + idx * 100,
+    afterEstTokens: 11800 + idx * 100,
+    trailingPostEstTokens: 320 + idx * 10,
+  }));
+  const exportEntry = {
+    ts: 1700000010000,
+    chatKey: 'default',
+    isLikelyMain: true,
+    laneKind: 'main',
+    isError: false,
+    model: 'gemini-4-pro',
+    format: 'gemini',
+    urlHost: 'generativelanguage.googleapis.com',
+    status: 200,
+    segmentCount: 4,
+    estTokens: 600,
+    totalChars: 400,
+    cacheControlCount: 0,
+    usage: { found: true, promptTokens: 12000, cachedTokens: 10000, outputTokens: 200, hitPct: 83.3, providerType: 'gemini' },
+    diff,
+  };
+  const md = core.buildAiConsultExport(
+    [exportEntry],
+    { shortTitle: '정상', measuredHitPct: 83.3, lastPrefixPct: 100, lowStreak: 0 },
+    { cacheWarnStreak: 3 },
+    'default',
+    {},
+    { assistHistory: histEntries }
+  );
+  assert.ok(md.includes('최근 보정 실행 이력 (최신순 5건'), 'Must render top 5 recent assist history entries');
+  assert.ok(md.includes('12,000→11,800 tok'), 'History line must include before->after token telemetry');
+  assert.ok(md.includes('꼬리 ~320 tok'), 'History line must include trailing tail token telemetry');
+  assert.ok(md.includes('다른 채팅 이력 폴백'), 'Cross-chat/default fallback must print explicit fallback scope label');
+  assert.ok(/\[Dynamic Tail ~\d+ tok\]/.test(md), 'Segment layout must tag merged last user segment with [Dynamic Tail ~X tok]');
+  assert.equal(md.includes(userCanary), false, 'User dialogue prose merged with Dynamic Tail must NEVER leak into export');
+  assert.equal(md.includes('journal entry'), false, 'Mid-line quoted prose must NEVER leak into export');
+});
+
+// T240. [Phase 2.5 Fable Signoff · B1 + M2 + R4a + R8a] 슬롯 거절 꼬리 폴백 · !useSmartSplit 구 pre 정리 · smart_split 안정성 게이트 · # 헤더 유저 대사 비유출
+test('T240: v0.8.2 signoff fixes prevent slot-rejection vanishing (B1), clear stale promotedToPre on tail demotion (M2), gate smart_split 2-item blocks (R4a), and mask # heading merged with Dynamic Tail (R8a)', () => {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  cfg.modules.tailRelocation = true;
+  cfg.modules.lorebookAnchor = false;
+  cfg.modules.quantizedWindow = false;
+  const gem = { isGemini: true, model: 'gemini-4-pro', format: 'gemini', confidence: 'known_gemini' };
+
+  // (a) B1: >96KB single slot AND >128KB room overflow chat BardWiki rejected by normalizeLtmFrozenSlots must fall back to tail (count === 1 in out, never vanish!)
+  const huge100kSources = Array.from(
+    { length: 20 },
+    (_, i) => `- [source "narrative-memory:huge_${i}"] HUGE_CANARY_100K_${i} ` + 'B'.repeat(5200)
+  ).join('\n');
+  const huge100kBw = `Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n${huge100kSources}`;
+  assert.ok(Buffer.byteLength(huge100kBw, 'utf8') > 96000, 'Fixture must exceed 96KB single-slot cap');
+  const rB1Single = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi' },
+      { role: 'system', content: huge100kBw },
+      { role: 'user', memo: 'u2', removable: true, content: 'Next' },
+    ],
+    { type: 'model', chatKey: 't240:b1s', assistConfig: cfg, chatState: null, modelCtx: gem }
+  );
+  const b1SingleHits = rB1Single.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('HUGE_CANARY_100K_0') ? 1 : 0),
+    0
+  );
+  assert.equal(b1SingleHits, 1, 'B1: >96KB rejected BardWiki block must fall back to tail and appear strictly once (never 0)');
+  assert.equal(rB1Single.messages.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false);
+
+  // >128KB room cap rejection (two existing 60KB slots with newer updatedAt + new 50KB BardWiki with older/lower-priority or exceeding 128KB room cap)
+  const roomCapSources = Array.from(
+    { length: 12 },
+    (_, i) => `- [source "narrative-memory:rcap_${i}"] ROOMCAP_CANARY_${i} ` + 'C'.repeat(4500)
+  ).join('\n');
+  const roomCapBw = `Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n${roomCapSources}`;
+  const stateNear128k = core.normalizeChatAssistState({
+    ltmFrozenSlots: {
+      'standalone:keep1:0': { baselineText: 'K'.repeat(60000), itemHashes: ['k1'], itemCount: 1, turnsSinceBaseline: 0, updatedAt: Date.now() + 600000 },
+      'standalone:keep2:0': { baselineText: 'L'.repeat(60000), itemHashes: ['k2'], itemCount: 1, turnsSinceBaseline: 0, updatedAt: Date.now() + 500000 },
+    },
+  });
+  const rB1Room = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Hi' },
+      { role: 'system', content: roomCapBw },
+      { role: 'user', memo: 'u2', removable: true, content: 'Next' },
+    ],
+    { type: 'model', chatKey: 't240:b1r', assistConfig: cfg, chatState: stateNear128k, modelCtx: gem }
+  );
+  const b1RoomHits = rB1Room.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('ROOMCAP_CANARY_0') ? 1 : 0),
+    0
+  );
+  assert.equal(b1RoomHits, 1, 'B1: >128KB room-cap rejected BardWiki block must fall back to tail and appear strictly once');
+
+  // (b) M2: Previously promoted bw:narrative:0 hitting true !useSmartSplit path (>500 items -> withinItemCap=false, bypassing 1-2 item gate) must delete stale promotedToPre slot at if (!useSmartSplit) (strictly 1 occurrence, 0 duplicates!)
+  const promotedLargeBw =
+    'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n' +
+    Array.from({ length: 16 }, (_, i) => `- [source "narrative-memory:m2_${i}"] Entry ${i}: ` + 'M2 archive content sentence with details. '.repeat(12)).join('\n');
+  const rM2T1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+      { role: 'system', content: promotedLargeBw },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+    ],
+    { type: 'model', chatKey: 't240:m2', assistConfig: cfg, chatState: null, modelCtx: gem }
+  );
+  assert.equal(rM2T1.nextChatState.ltmFrozenSlots['bw:narrative:0']?.promotedToPre, true);
+
+  const over500ItemsBw =
+    'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n' +
+    Array.from({ length: 505 }, (_, i) => `- [source "narrative-memory:ov_${i}"] ${i === 0 ? 'OVER500_M2_TAIL_ONLY' : 'x'}`).join('\n');
+  const rM2T2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Turn 1' },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'Reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2' },
+      { role: 'assistant', memo: 'a2', removable: true, content: 'Reply 2' },
+      { role: 'system', content: over500ItemsBw },
+      { role: 'user', memo: 'u3', removable: true, content: 'Turn 3' },
+    ],
+    { type: 'model', chatKey: 't240:m2', assistConfig: cfg, chatState: rM2T1.nextChatState, modelCtx: gem }
+  );
+  assert.equal(rM2T2.nextChatState.ltmFrozenSlots['bw:narrative:0'], undefined, 'M2: Stale promotedToPre slot must be deleted at !useSmartSplit when withinItemCap fails (>500 items)');
+  assert.equal(rM2T2.messages.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false, 'M2: Must not emit stale pre BardWiki anchor alongside tail');
+  const m2OverHits = rM2T2.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('OVER500_M2_TAIL_ONLY') ? 1 : 0),
+    0
+  );
+  assert.equal(m2OverHits, 1, 'M2: Demoted >500-item BardWiki must appear strictly once in tail');
+
+  // (c) R4a: Even under ltmStrategy='smart_split', mutating 2-item <=1,400 tok chat BardWiki (combined >1,400 with sibling) must hit stability gate and NOT thrash pre!
+  const cfgSmart = core.normalizeAssistConfig({ ...cfg, ltmStrategy: 'smart_split' });
+  const bigSiblingReq =
+    'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nWiki preset response guidance:\n' +
+    Array.from({ length: 16 }, (_, i) => `- [source "required-wiki:sib_${i}"] Sibling rule ${i}: ` + 'Static wiki clause text with context. '.repeat(12)).join('\n');
+  let stSmart = null;
+  for (let t = 1; t <= 4; t++) {
+    const mut2ItemNarr =
+      `Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n- [source "narrative-memory:mut2_${t}"] Changing small summary turn ${t}.`;
+    const rS = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Base Sys.' },
+        { role: 'user', memo: `su${t}`, removable: true, content: `Msg ${t}` },
+        { role: 'system', content: bigSiblingReq },
+        { role: 'system', content: mut2ItemNarr },
+        { role: 'user', memo: `su${t}_cur`, removable: true, content: `Cur ${t}` },
+      ],
+      { type: 'model', chatKey: 't240:smart', assistConfig: cfgSmart, chatState: stSmart, modelCtx: gem }
+    );
+    stSmart = rS.nextChatState;
+    assert.equal(stSmart.ltmFrozenSlots['bw:narrative:0'], undefined, `R4a: Mutating 2-item <=1,400 tok block on Turn ${t} under smart_split must stay in tail (no pre thrash)`);
+  }
+
+  // (d) R8a: User message starting with whitelisted '# World 비밀카나리아_8821' (which passes sanitizeStructuralHeaderHint) merged with Dynamic Tail must NOT leak into buildAiConsultExport
+  const headingCanary = '비밀카나리아_8821';
+  const mergedHeadingUser = `# World ${headingCanary}\nUser dialogue body.\n\n[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n[Author Note]\nFocus on tone.`;
+  const diffH = core.computePrefixDiff(
+    [
+      { role: 'system', label: 'System', text: 'Base Sys.' },
+      { role: 'user', label: 'User #1', text: 'Start.' },
+    ],
+    [
+      { role: 'system', label: 'System', text: 'Base Sys.' },
+      { role: 'user', label: 'User #1', text: 'Start.' },
+      { role: 'user', label: 'User #2', text: mergedHeadingUser },
+    ]
+  );
+  assert.ok(
+    diffH.segmentMap[2].headerHint.includes(headingCanary),
+    'Precondition: whitelisted # World heading must survive sanitizeStructuralHeaderHint so formatSegmentLayoutForExport guard is genuinely exercised'
+  );
+  const mdH = core.buildAiConsultExport(
+    [
+      {
+        ts: 1700000020000,
+        chatKey: 't240:r8a',
+        isLikelyMain: true,
+        laneKind: 'main',
+        isError: false,
+        model: 'gemini-4-pro',
+        format: 'gemini',
+        urlHost: 'generativelanguage.googleapis.com',
+        status: 200,
+        segmentCount: 3,
+        estTokens: 200,
+        totalChars: 200,
+        cacheControlCount: 0,
+        usage: { found: true, promptTokens: 5000, cachedTokens: 4500, outputTokens: 100, hitPct: 90, providerType: 'gemini' },
+        diff: diffH,
+      },
+    ],
+    { shortTitle: '정상', measuredHitPct: 90, lastPrefixPct: 100, lowStreak: 0 },
+    { cacheWarnStreak: 3 },
+    't240:r8a',
+    {},
+    {}
+  );
+  assert.equal(mdH.includes(headingCanary), false, 'R8a: # World heading in user message merged with Dynamic Tail must be 100% absent from Export');
+  assert.ok(/\[Dynamic Tail ~\d+ tok\]/.test(mdH), 'R8a: [Dynamic Tail ~X tok] tag must still be printed');
+
+  // (e) B1 Cross-Slot Mid-Turn Eviction: T1 70KB req + 40KB nar -> T2 req 1-turn miss + nar rebaseline -> T3 req 70KB intact + nar 70KB rebaseline (140KB > 128KB) must recover evicted req to tail (reqHits === 1 && narHits === 1)
+  const mkSizedBw = (kind, tag, targetBytes) => {
+    const header =
+      kind === 'required'
+        ? 'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nWiki preset response guidance:\n'
+        : 'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n';
+    const perItem = Math.ceil(targetBytes / 10);
+    const items = Array.from(
+      { length: 10 },
+      (_, i) => `- [source "${kind === 'required' ? 'required-wiki' : 'narrative-memory'}:${tag}_${i}"] ${tag}_CANARY_${i} ` + 'Z'.repeat(perItem)
+    );
+    return header + items.join('\n');
+  };
+  const req70k = mkSizedBw('required', 'REQ70', 70000);
+  const nar40k = mkSizedBw('narrative', 'NAR40', 40000);
+  const nar40kV2 = mkSizedBw('narrative', 'NAR40V2', 40000);
+  const nar70kV3 = mkSizedBw('narrative', 'NAR70V3', 70000);
+
+  const rCross1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'cu1', removable: true, content: 'C1' },
+      { role: 'system', content: req70k },
+      { role: 'system', content: nar40k },
+      { role: 'user', memo: 'cu2', removable: true, content: 'C2' },
+    ],
+    { type: 'model', chatKey: 't240:cross', assistConfig: cfg, chatState: null, modelCtx: gem, nowMs: 1000 }
+  );
+  assert.ok(rCross1.nextChatState.ltmFrozenSlots['bw:required:0']?.promotedToPre);
+  assert.ok(rCross1.nextChatState.ltmFrozenSlots['bw:narrative:0']?.promotedToPre);
+
+  const rCross2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'cu1', removable: true, content: 'C1' },
+      { role: 'assistant', memo: 'ca1', removable: true, content: 'CA1' },
+      { role: 'user', memo: 'cu2', removable: true, content: 'C2' },
+      { role: 'assistant', memo: 'ca2', removable: true, content: 'CA2' },
+      { role: 'system', content: nar40kV2 },
+      { role: 'user', memo: 'cu3', removable: true, content: 'C3' },
+    ],
+    { type: 'model', chatKey: 't240:cross', assistConfig: cfg, chatState: rCross1.nextChatState, modelCtx: gem, nowMs: 2000 }
+  );
+  assert.equal(rCross2.nextChatState.ltmFrozenSlots['bw:required:0']?.missCount, 1);
+
+  const rCross3 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'user', memo: 'cu1', removable: true, content: 'C1' },
+      { role: 'assistant', memo: 'ca1', removable: true, content: 'CA1' },
+      { role: 'user', memo: 'cu2', removable: true, content: 'C2' },
+      { role: 'assistant', memo: 'ca2', removable: true, content: 'CA2' },
+      { role: 'user', memo: 'cu3', removable: true, content: 'C3' },
+      { role: 'assistant', memo: 'ca3', removable: true, content: 'CA3' },
+      { role: 'system', content: req70k },
+      { role: 'system', content: nar70kV3 },
+      { role: 'user', memo: 'cu4', removable: true, content: 'C4' },
+    ],
+    { type: 'model', chatKey: 't240:cross', assistConfig: cfg, chatState: rCross2.nextChatState, modelCtx: gem, nowMs: 3000 }
+  );
+  const reqCrossHits = rCross3.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('REQ70_CANARY_0') ? 1 : 0),
+    0
+  );
+  const narCrossHits = rCross3.messages.reduce(
+    (acc, m) => acc + (typeof m.content === 'string' && m.content.includes('NAR70V3_CANARY_0') ? 1 : 0),
+    0
+  );
+  assert.equal(reqCrossHits, 1, 'B1 Cross-Slot: Mid-turn evicted bw:required:0 must be recovered to tail (reqHits === 1, never 0)');
+  assert.equal(narCrossHits, 1, 'B1 Cross-Slot: Rebaselined bw:narrative:0 must appear strictly once (narHits === 1)');
+});
+
+// T241: v0.8.2 already_assisted re-entry AC2 narrative guide deduplication & latest tail replacement
+test('T241: v0.8.2 already_assisted re-entry replaces stale AC2 narrative guide in tail with latest guide, protects front system, and stays idempotent', () => {
+  const cfg = core.normalizeAssistConfig({
+    enabled: true,
+    scope: 'gemini',
+    ltmStrategy: 'auto',
+    modules: {
+      lorebookAnchor: true,
+      tailRelocation: true,
+      quantizedWindow: false,
+      systemFreeze: false,
+      promoteStaticToSystem: false,
+    },
+  });
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const ac2Records =
+    '[Archive Center: records of earlier turns]\n' +
+    Array.from(
+      { length: 6 },
+      (_, i) => `(T${i + 1}) Hero explored archive sector ${i + 1} and recorded detailed clues ` + 'R'.repeat(650)
+    ).join('\n\n');
+  const guideV1 =
+    '[Archive Center: narrative guide | b80bd2d37968fc79]\n[Plan for this reply]\n- Keep tense suspense from old pass 1.\n[Narrative notes]\n- Old guide detail ALPHA_OLD_V1.';
+  const guideV2 =
+    '[Archive Center: narrative guide | 9f3ba16f402656ef]\n[Plan for this reply]\n- Follow latest updated pass 2 direction.\n[Narrative notes]\n- Fresh guide detail BETA_NEW_V2.';
+  const guideV3 =
+    '[Archive Center: narrative guide | 77aa11cc22dd33ee]\n- Third pass guide detail GAMMA_NEW_V3.';
+
+  // Pass 1: normal beforeRequest keeps large records in place (baselined) and relocates guideV1 + depth note to anchan_assist_tail
+  const pass1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base system instructions for AC2 test.' },
+      { role: 'system', content: ac2Records },
+      { role: 'system', content: guideV1 },
+      { role: 'user', memo: 'u0', removable: true, content: 'Enter the archive.' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'The heavy door creaks open.' },
+      { role: 'system', content: '[Scene Directive]\nSIBLING_TAIL_PRESERVED_OK keep atmosphere crisp.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Open the north door.' },
+    ],
+    { type: 'model', chatKey: 't241:ac2', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.equal(pass1.modified, true, 'Pass 1 must relocate AC2 guide');
+  assert.ok(
+    pass1.messages.some(
+      (m) => m.memo === 'anchan_assist_tail' && m.content.includes('b80bd2d37968fc79') && m.content.includes('SIBLING_TAIL_PRESERVED_OK')
+    ),
+    'Pass 1 tail must carry guideV1 alongside sibling tail section'
+  );
+
+  // Pass 2 (re-entry with already_assisted): AC2 re-injects fresh standalone guideV2 after records
+  const recIdx = pass1.messages.findIndex((m) => typeof m.content === 'string' && m.content.includes('records of earlier turns'));
+  assert.ok(recIdx >= 0, 'records message must remain in Pass 1 output');
+  const reentryMsgs2 = [
+    ...pass1.messages.slice(0, recIdx + 1),
+    { role: 'system', content: guideV2 },
+    ...pass1.messages.slice(recIdx + 1),
+  ];
+  const pass2 = core.applyImplicitCacheAssist(reentryMsgs2, {
+    type: 'model',
+    chatKey: 't241:ac2',
+    assistConfig: cfg,
+    chatState: pass1.nextChatState,
+    modelCtx: gem,
+    nowMs: 12000,
+  });
+  assert.equal(pass2.modified, true, 'Pass 2 re-entry must reconcile newly injected AC2 guide');
+  assert.equal(pass2.telemetry.reason, 'already_assisted_ac2_guide_sync');
+  const allText2 = pass2.messages.map((m) => String(m.content || '')).join('\n---\n');
+  assert.equal((allText2.match(/\[Archive Center:\s*narrative guide/gi) || []).length, 1, 'Pass 2 must have strictly 1 narrative guide total');
+  assert.equal(allText2.includes('ALPHA_OLD_V1'), false, 'Stale V1 guide body (including subheaders) must be completely removed');
+  assert.equal(allText2.includes('b80bd2d37968fc79'), false, 'Stale V1 hash must be completely removed');
+  assert.equal(allText2.includes('BETA_NEW_V2'), true, 'Latest V2 guide must be preserved');
+  const tailMsg2 = pass2.messages.find((m) => m.memo === 'anchan_assist_tail');
+  assert.ok(
+    tailMsg2 && tailMsg2.content.includes('9f3ba16f402656ef') && tailMsg2.content.includes('SIBLING_TAIL_PRESERVED_OK'),
+    'Latest V2 guide must replace V1 in anchan_assist_tail while preserving sibling tail sections'
+  );
+  const nonTailHasGuide2 = pass2.messages.some(
+    (m) => m.memo !== 'anchan_assist_tail' && typeof m.content === 'string' && /narrative guide/i.test(m.content)
+  );
+  assert.equal(nonTailHasGuide2, false, 'Front/body system must have 0 narrative guide blocks left behind');
+  assert.deepEqual(pass2.nextChatState, pass1.nextChatState, 'Re-entry sync must not mutate chat state ledger');
+
+  // Pass 3: inline injection inside records message + 3rd re-entry stays idempotent and keeps records intact
+  const recIdx2 = pass2.messages.findIndex((m) => typeof m.content === 'string' && m.content.includes('records of earlier turns'));
+  const reentryMsgs3 = pass2.messages.map((m, idx) =>
+    idx === recIdx2 ? { ...m, content: `${m.content}\n\n${guideV3}` } : m
+  );
+  const pass3 = core.applyImplicitCacheAssist(reentryMsgs3, {
+    type: 'model',
+    chatKey: 't241:ac2',
+    assistConfig: cfg,
+    chatState: pass2.nextChatState,
+    modelCtx: gem,
+    nowMs: 15000,
+  });
+  assert.equal(pass3.modified, true, 'Pass 3 inline guide injection must also reconcile');
+  const allText3 = pass3.messages.map((m) => String(m.content || '')).join('\n---\n');
+  assert.equal((allText3.match(/\[Archive Center:\s*narrative guide/gi) || []).length, 1, 'Pass 3 must keep strictly 1 guide');
+  assert.equal(allText3.includes('BETA_NEW_V2'), false, 'V2 must be replaced by V3');
+  assert.equal(allText3.includes('GAMMA_NEW_V3'), true, 'V3 must be present in tail');
+  assert.equal(allText3.includes('Hero explored archive sector 1'), true, 'AC2 records text must remain untouched');
+  assert.equal(allText3.includes('SIBLING_TAIL_PRESERVED_OK'), true, 'Sibling tail section must survive multiple re-entries');
+
+  // Pass 4: clean re-entry with no new guide -> zero-cost passthrough (already_assisted)
+  const pass4 = core.applyImplicitCacheAssist(pass3.messages, {
+    type: 'model',
+    chatKey: 't241:ac2',
+    assistConfig: cfg,
+    chatState: pass3.nextChatState,
+    modelCtx: gem,
+    nowMs: 16000,
+  });
+  assert.equal(pass4.modified, false, 'Re-entry without new AC2 guide must passthrough unmodified');
+  assert.equal(pass4.telemetry.reason, 'already_assisted');
+
+  // Guard 1: ac2-pdf transport marker MUST NEVER be touched during re-entry
+  const pdfGuide = '[Archive Center: narrative guide | ac2-pdf:abc123]\nAttached binary PDF reference payload.';
+  const pdfMsgs = [
+    ...pass3.messages.slice(0, recIdx2 + 1),
+    { role: 'system', content: pdfGuide },
+    ...pass3.messages.slice(recIdx2 + 1),
+  ];
+  const passPdf = core.applyImplicitCacheAssist(pdfMsgs, {
+    type: 'model',
+    chatKey: 't241:ac2',
+    assistConfig: cfg,
+    chatState: pass3.nextChatState,
+    modelCtx: gem,
+    nowMs: 17000,
+  });
+  assert.equal(passPdf.modified, false, 'ac2-pdf marker must be strictly protected on re-entry');
+
+  // Guard 2: tailRelocation OFF -> passthrough without moving
+  const cfgOff = core.normalizeAssistConfig({ ...cfg, modules: { ...cfg.modules, tailRelocation: false } });
+  const passOff = core.applyImplicitCacheAssist(reentryMsgs2, {
+    type: 'model',
+    chatKey: 't241:ac2',
+    assistConfig: cfgOff,
+    chatState: pass1.nextChatState,
+    modelCtx: gem,
+    nowMs: 18000,
+  });
+  assert.equal(passOff.modified, false, 'Must not sync AC2 guide when tailRelocation is OFF');
+
+  // Guard 3: already_assisted WITHOUT existing anchan_assist_tail (e.g. only front lore anchor + trailing prefill)
+  const anchorOnlyMsgs = [
+    { role: 'system', content: 'Base system.' },
+    { role: 'user', memo: 'anchan_assist_static_anchor', content: '[Context Reference]\nStatic rule.' },
+    { role: 'system', content: guideV2 },
+    { role: 'user', memo: 'u1', removable: true, content: 'Hello.' },
+    { role: 'assistant', content: 'Prefill:' },
+  ];
+  const passNoTail = core.applyImplicitCacheAssist(anchorOnlyMsgs, {
+    type: 'model',
+    chatKey: 't241:ac2-notail',
+    assistConfig: cfg,
+    chatState: core.createEmptyChatAssistState(),
+    modelCtx: gem,
+    nowMs: 19000,
+  });
+  assert.equal(passNoTail.modified, true, 'Must create anchan_assist_tail before prefill when absent');
+  const createdTailIdx = passNoTail.messages.findIndex((m) => m.memo === 'anchan_assist_tail');
+  assert.equal(createdTailIdx, passNoTail.messages.length - 2, 'New tail must be placed immediately before trailing assistant prefill');
+  assert.equal(passNoTail.messages[passNoTail.messages.length - 1].content, 'Prefill:');
+});
+
 console.log(`\nALL ${passed} TESTS PASSED!`);
