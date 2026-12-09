@@ -20883,4 +20883,295 @@ test('T241: v0.8.2 already_assisted re-entry replaces stale AC2 narrative guide 
   assert.equal(passNoTail.messages[passNoTail.messages.length - 1].content, 'Prefill:');
 });
 
+// T242: v0.8.3 flattenContentValue sliding cache_control pin zero-contamination & prefix diff accuracy
+test('T242: v0.8.3 removes [cc:ttl] pollution from flattened text while keeping breakpoint metadata, bodyHash distinction, and mutation detection', () => {
+  const flatSingle = core.flattenContentValue([
+    { type: 'text', text: 'Pinned assistant block.', cache_control: { type: 'ephemeral', ttl: '1h' } },
+  ]);
+  assert.equal(flatSingle.text, 'Pinned assistant block.', 'flattenContentValue must not append [cc:ttl] into text');
+  assert.equal(flatSingle.text.includes('[cc:'), false, 'Flattened text must never contain [cc:');
+  assert.equal(flatSingle.hasCachePoint, true, 'hasCachePoint metadata must be preserved');
+  assert.equal(flatSingle.cacheTtl, '1h', 'cacheTtl metadata must be preserved');
+
+  const sysText = 'System prompt stable base '.repeat(40);
+  const mkReq = (pinAt2, pinAt4, extraTurns, mutateA2) =>
+    core.classifyAndExtractRequest(
+      JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        system: [{ type: 'text', text: sysText }],
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Turn 1 user prompt.' }] },
+          {
+            role: 'assistant',
+            content: [
+              {
+                type: 'text',
+                text: mutateA2 ? 'Turn 1 assistant reply!' : 'Turn 1 assistant reply.',
+                ...(pinAt2 ? { cache_control: { type: 'ephemeral' } } : {}),
+              },
+            ],
+          },
+          { role: 'user', content: [{ type: 'text', text: 'Turn 2 user prompt.' }] },
+          {
+            role: 'assistant',
+            content: [
+              {
+                type: 'text',
+                text: 'Turn 2 assistant reply.',
+                ...(pinAt4 ? { cache_control: { type: 'ephemeral', ttl: '1h' } } : {}),
+              },
+            ],
+          },
+          { role: 'user', content: [{ type: 'text', text: 'Turn 3 user prompt.' }] },
+          ...(extraTurns || []),
+        ],
+      }),
+      'https://api.anthropic.com/v1/messages'
+    );
+
+  // Turn 1: cache_control pinned on assistant #2 (ephemeral / 5m)
+  const req1 = mkReq(true, false, [], false);
+  // Turn 2: sliding pin moved from assistant #2 to assistant #4 (ephemeral / 1h), identical prefix text + new turn appended
+  const req2 = mkReq(
+    false,
+    true,
+    [
+      { role: 'assistant', content: [{ type: 'text', text: 'Turn 3 assistant reply.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 4 user prompt.' }] },
+    ],
+    false
+  );
+
+  assert.ok(req1 && req2, 'Both Anthropic multipart requests must parse as LLM requests');
+  assert.equal(req1.segments.some((s) => s.text.includes('[cc:')), false, 'Turn 1 segments must have zero [cc: text pollution');
+  assert.equal(req2.segments.some((s) => s.text.includes('[cc:')), false, 'Turn 2 segments must have zero [cc: text pollution');
+
+  assert.equal(req1.cacheControlCount, 1, 'Turn 1 cacheControlCount must be 1');
+  assert.equal(req1.cacheControlTtl, '5m', 'Turn 1 default ephemeral TTL must be 5m');
+  assert.equal(req1.segments[2].hasCachePoint, true, 'Turn 1 assistant #2 segment must have hasCachePoint=true');
+  assert.equal(req1.segments[4].hasCachePoint, false, 'Turn 1 assistant #4 segment must have hasCachePoint=false');
+
+  assert.equal(req2.cacheControlCount, 1, 'Turn 2 cacheControlCount must be 1');
+  assert.equal(req2.cacheControlTtl, '1h', 'Turn 2 explicit 1h TTL must be preserved');
+  assert.equal(req2.segments[2].hasCachePoint, false, 'Turn 2 assistant #2 segment must have hasCachePoint=false');
+  assert.equal(req2.segments[4].hasCachePoint, true, 'Turn 2 assistant #4 segment must have hasCachePoint=true');
+
+  const diffSliding = core.computePrefixDiff(req1.segments, req2.segments);
+  assert.equal(diffSliding.causeCode, 'append_ok', `Sliding cache_control pin must remain append_ok, got ${diffSliding.causeCode}`);
+  assert.equal(diffSliding.prefixMatchPct, 100, `Sliding pin prefixMatchPct must be 100, got ${diffSliding.prefixMatchPct}`);
+
+  // Request fingerprint (bodyHash) must still distinguish breakpoint presence on identical text
+  const reqPinOff = mkReq(false, false, [], false);
+  assert.notEqual(req1.bodyHash, reqPinOff.bodyHash, 'bodyHash must distinguish cache_control pin presence even without [cc: in text');
+
+  // Negative control: 1-char real mutation in assistant #2 must still trigger prefix_mutated
+  const req2Mutated = mkReq(
+    false,
+    true,
+    [
+      { role: 'assistant', content: [{ type: 'text', text: 'Turn 3 assistant reply.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Turn 4 user prompt.' }] },
+    ],
+    true
+  );
+  const diffMutated = core.computePrefixDiff(req1.segments, req2Mutated.segments);
+  assert.equal(diffMutated.causeCode, 'prefix_mutated', 'Real 1-char text mutation must still be detected as prefix_mutated');
+  assert.ok(diffMutated.prefixMatchPct < 100, 'Mutated prefixMatchPct must be strictly below 100');
+});
+
+// T243: v0.8.3 Dynamic Tail whitelisted category token breakdown (tailBreakdown) with zero privacy leakage
+test('T243: v0.8.3 records privacy-safe descending tailBreakdown in assistHistory, diagnostic report, and AI consult export', () => {
+  const cfg = core.normalizeAssistConfig({
+    enabled: true,
+    scope: 'gemini',
+    ltmStrategy: 'auto',
+    modules: {
+      lorebookAnchor: false,
+      tailRelocation: true,
+      quantizedWindow: false,
+      systemFreeze: false,
+      promoteStaticToSystem: false,
+    },
+  });
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+
+  const canaryLtm = 'SECRET_LTM_CANARY_ALPHA_9182';
+  const canaryLoreName = '비밀로어북명_CANARY_BETA_7741';
+  const canaryLoreBody = 'SECRET_LORE_BODY_CANARY_GAMMA_5523';
+  const canaryAuthor = 'SECRET_AUTHOR_NOTE_CANARY_DELTA_3319';
+  const canaryPost = 'SECRET_POST_INSTR_CANARY_EPSILON_1194';
+
+  const bigLtm = `[Archive Center: narrative guide | a1b2c3d4]\n${canaryLtm} ` + 'L'.repeat(1600);
+  const dynLore = `[World Entry]\n${canaryLoreBody} ` + 'W'.repeat(900);
+  const authorNote = `[Author's Note]\n${canaryAuthor} ` + 'A'.repeat(420);
+  const postNote = `Turn 2 dynamic reminder: ${canaryPost} ` + 'P'.repeat(140);
+
+  const res = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base system instructions for tail breakdown verification.' },
+      { role: 'system', content: bigLtm },
+      { role: 'user', memo: 'u0', removable: true, content: 'Hello there.' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Greetings traveler.' },
+      { role: 'system', content: postNote },
+      { role: 'user', memo: 'u1', removable: true, content: 'Tell me the plan.' },
+      { role: 'system', content: dynLore },
+      { role: 'system', content: authorNote },
+    ],
+    {
+      type: 'model',
+      chatKey: 't243:room',
+      assistConfig: cfg,
+      chatState: core.createEmptyChatAssistState(),
+      modelCtx: gem,
+      nowMs: 5000,
+      chatObj: { note: authorNote },
+      lorebookEntries: [{ key: 'world_entry', comment: canaryLoreName, content: dynLore, alwaysActive: false }],
+    }
+  );
+
+  assert.equal(res.modified, true, 'applyImplicitCacheAssist must relocate multiple dynamic tail items');
+  const tb = res.telemetry.tailBreakdown;
+  assert.ok(typeof tb === 'string' && tb.length > 0, `Expected non-empty tailBreakdown, got: ${tb}`);
+  assert.ok(tb.includes('LTM 본문 ~'), `tailBreakdown must contain LTM 본문: ${tb}`);
+  assert.ok(tb.includes('동적 로어북 ~'), `tailBreakdown must contain 동적 로어북: ${tb}`);
+  assert.ok(tb.includes('작가의 노트 ~'), `tailBreakdown must contain 작가의 노트: ${tb}`);
+  assert.ok(tb.includes('Depth 주입 ~'), `tailBreakdown must contain Depth 주입: ${tb}`);
+
+  // Descending order verification: LTM 본문 > 동적 로어북 > 작가의 노트 > Depth 주입
+  const idxLtm = tb.indexOf('LTM 본문');
+  const idxLore = tb.indexOf('동적 로어북');
+  const idxAuthor = tb.indexOf('작가의 노트');
+  const idxDepth = tb.indexOf('Depth 주입');
+  assert.ok(idxLtm < idxLore && idxLore < idxAuthor && idxAuthor < idxDepth, `tailBreakdown must be descending by tokens: ${tb}`);
+
+  // 5+ category overflow truncation check (+ 외 N종) & zero label leak
+  const overflowTb = core.summarizeDynamicTailBreakdown([
+    { kind: 'memory', label: canaryLoreName, text: 'A'.repeat(2000) },
+    { kind: 'memory_delta', label: canaryLtm, text: 'B'.repeat(1500) },
+    { kind: 'depth', label: canaryLoreName, fromLorebook: true, text: 'C'.repeat(1000) },
+    { kind: 'post_note', label: '작가의 노트', text: 'D'.repeat(600) },
+    { kind: 'post_note', label: canaryPost, text: 'E'.repeat(300) },
+    { kind: 'depth', label: canaryAuthor, text: 'F'.repeat(100) },
+  ]);
+  assert.ok(overflowTb.endsWith('+ 외 2종'), `5+ categories must summarize tail overflow with + 외 2종, got: ${overflowTb}`);
+
+  // Report & Export integration + zero canary leakage
+  const compactHist = [core.compactAssistTelemetryForHistory(res.telemetry)];
+  const guardCfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, ttlMode: 'auto', chibiTone: false };
+  const status = core.evaluateGuardStatus([], guardCfg, 't243:room');
+  const diagReport = core.buildSafeDiagnosticReport([], status, guardCfg, 't243:room', null, { assistHistory: compactHist });
+  const consultExport = core.buildAiConsultExport([], status, guardCfg, 't243:room', null, { assistHistory: compactHist });
+
+  assert.ok(diagReport.includes(`꼬리 내역: ${tb}`), `Diagnostic report must show tailBreakdown: ${diagReport}`);
+  assert.ok(consultExport.includes(`꼬리 내역: ${tb}`), `AI consult export must show tailBreakdown: ${consultExport}`);
+  for (const secret of [canaryLtm, canaryLoreName, canaryLoreBody, canaryAuthor, canaryPost]) {
+    assert.equal(tb.includes(secret), false, `tailBreakdown leaked secret: ${secret}`);
+    assert.equal(overflowTb.includes(secret), false, `overflow tailBreakdown leaked secret: ${secret}`);
+    assert.equal(diagReport.includes(secret), false, `Diagnostic report leaked secret: ${secret}`);
+    assert.equal(consultExport.includes(secret), false, `AI consult export leaked secret: ${secret}`);
+  }
+
+  // Negative control: 0 tail items (and legacy history entry without tailBreakdown) must omit '꼬리 내역'
+  const resNoTail = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Stable system only.' },
+      { role: 'user', memo: 'u0', removable: true, content: 'Hi.' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Hello.' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Next.' },
+    ],
+    {
+      type: 'model',
+      chatKey: 't243:empty',
+      assistConfig: cfg,
+      chatState: core.createEmptyChatAssistState(),
+      modelCtx: gem,
+      nowMs: 6000,
+    }
+  );
+  assert.equal(resNoTail.telemetry.tailBreakdown, '', 'No-tail run must have empty tailBreakdown');
+  const legacyHist = [
+    {
+      ts: 6000,
+      chatKey: 't243:empty',
+      status: 'noop',
+      reason: 'no_mutation_needed',
+      label: '변경 불필요',
+      beforeEstTokens: 100,
+      afterEstTokens: 100,
+      trailingPostEstTokens: 0,
+    },
+    core.compactAssistTelemetryForHistory(resNoTail.telemetry),
+  ];
+  const diagEmpty = core.buildSafeDiagnosticReport([], status, guardCfg, 't243:empty', null, { assistHistory: legacyHist });
+  const consultEmpty = core.buildAiConsultExport([], status, guardCfg, 't243:empty', null, { assistHistory: legacyHist });
+  assert.equal(diagEmpty.includes('꼬리 내역'), false, 'Diagnostic report must omit 꼬리 내역 when tailBreakdown is empty/absent');
+  assert.equal(consultEmpty.includes('꼬리 내역'), false, 'AI consult export must omit 꼬리 내역 when tailBreakdown is empty/absent');
+});
+
+// T244: v0.8.3 Vertex OAuth2 JWT-bearer / OAuth form non-chat classification (auth_token) with zero token leakage
+test('T244: v0.8.3 classifies OAuth2 URL-encoded form requests as ignored_media (auth_token) without leaking assertions while keeping unknown forms unrecognized', () => {
+  const secretJwt = 'SECRET_JWT_CANARY_XYZ';
+  const vertexOAuthBody = `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${secretJwt}`;
+  const refreshBody = 'grant_type=refresh_token&refresh_token=SECRET_REFRESH_CANARY_999&client_id=cid';
+
+  const clsVertex = core.classifyFetchLogEntry(vertexOAuthBody, 'https://oauth2.googleapis.com/token');
+  assert.deepEqual(clsVertex, { kind: 'ignored_media', mediaType: 'auth_token' }, 'Vertex OAuth2 JWT-bearer form must classify as ignored_media auth_token');
+  const clsRefresh = core.classifyFetchLogEntry(refreshBody, 'https://accounts.example.com/oauth/token');
+  assert.deepEqual(clsRefresh, { kind: 'ignored_media', mediaType: 'auth_token' }, 'OAuth2 refresh_token form must classify as ignored_media auth_token');
+
+  const store = core.createSessionStore();
+  core.ingestFetchLogs(
+    store,
+    [
+      {
+        url: 'https://oauth2.googleapis.com/token',
+        status: 200,
+        body: vertexOAuthBody,
+        response: JSON.stringify({ access_token: 'ya29.fake_access_token', expires_in: 3599, token_type: 'Bearer' }),
+      },
+      {
+        url: 'https://accounts.example.com/oauth/token',
+        status: 200,
+        body: refreshBody,
+        response: JSON.stringify({ access_token: 'tok_2', expires_in: 3600, token_type: 'Bearer' }),
+      },
+    ],
+    't244:oauth'
+  );
+  assert.equal(store.diagnostics.unrecognizedCount, 0, 'OAuth2 form requests must not increment unrecognizedCount');
+  assert.equal(store.diagnostics.ignoredMediaCount, 2, 'OAuth2 form requests must be counted under ignoredMediaCount');
+
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70, ttlMode: 'auto', chibiTone: false };
+  const st = core.evaluateGuardStatus(store.history, cfg, 't244:oauth');
+  const diag = core.buildSafeDiagnosticReport(store.history, st, cfg, 't244:oauth', store.diagnostics, { scope: 'main', store });
+  const consult = core.buildAiConsultExport(store.history, st, cfg, 't244:oauth', store.diagnostics, { scope: 'main', store });
+  assert.equal(JSON.stringify(store.diagnostics).includes(secretJwt), false, 'diagnostics must never contain JWT assertion canary');
+  assert.equal(diag.includes(secretJwt), false, 'Diagnostic report must never leak JWT assertion canary');
+  assert.equal(consult.includes(secretJwt), false, 'AI consult export must never leak JWT assertion canary');
+
+  // Negative controls: unknown non-OAuth form and JSON body must remain unrecognized
+  const storeNeg = core.createSessionStore();
+  core.ingestFetchLogs(
+    storeNeg,
+    [
+      {
+        url: 'https://example.com/custom-form',
+        status: 200,
+        body: 'foo=bar&baz=qux',
+        response: 'ok',
+      },
+    ],
+    't244:neg'
+  );
+  assert.equal(storeNeg.diagnostics.unrecognizedCount, 1, 'Unknown non-OAuth form (foo=bar&baz=qux) must remain unrecognized');
+  assert.equal(storeNeg.diagnostics.ignoredMediaCount, 0, 'Unknown non-OAuth form must not be counted as ignoredMedia');
+  assert.ok(
+    storeNeg.diagnostics.unrecognizedSamples.some((s) => s.includes('non-json:form(')),
+    `Unknown form sample must preserve non-json:form shape: ${JSON.stringify(storeNeg.diagnostics.unrecognizedSamples)}`
+  );
+
+  const clsJsonGrant = core.classifyFetchLogEntry(JSON.stringify({ grant_type: 'refresh_token', client_id: 'abc' }), 'https://example.com/json-token');
+  assert.equal(clsJsonGrant.kind, 'unrecognized', 'Plain JSON body with grant_type must keep existing behavior (not match form detector)');
+});
+
 console.log(`\nALL ${passed} TESTS PASSED!`);

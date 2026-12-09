@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.2` | 오프라인 KV 캐시 감시관 + RisuBard·BardWiki 풀 호환(`bardwiki_sources` 분할·대형 위키 앞단 승격·M4 이중 절삭 회피·브리지 로그 필터) + 대형 `pre user` 본체(`#2 user #1`) 상시 CBS·LTM·동결 보호 + AC2 `narrative guide` 재진입 중복 제거·최신 교체 + 정적 앵커 vs 꼬리 중복 출력 봉합 + OpenRouter Responses API 데드존·`system_appended` 진단 + 하이브리드 CBS 로어북 매처(`1C`·`1B`·176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`) + 대형 로어북 앵커 200건 앞단 불변 보호 및 512KB 2단계 저장 + 공식 RisuAI Tauri 밀림 회수·웹/Node 프리픽스 감시 모드 + PocketRisu 2MB 로그 절단 자동 복구 + 선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.3` | 오프라인 KV 캐시 감시관 + 슬라이딩 `cache_control` 핀 diff 오탐 봉합·꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export·OAuth2 폼 로그 비채팅 분류(`v0.8.3`) + RisuBard·BardWiki 풀 호환(`bardwiki_sources` 분할·대형 위키 앞단 승격·M4 이중 절삭 회피·브리지 로그 필터) + 대형 `pre user` 본체(`#2 user #1`) 상시 CBS·LTM·동결 보호 + AC2 `narrative guide` 재진입 중복 제거·최신 교체 + 정적 앵커 vs 꼬리 중복 출력 봉합 + OpenRouter Responses API 데드존·`system_appended` 진단 + 하이브리드 CBS 로어북 매처(`1C`·`1B`·176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`) + 대형 로어북 앵커 200건 앞단 불변 보호 및 512KB 2단계 저장 + 공식 RisuAI Tauri 밀림 회수·웹/Node 프리픽스 감시 모드 + PocketRisu 2MB 로그 절단 자동 복구 + 선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
 
 ---
 
@@ -38,6 +38,10 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
     - **대형 `pre user` 본체(`#2 user #1`) 지원 & Export 보강**: `#1 system`이 짧고 진짜 본체(3만+ 토큰)가 `#2 user #1`에 들어가는 프리셋에서도 상시 동적 CBS 보호(Step 6b)·인라인/미등록 LTM(Step 2B/6.2)·시스템 미세변동 동결(M3)이 작동하도록 공통 Few-shot 안전 가드로 확장하고 Step 6.8 `체크포인트 #1 승격` 거짓 롤백을 차단했습니다. `AI 상담 Export`에도 최근 보정 실행 이력 토큰·꼬리 지표와 병합된 `[Dynamic Tail ~X tok]` 표기(유저 대화 원문 0유출)를 보강했습니다.
     - **정적 앵커 vs 꼬리 중복 & AC2 재진입 가이드 중복 봉합**: 기승격 `post system`이 `anchan_assist_tail`에 이중 출력되던 버그 3지점(1B non-delta 우선 중복 제거·2D→1A 이관·Stage 4 동턴 퇴출 차단)과 `Archive Center 2` 병용 시 `beforeRequest` 재진입(`already_assisted`)에서 `narrative guide`가 구버전+신버전 2개로 중복 출력되던 문제를 최신 1개 꼬리 교체(`records` 인라인 합본 분리 포함)로 완전 봉합했습니다.
     - **진단 정밀도 보강**: OpenRouter Responses API(`openai_responses`) Gemini 4 `2,049` 데드존 진단 추가 및 `#1(system)` 순수 꼬리 적층(`system_appended`) 분리(프라이버시 마스킹·`systemFreeze` 오추천 차단).
+  - **슬라이딩 캐시 핀 오탐 봉합 · 꼬리 내역 진단 · OAuth2 폼 정리 (`v0.8.3`)**:
+    - **`[cc:5m]` diff 오탐 근본 수정**: `flattenContentValue`가 평탄화 텍스트 끝에 붙이던 `[cc:${cc.ttl}]` 접미사를 제거해 Anthropic·OpenRouter 등 슬라이딩 `cache_control` 핀이 턴마다 이동할 때 `assistant #N 앞부분 변동`으로 오탐되던 문제를 해결했습니다(`hasCachePoint`·`cacheControlCount`·`cacheControlTtl`·`BP` 배지 및 핑거프린트 핀 구분은 그대로 유지).
+    - **꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export**: 보정 실행 이력(`진단서 복사`·`AI 상담 Export`)에 `꼬리 내역` 상위 4개 안전 고정 카테고리(`LTM 본문`, `LTM 델타`, `동적 로어북`, `Depth 주입`, `후위 지시` 등, 원문·로어북명 0유출)를 토큰 내림차순으로 출력해 대형 꼬리 데드존 초과 주범을 즉시 특정할 수 있습니다.
+    - **OAuth2 인증 폼 노이즈 정리**: Vertex OAuth2 토큰 발급 등 표준 `grant_type=` URL-encoded form 요청을 `미인식(non-json:form)` 대신 `비채팅 제외`로 자동 분류합니다.
 - **선택 기능(기본 OFF) Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
   - 동적 로어북 턴-앵커 승격(M1), Depth·장기기억 꼬리 재배치 및 대형 LTM 스마트 프리픽스+델타 분할(M2), 시스템 선두 미세변동 동결(M3, 실험), 올인원 청크 단위 슬라이딩 윈도우(M4 · `15~30%` · 자동 감지 및 수동 상한 `8,000~2,000,000 tok` · `assistant` 고아 정렬 · `cachePoint` 승계 · LTM 요약 컷 이중 절삭 자동 회피).
   - M1/M2 정적 꼬리·Depth 카드 1회 앞단 고정 앵커링으로 Gemini 4 `2,049` 토큰 데드존 자동 억제.
@@ -65,7 +69,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`241/241 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`244/244 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs

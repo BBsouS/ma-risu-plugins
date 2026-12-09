@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.8.2
+//@version 0.8.3
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.2
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.3
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.8.2';
+  const PLUGIN_VERSION = '0.8.3';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
@@ -865,43 +865,42 @@
             hasCachePoint = true;
             cacheTtl = cc.ttl || cacheTtl;
           }
-          const cpSuffix = cc.has ? `[cc:${cc.ttl}]` : '';
           // Gemini thought 파트를 일반 text 분기보다 먼저 처리 (dead branch 해결)
           if (item.thought === true) {
             const sig = item.thoughtSignature ? `:sig=${fnv1aHex(String(item.thoughtSignature))}` : '';
-            parts.push(`[thought${sig}:${String(item.text || '')}]${cpSuffix}`);
+            parts.push(`[thought${sig}:${String(item.text || '')}]`);
           } else if (typeof item.text === 'string') {
             const sig = item.thoughtSignature ? `[sig:${fnv1aHex(String(item.thoughtSignature))}]` : '';
-            parts.push(`${item.text}${sig}${cpSuffix}`);
+            parts.push(`${item.text}${sig}`);
           } else if (typeof item.content === 'string') {
-            parts.push(`${item.content}${cpSuffix}`);
+            parts.push(item.content);
           } else if (Array.isArray(item.content)) {
             const sub = flattenContentValue(item.content);
             if (sub.hasCachePoint) {
               hasCachePoint = true;
               cacheTtl = sub.cacheTtl || cacheTtl;
             }
-            parts.push(`${sub.text}${cpSuffix}`);
+            parts.push(sub.text);
           } else if (item.inlineData || item.inline_data) {
             const idata = item.inlineData || item.inline_data;
             const mime = idata.mimeType || idata.mime_type || 'bin';
             const dataStr = typeof idata.data === 'string' ? idata.data : '';
-            parts.push(`[inlineData:${mime}:${sampleInlinePayloadHash(dataStr, mime)}]${cpSuffix}`);
+            parts.push(`[inlineData:${mime}:${sampleInlinePayloadHash(dataStr, mime)}]`);
           } else if (item.type === 'image_url' && item.image_url) {
             const u = typeof item.image_url === 'string' ? item.image_url : String(item.image_url.url || '');
-            parts.push(`[image_url:${sampleInlinePayloadHash(u, 'image_url')}]${cpSuffix}`);
+            parts.push(`[image_url:${sampleInlinePayloadHash(u, 'image_url')}]`);
           } else if ((item.type === 'image' || item.type === 'document') && item.source) {
             const media = item.source.media_type || 'bin';
             const d = String(item.source.data || item.source.url || '');
-            parts.push(`[${item.type}:${media}:${sampleInlinePayloadHash(d, media)}]${cpSuffix}`);
+            parts.push(`[${item.type}:${media}:${sampleInlinePayloadHash(d, media)}]`);
           } else if (item.functionCall || item.function_call) {
-            parts.push(`[tool_call:${JSON.stringify(item.functionCall || item.function_call)}]${cpSuffix}`);
+            parts.push(`[tool_call:${JSON.stringify(item.functionCall || item.function_call)}]`);
           } else if (item.functionResponse || item.function_response) {
-            parts.push(`[tool_res:${JSON.stringify(item.functionResponse || item.function_response)}]${cpSuffix}`);
+            parts.push(`[tool_res:${JSON.stringify(item.functionResponse || item.function_response)}]`);
           } else if (item.type === 'tool_use' || item.type === 'tool_result') {
-            parts.push(`[${item.type}:${JSON.stringify(item)}]${cpSuffix}`);
+            parts.push(`[${item.type}:${JSON.stringify(item)}]`);
           } else {
-            parts.push(`${JSON.stringify(item)}${cpSuffix}`);
+            parts.push(JSON.stringify(item));
           }
         }
       }
@@ -1752,6 +1751,41 @@
     };
   }
 
+  function isOAuth2TokenFormBody(rawBody) {
+    if (typeof rawBody !== 'string') return false;
+    const trimmed = rawBody.trim();
+    if (!trimmed || trimmed.length < 12 || /\s/.test(trimmed) || !trimmed.includes('=')) return false;
+    const pairs = trimmed.split('&');
+    let hasOAuthGrantType = false;
+    for (let i = 0; i < pairs.length; i++) {
+      const part = pairs[i];
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) return false;
+      const rawKey = part.slice(0, eqIdx);
+      const rawVal = part.slice(eqIdx + 1);
+      if (!/^[A-Za-z0-9_.\-\[\]%]+$/.test(rawKey)) return false;
+      if (rawKey.toLowerCase() === 'grant_type') {
+        let decodedVal = rawVal;
+        try {
+          decodedVal = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+        } catch {
+          decodedVal = rawVal;
+        }
+        const normVal = decodedVal.trim().toLowerCase();
+        if (
+          normVal === 'refresh_token' ||
+          normVal === 'client_credentials' ||
+          normVal === 'authorization_code' ||
+          normVal === 'password' ||
+          /^urn:ietf:params:oauth:grant-type:[a-z0-9._-]+$/.test(normVal)
+        ) {
+          hasOAuthGrantType = true;
+        }
+      }
+    }
+    return hasOAuthGrantType;
+  }
+
   function classifyFetchLogEntry(rawBody, url, ignoredModels, laneOverrides) {
     const urlStr = String(url || '');
     let bodyTruncated = null;
@@ -1785,6 +1819,9 @@
       return { kind: 'ignored_media', mediaType };
     }
     if (!body) {
+      if (!parsed0 && isOAuth2TokenFormBody(rawBody)) {
+        return { kind: 'ignored_media', mediaType: 'auth_token' };
+      }
       return { kind: 'unrecognized' };
     }
 
@@ -13040,7 +13077,7 @@
             if (deferLoreToModule1) {
               continue;
             }
-            dynamicTailItems.push({ kind: 'depth', label: matchedDynLore.label || 'Depth 0 로어북', text: body });
+            dynamicTailItems.push({ kind: 'depth', label: matchedDynLore.label || 'Depth 0 로어북', text: body, fromLorebook: true });
             propagateCachePointBackward(struct, it);
             it.removed = true;
             relocatedCount++;
@@ -14329,6 +14366,7 @@
           kind: 'depth',
           label: ex.label || '변동 로어북',
           text: ex.text,
+          fromLorebook: true,
         });
       }
       volatileTailCount++;
@@ -14376,6 +14414,7 @@
             kind: 'depth',
             label: ex.label || '초과 로어북',
             text: ex.text,
+            fromLorebook: true,
           });
         }
         volatileTailCount++;
@@ -15679,6 +15718,69 @@
     };
   }
 
+  function classifyDynamicTailItemCategory(item) {
+    if (!item || typeof item !== 'object') return '기타';
+    const kind = String(item.kind || '');
+    const lbl = typeof item.label === 'string' ? item.label.trim() : '';
+    if (kind === 'memory_delta') return 'LTM 델타';
+    if (kind === 'memory') return 'LTM 본문';
+    if (kind === 'lore_delta') return '로어북 델타';
+    if (kind === 'system_delta') return '시스템 델타';
+    if (kind === 'post_note') {
+      return /^작가의 노트(?:\s*\(Depth\))?$/.test(lbl) ? '작가의 노트' : '후위 지시';
+    }
+    if (kind === 'depth') {
+      if (/^작가의 노트(?:\s*\(Depth\))?$/.test(lbl)) return '작가의 노트';
+      if (
+        item.fromAlwaysLore ||
+        item.fromLorebook ||
+        item.anchorSource === '2c_split_lore' ||
+        /^(?:Depth 0 로어북|변동 로어북|초과 로어북|대형 Split-Chat 로어북)$/.test(lbl)
+      ) {
+        return '동적 로어북';
+      }
+      return 'Depth 주입';
+    }
+    return '기타';
+  }
+
+  function summarizeDynamicTailBreakdown(tailItems) {
+    if (!Array.isArray(tailItems) || tailItems.length === 0) return '';
+    const totals = new Map();
+    for (const item of tailItems) {
+      if (!item || typeof item !== 'object') continue;
+      let tok = 0;
+      if (item.kind === 'lore_delta' && Array.isArray(item.changes) && item.changes.length > 0) {
+        const lines = formatLoreDeltaLines(item.label, item.changes);
+        if (lines.length === 0) continue;
+        tok = estimateTokens(lines.join('\n'));
+      } else if (item.kind === 'system_delta' && Array.isArray(item.changes) && item.changes.length > 0) {
+        const lines = [];
+        for (const ch of item.changes) {
+          if (ch.type === 'replace') lines.push(`- Old: ${ch.oldText}  →  New: ${ch.newText}`);
+          else if (ch.type === 'add') lines.push(`+ Added: ${ch.newText}`);
+          else if (ch.type === 'remove') lines.push(`- Removed (no longer active): ${ch.oldText}`);
+        }
+        if (lines.length === 0) continue;
+        tok = estimateTokens(lines.join('\n'));
+      } else if (typeof item.text === 'string' && item.text.trim()) {
+        tok = estimateTokens(item.text.trim());
+      } else {
+        continue;
+      }
+      if (tok <= 0) tok = 1;
+      const cat = classifyDynamicTailItemCategory(item);
+      totals.set(cat, (totals.get(cat) || 0) + tok);
+    }
+    if (totals.size === 0) return '';
+    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const top = sorted.slice(0, 4).map(([cat, tok]) => `${cat} ~${formatNumber(tok)}`);
+    if (sorted.length > 4) {
+      top.push(`외 ${sorted.length - 4}종`);
+    }
+    return top.join(' + ');
+  }
+
   function stripAnchanTailAc2GuideSection(tailContent) {
     const raw = String(tailContent || '').replace(/\r\n?/g, '\n');
     const lines = raw.split('\n');
@@ -16098,6 +16200,7 @@
       staticAnchorDedupedCount: 0,
       staticAnchorPlacement: '',
       trailingPostEstTokens: 0,
+      tailBreakdown: '',
       systemPromotedCount: 0,
       systemPromotedTokens: 0,
       systemPromotionStatus: '',
@@ -16700,6 +16803,7 @@
           staticAnchorDedupedCount: staticRes.dedupedCount,
           staticAnchorPlacement,
           trailingPostEstTokens: finalTrailingPostEstTokens,
+          tailBreakdown: tailMsg ? summarizeDynamicTailBreakdown(dynamicTailItems) : '',
           systemPromotedCount: sysPromoRes.promotedCount,
           systemPromotedTokens: sysPromoRes.promotedEstTokens,
           systemPromotionStatus: sysPromoRes.status,
@@ -16788,6 +16892,7 @@
       staticAnchorDedupedCount: Number(tel.staticAnchorDedupedCount) || 0,
       staticAnchorPlacement: String(tel.staticAnchorPlacement || ''),
       trailingPostEstTokens: Number.isFinite(Number(tel.trailingPostEstTokens)) ? Number(tel.trailingPostEstTokens) : 0,
+      tailBreakdown: tel.tailBreakdown ? safeSlice(redactSensitiveText(String(tel.tailBreakdown)), 160) : '',
       systemPromotedCount: Number(tel.systemPromotedCount) || 0,
       systemPromotedTokens: Number(tel.systemPromotedTokens) || 0,
       systemPromotionStatus: String(tel.systemPromotionStatus || ''),
@@ -16838,11 +16943,18 @@
         tokPieces.push(`꼬리 ~${formatNumber(tailTok)} tok`);
       }
       const tokPart = tokPieces.length > 0 ? ` · ${tokPieces.join(', ')}` : '';
+      const tailBreakdownStr =
+        typeof e.tailBreakdown === 'string' && e.tailBreakdown.trim()
+          ? safeSlice(redactSensitiveText(e.tailBreakdown.trim()), 160)
+          : '';
+      const tailBreakdownPart = tailBreakdownStr ? ` · 꼬리 내역: ${tailBreakdownStr}` : '';
       const errPart = e.error ? ` · 오류=${redactSensitiveText(safeSlice(e.error, 80))}` : '';
       const diagPart = e.modelDiag
         ? ` | 판별=${e.modelDiag.source || 'none'}:${safeSlice(redactSensitiveText(e.modelDiag.model || '-'), 32)}/${e.modelDiag.format || 'unknown'}`
         : '';
-      out.push(`- \`${timeStr}\` | ${statusPart}${scopeTag} | ${labelPart}${placePart}${tokPart}${errPart}${diagPart}`);
+      out.push(
+        `- \`${timeStr}\` | ${statusPart}${scopeTag} | ${labelPart}${placePart}${tokPart}${tailBreakdownPart}${errPart}${diagPart}`
+      );
     }
     return out;
   }
@@ -17055,6 +17167,11 @@
     isAnchorableStaticBlock,
     isQualifyingStaticPreUserItem,
     applyStaticAnchorGovernance,
+    // v0.8.3 슬라이딩 cache_control · 꼬리 내역 요약 · OAuth2 form 비채팅 분류 Pure API
+    flattenContentValue,
+    classifyDynamicTailItemCategory,
+    summarizeDynamicTailBreakdown,
+    isOAuth2TokenFormBody,
   };
   CoreAPI.__TEST_EXPORTS__ = CoreAPI;
   if (typeof module !== 'undefined' && module.exports) {
