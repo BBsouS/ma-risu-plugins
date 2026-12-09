@@ -1,21 +1,31 @@
-MIT License
+All Rights Reserved — Non-Commercial & Community-Only License (Arca.live AI Chat Channel)
 
-Copyright (c) 2026 BBsouS
+Copyright (c) 2026 BBsouS. All Rights Reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+[한국어 이용 약관]
+본 소프트웨어 및 관련 파일(이하 "본 소프트웨어")의 모든 저작권은 저작권자(BBsouS)에게 유보되어 있습니다.
+본 약관은 본 커밋 시점 및 이후 배포되는 코드·수정본·문서에 적용됩니다.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. 허용 범위
+   - 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 목적의 사용 및 개인 용도의 수정·커스텀만 허용합니다.
+   - 아카라이브 AI 채팅 채널 내부에서 본 원문 링크 및 저작권·금지 고지를 유지한 비상업적 공유·피드백을 허용합니다.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. 엄격 금지 사항 (저작권자의 사전 서면 동의 없는 일체의 행위 금지)
+   - 아카라이브 AI 채팅 채널 외의 외부 커뮤니티·사이트·플랫폼에서의 무단 사용, 무단 전재, 무단 재배포를 절대 금합니다.
+   - 직·간접적인 상업적 이용(유료 판매, 유료 구독·후원 번들, 상용 앱·웹서비스·유료 프록시/호스팅 서비스에의 편입, 영리 목적의 2차 배포 및 광고 수익화 포함)을 절대 금합니다.
+   - 저작권 표시 및 본 금지 고지를 삭제·변조하거나, 수정·파생물을 폐쇄형·상업용으로 재배포하는 행위를 절대 금합니다.
+
+3. 면책
+   - 본 소프트웨어는 "있는 그대로(AS IS)" 제공되며, 사용으로 인해 발생하는 직·간접적 손해에 대해 저작권자는 법적 책임을 지지 않습니다.
+
+---
+
+[English Summary]
+Copyright (c) 2026 BBsouS. All Rights Reserved.
+Effective from this commit and all subsequent versions/modifications:
+- Permitted: Strictly personal, non-commercial use and personal modification exclusively for members of the Arca.live AI Chat Channel (https://arca.live/b/characterai).
+- Strictly Prohibited without prior written permission from the copyright holder:
+  1. Any use, mirroring, or redistribution outside the Arca.live AI Chat Channel.
+  2. Any commercial use whatsoever (including paid sale, paid bundles/subscriptions, commercial apps/SaaS/proxy integration, or monetized redistribution).
+  3. Removal or alteration of this copyright and restriction notice.
+- Provided "AS IS", without warranty of any kind.

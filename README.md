@@ -70,3 +70,12 @@ Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs
 ```
+
+---
+
+## 라이선스 및 이용 약관 (`All Rights Reserved`)
+
+Copyright (c) 2026 BBsouS. All Rights Reserved. (상세 전문: [`LICENSE`](./LICENSE))
+
+- **허용 범위**: 아카라이브 AI 채팅 채널(`https://arca.live/b/characterai`) 이용자의 **개인적·비상업적 사용 및 개인 수정**만 허용합니다.
+- **절대 금지**: 저작권자의 사전 서면 동의 없는 **AI 채팅 채널 외 사용·외부 무단 재배포** 및 **일체의 상업적 이용**(유료 판매·유료 구독 번들·상용 서비스/프록시 편입 등)을 절대 금합니다. 본 약관은 라이선스 전환 커밋 시점 및 이후 코드부터 적용됩니다.

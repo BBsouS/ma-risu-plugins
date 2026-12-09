@@ -17,6 +17,10 @@
 /**
  * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.8.2
  *
+ * Copyright (c) 2026 BBsouS. All Rights Reserved.
+ * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
+ * 아카라이브 AI 채팅 채널 외 사용·외부 무단 재배포 및 일체의 상업적 이용(유료 판매·유료 서비스 편입 포함)을 절대 금합니다.
+ *
  * - RisuAI Plugin API v3.0 전용 단일 파일 플러그인
  * - 외부 네트워크 통신 0회 (fetch / nativeFetch / risuFetch 일절 미사용, 100% 로컬 오프라인 분석)
  * - 최소 권한 설계:
