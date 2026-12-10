@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.8.3` | 오프라인 KV 캐시 감시관 + 슬라이딩 `cache_control` 핀 diff 오탐 봉합·꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export·OAuth2 폼 로그 비채팅 분류(`v0.8.3`) + RisuBard·BardWiki 풀 호환(`bardwiki_sources` 분할·대형 위키 앞단 승격·M4 이중 절삭 회피·브리지 로그 필터) + 대형 `pre user` 본체(`#2 user #1`) 상시 CBS·LTM·동결 보호 + AC2 `narrative guide` 재진입 중복 제거·최신 교체 + 정적 앵커 vs 꼬리 중복 출력 봉합 + OpenRouter Responses API 데드존·`system_appended` 진단 + 하이브리드 CBS 로어북 매처(`1C`·`1B`·176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호(`TAIL_STRIPPED`/`DELTA_FROZEN`) + 대형 로어북 앵커 200건 앞단 불변 보호 및 512KB 2단계 저장 + 공식 RisuAI Tauri 밀림 회수·웹/Node 프리픽스 감시 모드 + PocketRisu 2MB 로그 절단 자동 복구 + 선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.9.0` | 오프라인 KV 캐시 감시관 + 대시보드 `[내 AI로 바로 분석]`(본인 RisuAI `runLLMModel` 1회 수동 진단·추론 접기·자기 오염 0% 격리) · 코어 안정성 4종(유령 `turn` 앵커 퇴출·Keep-Front 교정·Warm 2턴 안정성 게이트·절삭 탈락 0턴 재앵커링) · RisuBard 마크다운(`##`/`###`) BardWiki 복구 및 1회성 턴 지시 차단 · 암시적 캐시 경과 시간 전환(헛알람 0건) · 외부 원인 직설 처방 배너 3종 · 문자/토큰 단위 병기 · OpenRouter `usage.cost` 실청구 반영(`v0.9.0`) + 슬라이딩 `cache_control` 핀 diff 오탐 봉합·꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export·OAuth2 폼 로그 비채팅 분류(`v0.8.3`) + RisuBard·BardWiki 풀 호환 + 대형 `pre user` 본체(`#2 user #1`) 보호 + 하이브리드 CBS 로어북 매처(`1C`·`1B`·176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호 + 선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
 
 ---
 
@@ -42,6 +42,10 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
     - **`[cc:5m]` diff 오탐 근본 수정**: `flattenContentValue`가 평탄화 텍스트 끝에 붙이던 `[cc:${cc.ttl}]` 접미사를 제거해 Anthropic·OpenRouter 등 슬라이딩 `cache_control` 핀이 턴마다 이동할 때 `assistant #N 앞부분 변동`으로 오탐되던 문제를 해결했습니다(`hasCachePoint`·`cacheControlCount`·`cacheControlTtl`·`BP` 배지 및 핑거프린트 핀 구분은 그대로 유지).
     - **꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export**: 보정 실행 이력(`진단서 복사`·`AI 상담 Export`)에 `꼬리 내역` 상위 4개 안전 고정 카테고리(`LTM 본문`, `LTM 델타`, `동적 로어북`, `Depth 주입`, `후위 지시` 등, 원문·로어북명 0유출)를 토큰 내림차순으로 출력해 대형 꼬리 데드존 초과 주범을 즉시 특정할 수 있습니다.
     - **OAuth2 인증 폼 노이즈 정리**: Vertex OAuth2 토큰 발급 등 표준 `grant_type=` URL-encoded form 요청을 `미인식(non-json:form)` 대신 `비채팅 제외`로 자동 분류합니다.
+  - **`[내 AI로 바로 분석]` · 코어 앵커 안정성 · RisuBard 마크다운 복구 · 암시적 캐시 경과 시간 전환 (`v0.9.0`)**:
+    - **대시보드 `[내 AI로 바로 분석]`**: 별도 API 키 입력·저장이나 추가 권한 팝업 없이, 버튼 클릭 시 본인 RisuAI의 `보조 모델` 또는 `메인 모델`(`Risuai.runLLMModel`)로 1회 수동 진단 분석을 실행합니다. 전송 시 대화 본문·키·플러그인 스니펫을 강제 제외하며, 추론 모델 사고 과정 접기/펼치기와 `[ANCHAN_SELF_DIAG_V1]` 자기 오염 0% 격리를 기본 적용합니다(자동 호출 0회, 미지원 환경은 기존 `[클립보드 복사]` 폴백).
+    - **코어 캐시 보정 안정성 및 RisuBard v1.0.2 실전 복구**: 사라진 단발 `turn` 앵커 2턴 유령 퇴출, `staticAnchorLedger` Keep-Front 보존, Warm 세션 신규 `turn` 앵커 2턴 안정성 게이트(32개 후보 기아 방지 포함), M4 절삭 탈락 `turn` 앵커 0턴 지연 재앵커링(`pre` 불변)을 적용했습니다. 또한 실전 RisuBard v1.0.2의 `##`/`###` 마크다운 소제목·`[Story time:]`·`[Change ledger:]`·`[[위키링크]]` 포함 대형 BardWiki가 중간 절단되던 버그를 해결하고, `(this reply only)` · `(this turn only)` · 소형 `message #N` 1회성 턴 지시의 정적 앵커 1차 오염을 차단했습니다.
+    - **암시적 캐시 경과 시간 전환 · 외부 원인 직설 처방 배너 3종 · 단위 병기 · OpenRouter 실청구**: 변동이 심한 Gemini·기본 OpenAI 암시적 캐시의 5분 추정 카운트다운과 헛알람을 제거하고 100% 사실인 경과 시간(`경과 Xm Ys`)만 표시합니다(Anthropic `5m`/`1h`·OpenAI Explicit `1h`/`24h`·수동 `5m`/`1h` 타이머는 유지). 호스트 앞단 슬라이딩·후행 플러그인 순서 드리프트 고착·보정 후 꼬리 `2,049 tok` 초과 주범을 짚어 주는 직설 처방 배너 3종, `프리픽스 X% (문자) · ~Z% (토큰)` vs `실측 Y% (토큰)` 단위 병기, OpenRouter `usage.cost` 실청구 금액(`실청구`) 반영까지 함께 적용했습니다.
 - **선택 기능(기본 OFF) Gemini 암시적 캐싱 보조 (`beforeRequest`)**:
   - 동적 로어북 턴-앵커 승격(M1), Depth·장기기억 꼬리 재배치 및 대형 LTM 스마트 프리픽스+델타 분할(M2), 시스템 선두 미세변동 동결(M3, 실험), 올인원 청크 단위 슬라이딩 윈도우(M4 · `15~30%` · 자동 감지 및 수동 상한 `8,000~2,000,000 tok` · `assistant` 고아 정렬 · `cachePoint` 승계 · LTM 요약 컷 이중 절삭 자동 회피).
   - M1/M2 정적 꼬리·Depth 카드 1회 앞단 고정 앵커링으로 Gemini 4 `2,049` 토큰 데드존 자동 억제.
@@ -55,7 +59,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ### 사용 전 참고할 환경 조건 및 트레이드오프
 
-- **프롬프트 캐싱 공통 전제 조건**: 단일 API 키·단일 프로젝트 기준, Gemini 4 암시적 캐시는 약 3~5분 TTL 내에 이어서 전송해야 유지되며, `2,049` 토큰 데드존 구조상 `15,000 tok` 이상 중장문 구간에서 80~96%대 절감 효과가 나타납니다.
+- **프롬프트 캐싱 공통 전제 조건**: 단일 API 키·단일 프로젝트 기준, Gemini 4 암시적 캐시 유지 시간은 서버 부하·라우팅에 따라 변동되며, `2,049` 토큰 데드존 구조상 `15,000 tok` 이상 중장문 구간에서 80~96%대 절감 효과가 나타납니다.
 - **GitHub Copilot 경유 · 우회 프록시 주의**: GitHub Copilot을 통해 Gemini를 서빙받는 환경은 번역 계층·샤딩 구조 때문에 암시적 캐시 적중이 보장되지 않습니다. 또한 래퍼·스트리밍 응답에서 `cached_tokens` 필드가 생략되거나 `0`으로 반환되는 경우가 많아, 실제 첫 토큰 응답 속도(TTFT)가 빨라졌더라도 안쨩 대시보드에는 `0%`로 표기될 수 있습니다. 구독 과금 구조상 토큰 비용 절감보다는 TTFT·TPM 완화 목적에 가깝습니다.
 - **멀티키 라운드로빈 프록시 및 서버 변동성**: 여러 API 키·프로젝트를 턴마다 순환하는 프록시는 캐시가 계정·프로젝트 단위로 격리되어 적중이 어렵습니다. Vertex AI `global` 엔드포인트에서도 간헐적 샤드 분산으로 단발 `0%`가 발생할 수 있습니다.
 - **타 프로바이더·프록시 자동 캐싱 기능 중복 OFF**: 사용 중인 다른 프로바이더나 프록시 플러그인에 내장된 '자동 캐싱 보조' 기능이 켜져 있으면 프롬프트가 이중 재배치되어 오히려 캐시가 깨질 수 있으므로 한쪽만 활성화하세요.
@@ -69,7 +73,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`244/244 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`253/253 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs
