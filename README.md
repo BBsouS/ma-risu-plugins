@@ -6,7 +6,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 | 파일 | 이름 | 버전 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.9.0` | 오프라인 KV 캐시 감시관 + 대시보드 `[내 AI로 바로 분석]`(본인 RisuAI `runLLMModel` 1회 수동 진단·추론 접기·자기 오염 0% 격리) · 코어 안정성 4종(유령 `turn` 앵커 퇴출·Keep-Front 교정·Warm 2턴 안정성 게이트·절삭 탈락 0턴 재앵커링) · RisuBard 마크다운(`##`/`###`) BardWiki 복구 및 1회성 턴 지시 차단 · 암시적 캐시 경과 시간 전환(헛알람 0건) · 외부 원인 직설 처방 배너 3종 · 문자/토큰 단위 병기 · OpenRouter `usage.cost` 실청구 반영(`v0.9.0`) + 슬라이딩 `cache_control` 핀 diff 오탐 봉합·꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export·OAuth2 폼 로그 비채팅 분류(`v0.8.3`) + RisuBard·BardWiki 풀 호환 + 대형 `pre user` 본체(`#2 user #1`) 보호 + 하이브리드 CBS 로어북 매처(`1C`·`1B`·176개 태그 정규화) + 데드존 인식 상시 동적 CBS 2-트랙 보호 + 선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
+| `anchan-cache-guard.js` | 캐시 감시관 안쨩 (An-chan Cache Guard) | `v0.9.5` | 오프라인 KV 캐시 감시관 + `[내 AI로 바로 분석]` 300초 무응답 타임아웃·스트림 청크 리셋·안전 마크다운 렌더링·호스트 앞단 system 격리 + 대형 봇 저상한 캡 일괄 상향(`baselinePreChatHashes` 256·`frozenSystemBlocks`/`postChatSystemHashes`/`preSysSlotTracker` 128·`prevChatIds` 80 시간순 정렬) + `looksFullReset` 중앙 초기화·`pre` 기준선 보호·다문단 BardWiki 보강·대시보드 구조 정리(`v0.9.5`) + `[내 AI로 바로 분석]` 수동 1회 진단·RisuBard 마크다운(`##`/`###`) 복구·암시적 캐시 경과 시간 전환·외부 원인 직설 처방 배너 3종·문자/토큰 병기·OpenRouter 실청구(`v0.9.0`) + 슬라이딩 `cache_control` 핀 diff 오탐 봉합·꼬리 내역 Export·OAuth2 폼 정리(`v0.8.3`) + RisuBard·BardWiki 풀 호환·대형 `pre user` 보호·하이브리드 CBS 로어북 매처·상시 동적 CBS 2-트랙 보호·선택 기능 Gemini 암시적 캐싱 보정 및 프라이버시 전 경로 마스킹 |
 
 ---
 
@@ -42,6 +42,10 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
     - **`[cc:5m]` diff 오탐 근본 수정**: `flattenContentValue`가 평탄화 텍스트 끝에 붙이던 `[cc:${cc.ttl}]` 접미사를 제거해 Anthropic·OpenRouter 등 슬라이딩 `cache_control` 핀이 턴마다 이동할 때 `assistant #N 앞부분 변동`으로 오탐되던 문제를 해결했습니다(`hasCachePoint`·`cacheControlCount`·`cacheControlTtl`·`BP` 배지 및 핑거프린트 핀 구분은 그대로 유지).
     - **꼬리(`Dynamic Tail`) 카테고리별 토큰 내역 Export**: 보정 실행 이력(`진단서 복사`·`AI 상담 Export`)에 `꼬리 내역` 상위 4개 안전 고정 카테고리(`LTM 본문`, `LTM 델타`, `동적 로어북`, `Depth 주입`, `후위 지시` 등, 원문·로어북명 0유출)를 토큰 내림차순으로 출력해 대형 꼬리 데드존 초과 주범을 즉시 특정할 수 있습니다.
     - **OAuth2 인증 폼 노이즈 정리**: Vertex OAuth2 토큰 발급 등 표준 `grant_type=` URL-encoded form 요청을 `미인식(non-json:form)` 대신 `비채팅 제외`로 자동 분류합니다.
+  - **전수 감사 대규모 안정화 · `[내 AI로 바로 분석]` 타임아웃/마크다운 개선 · 대형 봇 상한 상향 (`v0.9.5`)**:
+    - **`[내 AI로 바로 분석]` 300초 무응답 타임아웃 & 안전 마크다운 렌더링**: Carbon 등 고추론 모델이 120초 고정 컷에 걸려 끊기던 문제를 해결해 **무응답(Idle) 300초 타임아웃**(스트리밍 청크 수신 시 자동 리셋, 절대 상한 900초)으로 전환하고, 취소 시 대기 중 요청·스트림을 즉시 정리하도록 보강했습니다. 분석 결과 박스에 날것 마크다운(`**`·`*`·`` ` ``)이 그대로 보이던 현상을 `escapeHtml()` 선적용 + 선형 `O(N)` 안전 인라인 포맷(굵게·인라인 코드 칩·코드 블록·다크/라이트 대응, XSS 0%)으로 정리했으며, 호스트가 앞에 자체 `system` 메시지를 덧붙여도 `[ANCHAN_SELF_DIAG_V1]` 비채팅 격리가 유지됩니다.
+    - **대형 봇 숨은 저상한 캡 일괄 상향 & `looksFullReset`·`pre` 보호**: 상시 로어북·지침 블록이 33개 이상인 봇에서 2턴째 앞단 캐시가 깨지던 `baselinePreChatHashes` 32개 상한 버그를 `256` + 2중 절단 가드로 봉인하고, 전수 감사에서 확인된 숨은 저상한 캡(`frozenSystemBlocks` 8→128, `postChatSystemHashes` 16→128, `preSysSlotTracker` 16→128, `systemPromotionState` 8→64, `volatileLoreKeys` 32→128, `prevChatIds` 40→80 시간순 정렬)을 일괄 상향했습니다. 또한 `looksFullReset` 중앙 일괄 초기화(호스트/LTM 1메시지 프론트컷 오발화 방어 포함), 정적 앵커 40개 상한 퇴출 시 `pre` 기준선 보호, 배너 3 연속 2턴 엄격 판정, 다문단·헤딩-빈줄-본문 BardWiki 인식 보강(꼬리 일반 산문 과흡수 차단), M4 활성 핀 유지 중 배너 1 오발화 방지까지 함께 적용했습니다.
+    - **대시보드 내부 구조 정리 & UI 정돈**: 거대한 대시보드 렌더러를 섹션 빌더 4개와 이벤트 바인더 4개로 행위 동치 분해하고, UI 잔존 영문 `(Opt-in)` 제거·다크모드 보조 텍스트 대비 개선·카드 압축 방지(`flex-shrink: 0`)를 반영했습니다.
   - **`[내 AI로 바로 분석]` · 코어 앵커 안정성 · RisuBard 마크다운 복구 · 암시적 캐시 경과 시간 전환 (`v0.9.0`)**:
     - **대시보드 `[내 AI로 바로 분석]`**: 별도 API 키 입력·저장이나 추가 권한 팝업 없이, 버튼 클릭 시 본인 RisuAI의 `보조 모델` 또는 `메인 모델`(`Risuai.runLLMModel`)로 1회 수동 진단 분석을 실행합니다. 전송 시 대화 본문·키·플러그인 스니펫을 강제 제외하며, 추론 모델 사고 과정 접기/펼치기와 `[ANCHAN_SELF_DIAG_V1]` 자기 오염 0% 격리를 기본 적용합니다(자동 호출 0회, 미지원 환경은 기존 `[클립보드 복사]` 폴백).
     - **코어 캐시 보정 안정성 및 RisuBard v1.0.2 실전 복구**: 사라진 단발 `turn` 앵커 2턴 유령 퇴출, `staticAnchorLedger` Keep-Front 보존, Warm 세션 신규 `turn` 앵커 2턴 안정성 게이트(32개 후보 기아 방지 포함), M4 절삭 탈락 `turn` 앵커 0턴 지연 재앵커링(`pre` 불변)을 적용했습니다. 또한 실전 RisuBard v1.0.2의 `##`/`###` 마크다운 소제목·`[Story time:]`·`[Change ledger:]`·`[[위키링크]]` 포함 대형 BardWiki가 중간 절단되던 버그를 해결하고, `(this reply only)` · `(this turn only)` · 소형 `message #N` 1회성 턴 지시의 정적 앵커 1차 오염을 차단했습니다.
@@ -73,7 +77,7 @@ RisuAI 및 PocketRisu Plugin API v3.0 전용 단일 파일·오프라인 우선 
 
 ## 로컬 회귀 테스트
 
-Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`253/253 PASS`).
+Node.js v20+ 환경에서 외부 의존성 없이 바로 검증할 수 있습니다 (`266/266 PASS`).
 
 ```bash
 node --check anchan-cache-guard.js && node anchan-cache-guard.test.mjs

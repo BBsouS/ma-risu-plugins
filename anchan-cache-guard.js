@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.9.0
+//@version 0.9.5
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.9.0
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.9.5
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.9.0';
+  const PLUGIN_VERSION = '0.9.5';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -54,6 +54,15 @@
   const MAX_ASSIST_TELEMETRY_HISTORY = 10;
   const MAX_LORE_ANCHORS = 200;
   const MAX_STATIC_ANCHORS = 40;
+  const MAX_BASELINE_PRE_HASHES = 256;
+  const MAX_POST_SYSTEM_HASHES = 128;
+  const MAX_FROZEN_SYSTEM_BLOCKS = 128;
+  const MAX_PRE_SYS_SLOT_TRACKER = 128;
+  const MAX_SYSTEM_PROMOTED_BLOCKS = 64;
+  const MAX_VOLATILE_LORE_KEYS = 128;
+  const MAX_VOLATILE_STATIC_KEYS = 64;
+  const MAX_CHANGE_COUNT_ENTRIES = 256;
+  const MAX_PREV_CHAT_IDS = 80;
   const GEMINI4_DEADZONE_TOKENS = 2049;
   const GEMINI4_TAIL_SAFE_BUDGET_TOKENS = 1400;
   const STATIC_PROMOTE_TO_SYS_MIN_TOKENS = 1500;
@@ -1385,9 +1394,20 @@
     const tailHead = tailTrim.slice(0, 320);
     const checkNegated = (s) => /번역\s*(?:하지\s*말|금지|기\s*(?:투|말투))|요약\s*(?:하지\s*말|금지)/i.test(s);
 
+    // Tier 4A-0: 호스트가 앞단에 별도 system 메시지를 추가해도 안쨩 자체 진단 system 마커가 있으면 즉시 격리 (user/assistant 대화 본문은 오격리 금지)
+    const selfDiagMarkerRe = /^\s*\[ANCHAN_SELF_DIAG_V1\]/i;
+    if (
+      Array.isArray(segments) &&
+      segments.some((s) => s && s.role === 'system' && typeof s.text === 'string' && selfDiagMarkerRe.test(s.text))
+    ) {
+      return { matched: true, atByte0: true, reason: 'explicit_header' };
+    }
+    if (!hasSystemSeg && (assistantTurns || 0) === 0 && selfDiagMarkerRe.test(head600)) {
+      return { matched: true, atByte0: true, reason: 'explicit_header' };
+    }
+
     // Tier 4A: 작업 지시 앵커가 포함된 명시적 플러그인 헤더 (길이 무관, bare HypaMemory/Archive Center/turn_reference 오탐 방지!)
     const byte0Patterns = [
-      /^\s*\[ANCHAN_SELF_DIAG_V1\]/i,
       /^\s*you\s+are\s+a\s+neutral\s+discourse\s+turn-taking\s+router\s+for\s+a\s+multi-character\s+chat\b/i,
       /^\s*you\s+extract\s+a\s+single\s+character\s+profile\s+from\s+a\s+multi-character\/simulation\s+card\b/i,
       /^\s*you\s+are\s+executing\s+an\s+internal\s+libra\s+long-term-memory\s+analysis\s+pipeline\b/i,
@@ -8549,7 +8569,7 @@
   }
 
   // =========================================================================
-  // 7.5. Gemini 암시적 캐싱 보조 엔진 (Opt-in beforeRequest · Strict Append-Only)
+  // 7.5. Gemini 암시적 캐싱 보조 엔진 (선택 기능 beforeRequest · Strict Append-Only)
   // =========================================================================
 
   const MIN_KEEP_CHAT_MSGS = 4;
@@ -8840,7 +8860,7 @@
   function normalizePreSysSlotTracker(raw) {
     if (!Array.isArray(raw)) return [];
     return raw
-      .slice(0, 16)
+      .slice(0, MAX_PRE_SYS_SLOT_TRACKER)
       .map((item) => {
         if (!item || typeof item !== 'object' || typeof item.hash !== 'string') return null;
         return {
@@ -8916,13 +8936,13 @@
           }))
       : [];
     const volatileLoreKeys = Array.isArray(raw.volatileLoreKeys)
-      ? [...new Set(raw.volatileLoreKeys.filter((k) => typeof k === 'string' && k))].slice(-32)
+      ? [...new Set(raw.volatileLoreKeys.filter((k) => typeof k === 'string' && k))].slice(-MAX_VOLATILE_LORE_KEYS)
       : [];
     const loreKeyChangeCounts = {};
     if (raw.loreKeyChangeCounts && typeof raw.loreKeyChangeCounts === 'object' && !Array.isArray(raw.loreKeyChangeCounts)) {
       let added = 0;
       for (const [k, v] of Object.entries(raw.loreKeyChangeCounts)) {
-        if (!k || added >= 64) break;
+        if (!k || added >= MAX_CHANGE_COUNT_ENTRIES) break;
         const n = Number.parseInt(String(v), 10);
         if (Number.isFinite(n) && n > 0) {
           loreKeyChangeCounts[k] = Math.min(99, n);
@@ -8931,11 +8951,11 @@
       }
     }
     const baselinePreChatHashes = Array.isArray(raw.baselinePreChatHashes)
-      ? raw.baselinePreChatHashes.filter((h) => typeof h === 'string').slice(0, 32)
+      ? raw.baselinePreChatHashes.filter((h) => typeof h === 'string').slice(0, MAX_BASELINE_PRE_HASHES)
       : null;
     const postChatSystemHashes = Array.isArray(raw.postChatSystemHashes)
       ? raw.postChatSystemHashes
-          .slice(0, 16)
+          .slice(0, MAX_POST_SYSTEM_HASHES)
           .map((item) => {
             if (typeof item === 'string') return { hash: item, isDynamic: false, stableStreak: 0 };
             if (item && typeof item === 'object' && typeof item.hash === 'string') {
@@ -8949,7 +8969,7 @@
     const frozenSystemBlocks = Array.isArray(raw.frozenSystemBlocks)
       ? raw.frozenSystemBlocks
           .filter((b) => b && typeof b === 'object' && typeof b.text === 'string')
-          .slice(0, 8)
+          .slice(0, MAX_FROZEN_SYSTEM_BLOCKS)
           .map((b) => ({
             hash: isFullHash(b.hash) ? b.hash : fullHashWithLen(b.text),
             text: String(b.text),
@@ -8987,7 +9007,7 @@
           }))
       : [];
     const volatileStaticAnchorKeys = Array.isArray(raw.volatileStaticAnchorKeys)
-      ? [...new Set(raw.volatileStaticAnchorKeys.filter((k) => typeof k === 'string' && k))].slice(-32)
+      ? [...new Set(raw.volatileStaticAnchorKeys.filter((k) => typeof k === 'string' && k))].slice(-MAX_VOLATILE_STATIC_KEYS)
       : [];
     const staticAnchorChangeCounts = {};
     if (
@@ -8997,7 +9017,7 @@
     ) {
       let added = 0;
       for (const [k, v] of Object.entries(raw.staticAnchorChangeCounts)) {
-        if (!k || added >= 64) break;
+        if (!k || added >= MAX_CHANGE_COUNT_ENTRIES) break;
         const n = Number.parseInt(String(v), 10);
         if (Number.isFinite(n) && n > 0) {
           staticAnchorChangeCounts[k] = Math.min(99, n);
@@ -9029,7 +9049,7 @@
     const systemPromotionState = rawSysPromo
       ? {
           promotedHashes: Array.isArray(rawSysPromo.promotedHashes)
-            ? rawSysPromo.promotedHashes.filter((h) => typeof h === 'string' && h).slice(0, 8)
+            ? rawSysPromo.promotedHashes.filter((h) => typeof h === 'string' && h).slice(0, MAX_SYSTEM_PROMOTED_BLOCKS)
             : [],
           promotedSig: typeof rawSysPromo.promotedSig === 'string' ? safeSlice(rawSysPromo.promotedSig, 64) : '',
           lastTurnId:
@@ -9049,7 +9069,7 @@
             ? {
                 promotedOrigIndices: rawSysPromo.promotedOrigIndices
                   .filter((n) => Number.isInteger(n) && n >= 0)
-                  .slice(0, 8),
+                  .slice(0, MAX_SYSTEM_PROMOTED_BLOCKS),
               }
             : {}),
           ...(Number.isFinite(Number(rawSysPromo.stabilizeResyncCount)) && Number(rawSysPromo.stabilizeResyncCount) > 0
@@ -9093,7 +9113,7 @@
           ? Math.round(raw.prevTotalBeforeTokens)
           : null,
       prevChatIds: Array.isArray(raw.prevChatIds)
-        ? raw.prevChatIds.filter((x) => typeof x === 'string' && x).slice(-40)
+        ? raw.prevChatIds.filter((x) => typeof x === 'string' && x).slice(-MAX_PREV_CHAT_IDS)
         : [],
       prevFirstChatId: typeof raw.prevFirstChatId === 'string' && raw.prevFirstChatId ? raw.prevFirstChatId : null,
       prevChatCount: Number.isInteger(raw.prevChatCount) && raw.prevChatCount >= 0 ? raw.prevChatCount : 0,
@@ -10177,7 +10197,7 @@
         }
         continue;
       }
-      if (!continuationRe || !continuationRe.test(afterBlank)) {
+      if (!continuationRe || !continuationRe.test(afterBlank, beforeBlank)) {
         relEnd = bm.index;
         break;
       }
@@ -10623,13 +10643,47 @@
       /^(?:Narrative continuity:[ \t]*(?:\r?\n|$)|\[An-chan |\[Memory Baseline|===+[ \t]*(?:\r?\n|$)|#\s+(?:System|Character|Persona|Scenario|Rules|Instructions|Guidelines|World|Setting|Roleplay|Author|Additional|User'?s\s+input)\b|<(?!turn_reference\b|char>|user>|bot>)[a-zA-Z][\w-]*(?:\s+[^>\r\n]*)?>[ \t]*(?:\r?\n|$)|\[(?:System|Character|Persona|Scenario|Rules|Instructions|Guidelines|Main|Author|World|Setting|Roleplay)\b)/i;
     const bwHardLineStopRe =
       /\r?\n(?=[ \t]*(?:Narrative continuity:[ \t]*(?:\r?\n|$)|\[An-chan |\[Memory Baseline|===+[ \t]*(?:\r?\n|$)|#\s+(?:System|Character|Persona|Scenario|Rules|Instructions|Guidelines|World|Setting|Roleplay|Author|Additional|User'?s\s+input)\b|<(?!turn_reference\b|char>|user>|bot>)[a-zA-Z][\w-]*(?:\s+[^>\r\n]*)?>[ \t]*(?:\r?\n|$)|\[(?:System|Character|Persona|Scenario|Rules|Instructions|Guidelines|Main|Author|World|Setting|Roleplay)\b))/i;
+    const bwExplicitAnchorRe =
+      /^(?:Wiki\s+preset\s+response\s+guidance|Current\s+narrative\s+baseline|Relevant\s+narrative\s+memory|Required\s+wiki(?:\s+context|\s+entries)?|Narrative\s+memory)\s*:|^-\s+\[source\s+"[^"\r\n]+"\]|^\[(?:Story\s+(?:time|order)|Change\s+ledger)\s*:/i;
+    const bwMetaOrHeadingLineRe =
+      /^(?:#{2,4}\s+\S|-\s+\[source\s+"[^"\r\n]+"\]|\[(?:Story\s+(?:time|order)|Change\s+ledger|Source|Aliases?|Tags?|Summary|Timeline|Status)\s*:)/i;
+    const isBwStopPara = (para) =>
+      !para ||
+      bwSectionHeaderRe.test(para) ||
+      /^---+[ \t]*(?:\r?\n|$)/.test(para) ||
+      isLikelySystemDirectiveParagraph(para) ||
+      isLikelyStaticCardBlock(para) ||
+      /^(?:system\s*:|#\s)/i.test(para);
     const bwContinuationRe = {
-      test(afterBlank) {
+      test(afterBlank, beforeBlank) {
         if (!afterBlank) return false;
-        if (bwSectionHeaderRe.test(afterBlank)) return false;
-        if (isLikelySystemDirectiveParagraph(afterBlank)) return false;
-        if (/^(?:system\s*:|#\s)/i.test(afterBlank)) return false;
-        return true;
+        const paras = String(afterBlank).split(/(?:\r?\n)(?:[ \t]*\r?\n)+/);
+        const nextPara = (paras[0] || '').trimStart();
+        if (isBwStopPara(nextPara)) return false;
+        // 1) 명시적 BardWiki 구조·엔트리·목록·소제목·위키링크 신호
+        if (bwExplicitAnchorRe.test(nextPara)) return true;
+        if (/^\[(?:Source|Aliases?|Tags?|Summary|Timeline|Status)\s*:/i.test(nextPara)) return true;
+        if (/^#{2,4}\s+\S/.test(nextPara)) return true;
+        if (/^(?:[-*•·]\s|\d+[.)]\s)/.test(nextPara)) return true;
+        if (/\[\[[^\[\]\r\n]{1,80}\]\]/.test(nextPara)) return true;
+        // 2) 헤딩/엔트리 메타 줄 직후 빈 줄 + 본문(## Title\n\nBody) 허용
+        if (beforeBlank) {
+          const beforeLines = String(beforeBlank).split(/\r?\n/);
+          for (let i = beforeLines.length - 1; i >= 0; i--) {
+            const ln = beforeLines[i].trim();
+            if (!ln) continue;
+            if (bwMetaOrHeadingLineRe.test(ln)) return true;
+            break;
+          }
+        }
+        // 3) lookahead: stop 경계 이전에 다음 명시적 BardWiki 앵커가 이어지면 중간 다문단 본문 허용
+        for (let i = 1; i < paras.length; i++) {
+          const p = (paras[i] || '').trimStart();
+          if (!p) continue;
+          if (isBwStopPara(p)) break;
+          if (bwExplicitAnchorRe.test(p)) return true;
+        }
+        return false;
       },
     };
     while ((m = bwStartRe.exec(s)) !== null) {
@@ -11875,18 +11929,19 @@
 
   function buildPrevChatWindowIds(currentIds, startPos) {
     if (!Array.isArray(currentIds) || currentIds.length === 0) return [];
-    if (currentIds.length <= 40) return [...currentIds];
-    const head = currentIds.slice(0, 24);
-    const out = [...head];
-    const seen = new Set(head);
-    const pinIdx = Number.isInteger(startPos) && startPos > 0 ? startPos : 24;
-    for (let i = pinIdx; i < currentIds.length && out.length < 40; i++) {
-      if (!seen.has(currentIds[i])) {
-        seen.add(currentIds[i]);
-        out.push(currentIds[i]);
-      }
-    }
-    return out;
+    const len = currentIds.length;
+    if (len <= MAX_PREV_CHAT_IDS) return [...currentIds];
+    const idxSet = new Set();
+    const headEnd = Math.min(len, 24);
+    for (let i = 0; i < headEnd; i++) idxSet.add(i);
+    const pinIdx = Number.isInteger(startPos) && startPos > 0 ? Math.min(startPos, len - 1) : 24;
+    const pinEnd = Math.min(len, pinIdx + 16);
+    for (let i = pinIdx; i < pinEnd; i++) idxSet.add(i);
+    const tailStart = Math.max(0, len - 40);
+    for (let i = tailStart; i < len; i++) idxSet.add(i);
+    const sortedIndices = [...idxSet].sort((a, b) => a - b);
+    const capped = sortedIndices.length > MAX_PREV_CHAT_IDS ? sortedIndices.slice(-MAX_PREV_CHAT_IDS) : sortedIndices;
+    return capped.map((i) => currentIds[i]);
   }
 
   function applyQuantizedSlidingWindow(struct, state, config, modelCtx) {
@@ -14519,7 +14574,11 @@
         }
       }
       const allBaselineIntact = survivingBaseline.length === state.baselinePreChatHashes.length;
-      if (allBaselineIntact && secondaryPre.length > state.baselinePreChatHashes.length) {
+      if (
+        allBaselineIntact &&
+        state.baselinePreChatHashes.length < MAX_BASELINE_PRE_HASHES &&
+        secondaryPre.length > state.baselinePreChatHashes.length
+      ) {
         const remBaseForPromote = new Map(baseCounts);
         for (let k = 0; k < secondaryPre.length; k++) {
           const it = secondaryPre[k];
@@ -14547,14 +14606,14 @@
           currSecHashes.length < state.baselinePreChatHashes.length;
         if (isPureSubsetRemoval) {
           // Turn 1에 있던 동적 블록이 순수하게 꺼진 경우(알 수 없거나 변조된 블록 0건): 살아남은 정적 멀티셋 교집합으로 베이스라인 수렴
-          state.baselinePreChatHashes = survivingBaseline.slice(0, 32);
+          state.baselinePreChatHashes = survivingBaseline.slice(0, MAX_BASELINE_PRE_HASHES);
         } else {
           // 정적 보조 system 블록 제자리 수정/변조(Character Description 스탯, Persona 편집 등) 또는 전면 교체 -> 납치·삭제 없이 안전 재기준선
-          state.baselinePreChatHashes = currSecHashes.slice(0, 32);
+          state.baselinePreChatHashes = currSecHashes.slice(0, MAX_BASELINE_PRE_HASHES);
         }
       }
     } else {
-      state.baselinePreChatHashes = currSecHashes.slice(0, 32);
+      state.baselinePreChatHashes = currSecHashes.slice(0, MAX_BASELINE_PRE_HASHES);
     }
 
     // 3) Append-Only 레저 갱신 (중복 방지 · 기존 앵커 바이트 불변 · 매 턴 변동 로어북은 volatile 승격 후 꼬리 라우팅!)
@@ -14617,7 +14676,7 @@
         changeCounts[ex.key] = Math.min(99, nextCount);
         if (nextCount >= 2) {
           volatileSet.add(ex.key);
-          state.volatileLoreKeys = [...volatileSet].slice(-32);
+          state.volatileLoreKeys = [...volatileSet].slice(-MAX_VOLATILE_LORE_KEYS);
           routeVolatileToTail(ex);
           continue;
         }
@@ -15207,7 +15266,7 @@
       changeCounts[slotKey] = Math.min(99, nextCount);
       if (nextCount >= 2) {
         volatileSet.add(slotKey);
-        state.volatileStaticAnchorKeys = [...volatileSet].slice(-32);
+        state.volatileStaticAnchorKeys = [...volatileSet].slice(-MAX_VOLATILE_STATIC_KEYS);
       }
     };
 
@@ -15629,9 +15688,10 @@
       const promoteThis =
         isPrunedTurnReanchor ||
         ((shouldPromoteAll || (triggerLargeRepeat && confirmedRepeatLarge.has(cand.hash))) && warmStableOk);
-      if (promoteThis && state.staticAnchorLedger.length >= MAX_STATIC_ANCHORS) {
+      const alreadyAnchored = ledgerByHash.has(cand.hash) || promotedHashesNow.has(cand.hash);
+      if (promoteThis && !alreadyAnchored && state.staticAnchorLedger.length >= MAX_STATIC_ANCHORS) {
         const volIdx = state.staticAnchorLedger.findIndex(
-          (e) => e && volatileSet.has(e.key) && !matchedHashes.has(e.hash)
+          (e) => e && e.placement === 'turn' && volatileSet.has(e.key) && !matchedHashes.has(e.hash)
         );
         if (volIdx >= 0) {
           const [evicted] = state.staticAnchorLedger.splice(volIdx, 1);
@@ -15641,8 +15701,8 @@
           }
         }
       }
-      if (promoteThis && state.staticAnchorLedger.length < MAX_STATIC_ANCHORS) {
-        if (!ledgerByHash.has(cand.hash) && !promotedHashesNow.has(cand.hash)) {
+      if (promoteThis && (alreadyAnchored || state.staticAnchorLedger.length < MAX_STATIC_ANCHORS)) {
+        if (!alreadyAnchored) {
           const effPlacement = isPrunedTurnReanchor ? 'turn' : placement;
           const entry = {
             key: cand.slotKey,
@@ -15877,7 +15937,7 @@
       : Array.isArray(prevPromo?.promotedHashes)
         ? prevPromo.promotedHashes.join('|')
         : '';
-    const cmpCurrSig = hasPrevFullSig ? currFullSig : currHashes.slice(0, 8).join('|');
+    const cmpCurrSig = hasPrevFullSig ? currFullSig : currHashes.slice(0, MAX_SYSTEM_PROMOTED_BLOCKS).join('|');
     const targetStabilized = Boolean(
       stabilizedPreOrigIndices &&
         stabilizedPreOrigIndices.size > 0 &&
@@ -15896,8 +15956,8 @@
           if (mutCount >= 2) {
             const reason = '승격 대상 대형 블록이 2턴 이상 변동되어 원본 위치로 자동 롤백됨';
             state.systemPromotionState = {
-              promotedHashes: currHashes.slice(0, 8),
-              promotedOrigIndices: currOrigIndices.slice(0, 8),
+              promotedHashes: currHashes.slice(0, MAX_SYSTEM_PROMOTED_BLOCKS),
+              promotedOrigIndices: currOrigIndices.slice(0, MAX_SYSTEM_PROMOTED_BLOCKS),
               promotedSig: currFullSig,
               lastTurnId: currentTurnId,
               mutCount,
@@ -15921,8 +15981,8 @@
     const newlyPromoted = Boolean(!prevPromo?.promotedSig || prevPromo.promotedSig !== currFullSig || prevPromo.autoRolledBack);
 
     state.systemPromotionState = {
-      promotedHashes: currHashes.slice(0, 8),
-      promotedOrigIndices: currOrigIndices.slice(0, 8),
+      promotedHashes: currHashes.slice(0, MAX_SYSTEM_PROMOTED_BLOCKS),
+      promotedOrigIndices: currOrigIndices.slice(0, MAX_SYSTEM_PROMOTED_BLOCKS),
       promotedSig: currFullSig,
       lastTurnId: currentTurnId || prevPromo?.lastTurnId || null,
       mutCount,
@@ -16606,9 +16666,9 @@
       // 3) 프롬프트 구조 분석 (원본 객체 불변 clone)
       const nextState = cloneChatAssistState(safeOrigState);
       nextState.updatedAt = nowMs;
-      const hadPriorTurn = Boolean(nextState.lastObservedTurnId);
-      const hadPostSystemBaselineBeforeTurn = Boolean(nextState.postSystemBaselined);
-      const prevObservedTurnId = nextState.lastObservedTurnId;
+      let hadPriorTurn = Boolean(nextState.lastObservedTurnId);
+      let hadPostSystemBaselineBeforeTurn = Boolean(nextState.postSystemBaselined);
+      let prevObservedTurnId = nextState.lastObservedTurnId;
       const prevFirstChatIdBeforeWin = nextState.prevFirstChatId;
       const prevChatCountBeforeWin = nextState.prevChatCount || 0;
       const prevChatIdsBeforeWin = Array.isArray(nextState.prevChatIds) ? [...nextState.prevChatIds] : [];
@@ -16647,11 +16707,58 @@
       // Step 4 직후 단일 진실 원천으로 survivingChatIdSet + looksFullReset 산출 (Step 5 · Track C · Step 6.5 공유!)
       const survivingChatsAfterWin = struct.items.filter((it) => it.isChatMsg && !it.removed);
       const survivingChatIdSet = new Set(survivingChatsAfterWin.map((it) => it.anchorId));
+      const soleSurvivingChat = survivingChatsAfterWin.length === 1 ? survivingChatsAfterWin[0] : null;
+      const soleSurvivingIdx =
+        soleSurvivingChat && struct.chatIdToIndex instanceof Map
+          ? struct.chatIdToIndex.get(soleSurvivingChat.anchorId)
+          : undefined;
+      const isHostOrLtmFrontCut =
+        struct.chatIdSet instanceof Set &&
+        struct.chatIdSet.size > 0 &&
+        (struct.chatIdSet.has(prevFirstChatIdBeforeWin) || (typeof soleSurvivingIdx === 'number' && soleSurvivingIdx > 0));
       const looksFullReset =
         survivingChatsAfterWin.length <= 1 &&
         prevChatCountBeforeWin >= 4 &&
         Boolean(prevFirstChatIdBeforeWin) &&
-        !survivingChatIdSet.has(prevFirstChatIdBeforeWin);
+        !survivingChatIdSet.has(prevFirstChatIdBeforeWin) &&
+        !isHostOrLtmFrontCut;
+
+      // 완전 리셋 감지 시 모든 모듈별 누적 기준선·트래커를 중앙 일괄 초기화해 이전 채팅 잔재의 1턴째 오탐/누수 차단
+      if (looksFullReset) {
+        nextState.loreLedger = [];
+        nextState.volatileLoreKeys = [];
+        nextState.loreKeyChangeCounts = {};
+        nextState.staticAnchorLedger = [];
+        nextState.volatileStaticAnchorKeys = [];
+        nextState.staticAnchorChangeCounts = {};
+        nextState.staticTailCandidates = {};
+        nextState.systemPromotionState = null;
+        nextState.baselinePreChatHashes = null;
+        nextState.postChatSystemHashes = [];
+        nextState.postSystemBaselined = false;
+        nextState.frozenSystemBlocks = null;
+        nextState.ltmFrozenSlots = {};
+        nextState.alwaysLoreTracker = {};
+        nextState.frozenAlwaysLore = {};
+        nextState.bardWikiStability = {};
+        nextState.preSysSlotTracker = [];
+        nextState.sys0SuffixTracker = null;
+        nextState.preUserSuffixTracker = null;
+        nextState.inferredCeilingTokens = null;
+        nextState.lastObservedTurnId = null;
+        nextState.windowStartChatId = null;
+        nextState.windowStartChatIndex = null;
+        nextState.prevTotalBeforeTokens = null;
+        if (!config.modules.quantizedWindow && survivingChatsAfterWin.length === 0) {
+          nextState.prevChatIds = [];
+          nextState.prevFirstChatId = null;
+          nextState.prevChatCount = 0;
+          nextState.prevLastChatId = null;
+        }
+        hadPriorTurn = false;
+        hadPostSystemBaselineBeforeTurn = false;
+        prevObservedTurnId = null;
+      }
 
       // 5) Module 2: Depth 고정 주입 & 범용 장기기억 꼬리 재배치 / 스마트 분할 (2B-auto는 Step 6.2로 후행 이동!)
       let tailRes = {
@@ -17028,7 +17135,7 @@
         nextState.lastObservedTurnId = finalSurvivingChats[finalSurvivingChats.length - 1].anchorId;
         if (!config.modules.quantizedWindow) {
           const finalIds = finalSurvivingChats.map((it) => it.anchorId).filter(Boolean);
-          nextState.prevChatIds = finalIds.slice(-40);
+          nextState.prevChatIds = finalIds.slice(-MAX_PREV_CHAT_IDS);
           nextState.prevFirstChatId = finalIds[0] || null;
           nextState.prevChatCount = finalIds.length;
           nextState.prevLastChatId = finalIds[finalIds.length - 1] || null;
@@ -17213,6 +17320,7 @@
       systemPromotionStatus: String(tel.systemPromotionStatus || ''),
       ...(typeof tel.systemPromotionChanged === 'boolean' ? { systemPromotionChanged: tel.systemPromotionChanged } : {}),
       ltmSplitStatus: String(tel.ltmSplitStatus || ''),
+      windowTrimmedCount: Number(tel.windowTrimmedCount) || 0,
       windowChunkStepFired: Boolean(tel.windowChunkStepFired),
       beforeEstTokens: Number(tel.beforeEstTokens) || 0,
       afterEstTokens: Number(tel.afterEstTokens) || 0,
@@ -17391,10 +17499,129 @@
     '- 로그에 없는 수치를 지어내지 말고, 확인 불가 항목은 확인 불가로 명시하십시오.',
     '',
     '[출력 형식 — 아래 3단 구성만 간결하게 출력하십시오]',
+    '- 과도한 마크다운 장식(중첩 목록, 표, 장황한 코드 블록, 불필요한 **별표** 남발)을 자제하고 핵심만 평이한 한국어 문장으로 간결하게 작성하십시오.',
     '1) 핵심 원인 한 줄',
     '2) 지금 바꿀 설정 (최대 3개, 구체적 메뉴명 포함)',
     '3) 설정으로 안 잡히면 챈에 함께 올릴 정보',
   ].join('\n');
+
+  function renderSafeDiagMarkdownHtml(rawText) {
+    const src = String(rawText ?? '')
+      .replace(/\u0000/g, '')
+      .replace(/\r\n?/g, '\n');
+    if (!src.trim()) return '';
+    // 1단계: 최우선 HTML 이스케이프로 <script>/<img onerror>/속성 인젝션/javascript: 벡터를 원천 차단
+    const escaped = escapeHtml(src);
+    const fmtInline = (line) => {
+      const codeSlots = [];
+      let s = line.replace(/`([^`\n]+)`/g, (_, inner) => {
+        const idx = codeSlots.length;
+        codeSlots.push(`<code>${inner}</code>`);
+        return `\u0000C${idx}\u0000`;
+      });
+      s = s.replace(/\*\*([^\n*]+?)\*\*/g, '<strong>$1</strong>');
+      s = s.replace(/(?<!\*)\*(?=\S)([^\n*]*?\S)\*(?!\*)/g, '<em>$1</em>');
+      s = s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codeSlots[Number(i)] || '');
+      return s;
+    };
+
+    const lines = escaped.split('\n');
+    const out = [];
+    let inFence = false;
+    let fenceLines = [];
+    let paraLines = [];
+    let listTag = null;
+    let listItems = [];
+
+    const flushPara = () => {
+      if (paraLines.length === 0) return;
+      out.push(`<p class="ag-diag-p">${paraLines.map(fmtInline).join('<br/>')}</p>`);
+      paraLines = [];
+    };
+    const flushList = () => {
+      if (!listTag || listItems.length === 0) {
+        listTag = null;
+        listItems = [];
+        return;
+      }
+      out.push(`<${listTag} class="ag-diag-list">${listItems.map((it) => `<li>${fmtInline(it)}</li>`).join('')}</${listTag}>`);
+      listTag = null;
+      listItems = [];
+    };
+    const flushFence = () => {
+      out.push(`<pre class="ag-diag-code"><code>${fenceLines.join('\n')}</code></pre>`);
+      fenceLines = [];
+    };
+
+    for (const line of lines) {
+      if (/^[ \t]*```[^\n]*$/.test(line)) {
+        if (inFence) {
+          flushFence();
+          inFence = false;
+        } else {
+          flushPara();
+          flushList();
+          inFence = true;
+          fenceLines = [];
+        }
+        continue;
+      }
+      if (inFence) {
+        fenceLines.push(line);
+        continue;
+      }
+      if (!line.trim()) {
+        flushPara();
+        flushList();
+        continue;
+      }
+      if (/^[ \t]*(?:[-*_][ \t]*){3,}$/.test(line)) {
+        flushPara();
+        flushList();
+        out.push('<hr class="ag-diag-hr"/>');
+        continue;
+      }
+      const hMatch = line.match(/^[ \t]*#{1,6}[ \t]+(.*)$/);
+      if (hMatch) {
+        const hText = hMatch[1].replace(/[ \t]+#+[ \t]*$/, '').trim();
+        if (hText) {
+          flushPara();
+          flushList();
+          out.push(`<div class="ag-diag-h">${fmtInline(hText)}</div>`);
+          continue;
+        }
+      }
+      const ulMatch = line.match(/^[ \t]*[-*•][ \t]+(.+)$/);
+      if (ulMatch) {
+        flushPara();
+        if (listTag !== 'ul') {
+          flushList();
+          listTag = 'ul';
+        }
+        listItems.push(ulMatch[1]);
+        continue;
+      }
+      const olMatch = line.match(/^[ \t]*\d+[.)][ \t]+(.+)$/);
+      if (olMatch) {
+        flushPara();
+        if (listTag !== 'ol') {
+          flushList();
+          listTag = 'ol';
+        }
+        listItems.push(olMatch[1]);
+        continue;
+      }
+      flushList();
+      paraLines.push(line);
+    }
+    if (inFence) {
+      flushFence();
+    } else {
+      flushPara();
+      flushList();
+    }
+    return out.join('');
+  }
 
   function splitReasoningBlocks(rawText) {
     const src = String(rawText ?? '');
@@ -17420,10 +17647,18 @@
     const shouldAbort = typeof opts.shouldAbort === 'function' ? opts.shouldAbort : () => false;
     const onPartial = typeof opts.onPartial === 'function' ? opts.onPartial : null;
     const onCancelReady = typeof opts.onCancelReady === 'function' ? opts.onCancelReady : null;
-    const timeoutMs =
-      typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-        ? opts.timeoutMs
-        : 120000;
+    const hasIdleOpt = typeof opts.idleTimeoutMs === 'number' && Number.isFinite(opts.idleTimeoutMs) && opts.idleTimeoutMs > 0;
+    const hasLegacyTimeoutOpt = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0;
+    const idleTimeoutMs = hasIdleOpt ? opts.idleTimeoutMs : hasLegacyTimeoutOpt ? opts.timeoutMs : 300000;
+    const hasMaxTotalOpt =
+      typeof opts.maxTotalTimeoutMs === 'number' && Number.isFinite(opts.maxTotalTimeoutMs) && opts.maxTotalTimeoutMs > 0;
+    const maxTotalTimeoutMs = Math.max(idleTimeoutMs, hasMaxTotalOpt ? opts.maxTotalTimeoutMs : 900000);
+
+    const formatTimeoutDur = (ms) => {
+      const sec = Math.max(1, Math.round(ms / 1000));
+      if (sec >= 60 && sec % 60 === 0) return `${sec / 60}분`;
+      return `${sec}초`;
+    };
 
     if (shouldAbort()) {
       return { ok: false, aborted: true, text: '', error: '취소되었습니다.', unsupported: false };
@@ -17444,20 +17679,88 @@
     ];
 
     let timedOut = false;
-    let timer = null;
+    let timeoutKind = null;
+    let cancelledByCaller = false;
+    let settled = false;
+    let idleTimer = null;
+    let totalTimer = null;
+    let resolveTimeout = null;
     let activeReaderCancel = null;
-    const isCancelled = () => timedOut || shouldAbort();
+    const isCancelled = () => timedOut || cancelledByCaller || shouldAbort();
 
-    const triggerCancel = async () => {
+    const makeTimeoutError = () =>
+      timeoutKind === 'total'
+        ? `전체 요청 시간 초과(${formatTimeoutDur(maxTotalTimeoutMs)})`
+        : `응답 대기 시간 초과(무응답 ${formatTimeoutDur(idleTimeoutMs)})`;
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    };
+
+    const triggerCancel = async (fromTimeout) => {
+      let cancelPromise = null;
       if (typeof activeReaderCancel === 'function') {
         const fn = activeReaderCancel;
         activeReaderCancel = null;
         try {
-          await fn();
+          cancelPromise = fn();
+        } catch {}
+      }
+      if (!fromTimeout) {
+        cancelledByCaller = true;
+        if (!settled) {
+          settled = true;
+          clearTimers();
+          if (typeof resolveTimeout === 'function') {
+            const resolveFn = resolveTimeout;
+            resolveTimeout = null;
+            resolveFn({ ok: false, aborted: true, text: '', error: '취소되었습니다.', unsupported: false });
+          }
+        }
+      }
+      if (cancelPromise) {
+        try {
+          await cancelPromise;
         } catch {}
       }
     };
-    if (onCancelReady) onCancelReady(triggerCancel);
+    if (onCancelReady) onCancelReady(() => triggerCancel(false));
+
+    const fireTimeout = (kind) => {
+      if (settled || timedOut) return;
+      timedOut = true;
+      timeoutKind = kind;
+      settled = true;
+      clearTimers();
+      triggerCancel(true).catch(() => {});
+      if (typeof resolveTimeout === 'function') {
+        const resolveFn = resolveTimeout;
+        resolveTimeout = null;
+        resolveFn({ ok: false, aborted: false, text: '', error: makeTimeoutError(), unsupported: false });
+      }
+    };
+
+    const armIdleTimer = () => {
+      if (settled || timedOut) return;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      idleTimer = setTimeout(() => fireTimeout('idle'), idleTimeoutMs);
+    };
+
+    const timeoutPromise = new Promise((resolve) => {
+      resolveTimeout = resolve;
+      armIdleTimer();
+      totalTimer = setTimeout(() => fireTimeout('total'), maxTotalTimeoutMs);
+    });
 
     const work = (async () => {
       let res;
@@ -17465,7 +17768,7 @@
         res = await hostApi.runLLMModel({ messages, mode, allowPlugins: true });
       } catch (err) {
         if (isCancelled()) {
-          return { ok: false, aborted: !timedOut, text: '', error: timedOut ? '요청 시간 초과(120초)' : '취소되었습니다.', unsupported: false };
+          return { ok: false, aborted: !timedOut, text: '', error: timedOut ? makeTimeoutError() : '취소되었습니다.', unsupported: false };
         }
         const msg = err?.message || String(err || 'runLLMModel 호출 실패');
         const unsupported = /not a function|not supported|unsupported|unknown method/i.test(msg);
@@ -17488,7 +17791,7 @@
           ok: false,
           aborted: !timedOut,
           text: '',
-          error: timedOut ? '요청 시간 초과(120초)' : '취소되었습니다.',
+          error: timedOut ? makeTimeoutError() : '취소되었습니다.',
           unsupported: false,
         };
       }
@@ -17547,6 +17850,7 @@
         };
       }
 
+      armIdleTimer();
       const reader = stream.getReader();
       const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
       let readerCancelled = false;
@@ -17568,7 +17872,7 @@
               ok: false,
               aborted: !timedOut,
               text: '',
-              error: timedOut ? '요청 시간 초과(120초)' : '취소되었습니다.',
+              error: timedOut ? makeTimeoutError() : '취소되었습니다.',
               unsupported: false,
             };
           }
@@ -17579,27 +17883,38 @@
               ok: false,
               aborted: !timedOut,
               text: '',
-              error: timedOut ? '요청 시간 초과(120초)' : '취소되었습니다.',
+              error: timedOut ? makeTimeoutError() : '취소되었습니다.',
               unsupported: false,
             };
           }
           if (done) break;
           if (value == null) continue;
 
+          let gotValidChunk = false;
           if (typeof value === 'string') {
-            accumulated += value;
+            if (value.length > 0) {
+              accumulated += value;
+              gotValidChunk = true;
+            }
           } else if (value instanceof Uint8Array) {
-            if (decoder) {
+            if (value.byteLength > 0 && decoder) {
               accumulated += decoder.decode(value, { stream: true });
+              gotValidChunk = true;
             }
           } else if (typeof value === 'object') {
             const keys = Object.keys(value);
             if (keys.length > 0) {
               const firstVal = value[keys[0]];
-              if (typeof firstVal === 'string') {
+              if (typeof firstVal === 'string' && firstVal.length > 0) {
+                if (firstVal !== accumulated) {
+                  gotValidChunk = true;
+                }
                 accumulated = firstVal;
               }
             }
+          }
+          if (gotValidChunk) {
+            armIdleTimer();
           }
           if (onPartial && accumulated) {
             try {
@@ -17622,7 +17937,7 @@
             ok: false,
             aborted: !timedOut,
             text: '',
-            error: timedOut ? '요청 시간 초과(120초)' : '취소되었습니다.',
+            error: timedOut ? makeTimeoutError() : '취소되었습니다.',
             unsupported: false,
           };
         }
@@ -17638,19 +17953,13 @@
       }
     })();
 
-    const timeoutPromise = new Promise((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        triggerCancel().catch(() => {});
-        resolve({ ok: false, aborted: false, text: '', error: '요청 시간 초과(120초)', unsupported: false });
-      }, timeoutMs);
-    });
-
     work.catch(() => {});
     try {
       return await Promise.race([work, timeoutPromise]);
     } finally {
-      if (timer) clearTimeout(timer);
+      settled = true;
+      clearTimers();
+      resolveTimeout = null;
       activeReaderCancel = null;
     }
   }
@@ -17718,8 +18027,9 @@
       });
     }
 
-    // 3) 보정 후 불가피한 꼬리 2,049 tok 초과 지속 (Gemini 4 계열 · 2턴 연속)
-    const appliedHist = assistHistory.filter((h) => h.status === 'applied');
+    // 3) 보정 후 불가피한 꼬리 2,049 tok 초과 지속 (Gemini 4 계열 · 실제 연속 2턴)
+    const h0 = assistHistory[0] || null;
+    const h1 = assistHistory[1] || null;
     const latestMain = scopedMain[0] || null;
     const modelStr = String(latestMain?.model || p.modelHint || '').toLowerCase();
     const isGeminiModel =
@@ -17729,16 +18039,17 @@
       Boolean(p.isGemini);
     if (
       isGeminiModel &&
-      appliedHist.length >= 2 &&
-      (Number(appliedHist[0].trailingPostEstTokens) || 0) >= GEMINI4_DEADZONE_TOKENS &&
-      (Number(appliedHist[1].trailingPostEstTokens) || 0) >= GEMINI4_DEADZONE_TOKENS
+      h0?.status === 'applied' &&
+      h1?.status === 'applied' &&
+      (Number(h0.trailingPostEstTokens) || 0) >= GEMINI4_DEADZONE_TOKENS &&
+      (Number(h1.trailingPostEstTokens) || 0) >= GEMINI4_DEADZONE_TOKENS
     ) {
-      const topCulprit = extractTopTailBreakdownCulprit(appliedHist[0].tailBreakdown);
+      const topCulprit = extractTopTailBreakdownCulprit(h0.tailBreakdown);
       const culpritPhrase = topCulprit ? ` 1위 주범: ${topCulprit} —` : '';
       banners.push({
         id: 'persistent_tail_deadzone',
         level: 'danger',
-        title: `보정 후 꼬리 2,049 토큰 초과 지속 (최근 2턴 연속 ~${formatNumber(appliedHist[0].trailingPostEstTokens)} tok)`,
+        title: `보정 후 꼬리 2,049 토큰 초과 지속 (최근 2턴 연속 ~${formatNumber(h0.trailingPostEstTokens)} tok)`,
         body: `정적 앵커 억제 후에도 동적 꼬리가 Gemini 4 데드존(2,049 tok)을 넘고 있습니다.${culpritPhrase} 해당 외부 주입(LTM 검색량 · 작가의 노트 · 동적 지시)의 토큰 예산을 줄여 주세요.`,
       });
     }
@@ -17869,9 +18180,10 @@
     classifyDynamicTailItemCategory,
     summarizeDynamicTailBreakdown,
     isOAuth2TokenFormBody,
-    // v0.9.0 자체 AI 진단 · Option B 경과시간 · 외부 처방 배너 Pure API
+    // v0.9.0 ~ v0.9.5 자체 AI 진단 · 안전 마크다운 · Option B 경과시간 · 외부 처방 배너 Pure API
     detectExplicitPluginPrompt,
     ANCHAN_DIAG_SYSTEM_PROMPT,
+    renderSafeDiagMarkdownHtml,
     splitReasoningBlocks,
     runSelfDiagLlm,
     formatElapsedCompact,
@@ -19924,9 +20236,7 @@
                 clearTimeout(dragWatchdogTimer);
                 dragWatchdogTimer = null;
               }
-              if (expectedEpoch === undefined || dragWatchdogEpoch === expectedEpoch) {
-                dragWatchdogEpoch = null;
-              }
+              dragWatchdogEpoch = null;
             }
             const toRemove = [];
             if (expectedEpoch === undefined) {
@@ -20593,10 +20903,81 @@
         }
         .ag-modal {
           width: 100%; max-width: 860px; max-height: 92vh; min-width: 0;
+          --ag-diag-fg: #e2e8f0;
+          --ag-diag-strong: #f8fafc;
+          --ag-diag-heading: #bae6fd;
+          --ag-diag-code-bg: #151d2f;
+          --ag-diag-code-fg: #7dd3fc;
+          --ag-diag-code-border: #24314a;
+          --ag-diag-pre-bg: #080d18;
+          --ag-diag-hr: #24314a;
           background: #111726; color: #e2e8f0; color-scheme: dark;
           border: 1px solid #263147; border-radius: 16px;
           display: flex; flex-direction: column; overflow: hidden;
           box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+        }
+        .ag-modal.ag-theme-light, :root[data-theme="light"] .ag-modal {
+          --ag-diag-fg: #1e293b;
+          --ag-diag-strong: #0f172a;
+          --ag-diag-heading: #0369a1;
+          --ag-diag-code-bg: #f1f5f9;
+          --ag-diag-code-fg: #0f172a;
+          --ag-diag-code-border: #cbd5e1;
+          --ag-diag-pre-bg: #f8fafc;
+          --ag-diag-hr: #cbd5e1;
+          background: #ffffff; color: #1e293b; color-scheme: light;
+          border-color: #cbd5e1;
+        }
+        .ag-modal.ag-theme-light .ag-header, :root[data-theme="light"] .ag-modal .ag-header,
+        .ag-modal.ag-theme-light .ag-tabs, :root[data-theme="light"] .ag-modal .ag-tabs {
+          background: #f8fafc; border-color: #e2e8f0;
+        }
+        .ag-modal.ag-theme-light .ag-title, :root[data-theme="light"] .ag-modal .ag-title,
+        .ag-modal.ag-theme-light .ag-tab.active, :root[data-theme="light"] .ag-modal .ag-tab.active,
+        .ag-modal.ag-theme-light .ag-card-val, :root[data-theme="light"] .ag-modal .ag-card-val {
+          color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-sub, :root[data-theme="light"] .ag-modal .ag-sub,
+        .ag-modal.ag-theme-light .ag-tab, :root[data-theme="light"] .ag-modal .ag-tab,
+        .ag-modal.ag-theme-light .ag-card-label, :root[data-theme="light"] .ag-modal .ag-card-label,
+        .ag-modal.ag-theme-light .ag-card-sub, :root[data-theme="light"] .ag-modal .ag-card-sub,
+        .ag-modal.ag-theme-light .ag-diag-notice, :root[data-theme="light"] .ag-modal .ag-diag-notice {
+          color: #475569;
+        }
+        .ag-modal.ag-theme-light .ag-btn, :root[data-theme="light"] .ag-modal .ag-btn {
+          background: #f1f5f9; border-color: #cbd5e1; color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-btn-primary, :root[data-theme="light"] .ag-modal .ag-btn-primary {
+          background: #2563eb; border-color: #2563eb; color: #ffffff;
+        }
+        .ag-modal.ag-theme-light .ag-export-box, :root[data-theme="light"] .ag-modal .ag-export-box,
+        .ag-modal.ag-theme-light .ag-diag-box, :root[data-theme="light"] .ag-modal .ag-diag-box,
+        .ag-modal.ag-theme-light .ag-card, :root[data-theme="light"] .ag-modal .ag-card,
+        .ag-modal.ag-theme-light .ag-item, :root[data-theme="light"] .ag-modal .ag-item,
+        .ag-modal.ag-theme-light .ag-assist-card, :root[data-theme="light"] .ag-modal .ag-assist-card,
+        .ag-modal.ag-theme-light .ag-setting-row, :root[data-theme="light"] .ag-modal .ag-setting-row {
+          background: #f8fafc; border-color: #cbd5e1; color: #1e293b;
+        }
+        .ag-modal.ag-theme-light .ag-diag-result, :root[data-theme="light"] .ag-modal .ag-diag-result,
+        .ag-modal.ag-theme-light .ag-export-ta, :root[data-theme="light"] .ag-modal .ag-export-ta,
+        .ag-modal.ag-theme-light .ag-select, :root[data-theme="light"] .ag-modal .ag-select,
+        .ag-modal.ag-theme-light .ag-input, :root[data-theme="light"] .ag-modal .ag-input {
+          background: #ffffff; border-color: #cbd5e1; color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-diag-details, :root[data-theme="light"] .ag-modal .ag-diag-details {
+          background: #f1f5f9; border-color: #cbd5e1;
+        }
+        .ag-modal.ag-theme-light .ag-diag-details > summary, :root[data-theme="light"] .ag-modal .ag-diag-details > summary {
+          color: #0369a1;
+        }
+        .ag-modal.ag-theme-light .ag-diag-details .ag-diag-pre, :root[data-theme="light"] .ag-modal .ag-diag-details .ag-diag-pre {
+          border-top-color: #cbd5e1; color: #334155;
+        }
+        .ag-modal.ag-theme-light .ag-badge-info, :root[data-theme="light"] .ag-modal .ag-badge-info {
+          background: rgba(2,132,199,0.1); color: #0369a1; border-color: rgba(2,132,199,0.35);
+        }
+        .ag-modal.ag-theme-light .ag-badge-amber, :root[data-theme="light"] .ag-modal .ag-badge-amber {
+          background: rgba(217,119,6,0.12); color: #b45309; border-color: rgba(217,119,6,0.35);
         }
         .ag-header {
           flex-shrink: 0;
@@ -20700,6 +21081,7 @@
         }
         #ag-toast-slot { flex-shrink: 0; }
         .ag-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+        .ag-body > * { flex-shrink: 0; }
         .ag-banner {
           border-radius: 10px; padding: 10px 13px; font-size: 12px; line-height: 1.5;
           border: 1px solid #334155; background: #172033; color: #cbd5e1;
@@ -20721,7 +21103,7 @@
         }
         .ag-card-label { font-size: 11px; color: #94a3b8; }
         .ag-card-val { font-size: 17px; font-weight: 700; color: #f8fafc; margin-top: 4px; overflow-wrap: break-word; }
-        .ag-card-sub { font-size: 10.5px; color: #64748b; margin-top: 2px; line-height: 1.35; overflow-wrap: break-word; }
+        .ag-card-sub { font-size: 10.5px; color: #94a3b8; margin-top: 2px; line-height: 1.35; overflow-wrap: break-word; }
         .ag-spark-wrap {
           display: flex; align-items: flex-end; gap: 5px; height: 34px; padding: 6px 10px;
           background: #131b2c; border: 1px solid #222e46; border-radius: 10px;
@@ -20885,7 +21267,37 @@
         .ag-diag-details .ag-diag-pre {
           padding: 8px 10px; border-top: 1px solid #202c44; font-size: 11.5px; color: #94a3b8;
         }
-        .ag-assist-history-diag { font-size: 10.5px; color: #64748b; word-break: break-all; }
+        .ag-diag-md {
+          font-size: 12px; line-height: 1.58; color: var(--ag-diag-fg);
+          word-break: break-word; overflow-wrap: anywhere; min-width: 0;
+        }
+        .ag-diag-md .ag-diag-h {
+          font-size: 12.5px; font-weight: 700; color: var(--ag-diag-heading);
+          margin: 8px 0 4px;
+        }
+        .ag-diag-md .ag-diag-h:first-child { margin-top: 0; }
+        .ag-diag-md .ag-diag-p { margin: 0 0 6px; }
+        .ag-diag-md .ag-diag-p:last-child { margin-bottom: 0; }
+        .ag-diag-md strong { color: var(--ag-diag-strong); font-weight: 700; }
+        .ag-diag-md em { font-style: italic; }
+        .ag-diag-md code {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11px; padding: 1px 4px; border-radius: 4px;
+          background: var(--ag-diag-code-bg); color: var(--ag-diag-code-fg);
+          border: 1px solid var(--ag-diag-code-border); overflow-wrap: anywhere;
+        }
+        .ag-diag-md .ag-diag-code {
+          margin: 6px 0; padding: 8px 10px; border-radius: 7px; max-width: 100%;
+          overflow-x: auto; background: var(--ag-diag-pre-bg);
+          border: 1px solid var(--ag-diag-code-border);
+        }
+        .ag-diag-md .ag-diag-code code {
+          padding: 0; border: none; background: transparent; white-space: pre;
+        }
+        .ag-diag-md .ag-diag-list { margin: 4px 0 6px; padding-left: 18px; }
+        .ag-diag-md .ag-diag-list li { margin: 2px 0; }
+        .ag-diag-md .ag-diag-hr { border: none; border-top: 1px solid var(--ag-diag-hr); margin: 8px 0; }
+        .ag-assist-history-diag { font-size: 10.5px; color: #94a3b8; word-break: break-all; }
       `;
       document.head.appendChild(style);
     }
@@ -20909,9 +21321,9 @@
         .join('');
       const sparkLabel = prefixOnly ? `최근 ${recent.length}턴 추이 (프리픽스 일치율)` : `최근 ${recent.length}턴 추이`;
       return `
-        <div style="display:flex;align-items:center;gap:10px;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <span style="font-size:11px;color:#94a3b8;white-space:nowrap;">${escapeHtml(sparkLabel)}</span>
-          <div class="ag-spark-wrap" style="flex:1;">${bars}</div>
+          <div class="ag-spark-wrap" style="flex:1;min-width:140px;">${bars}</div>
         </div>`;
     }
 
@@ -20982,61 +21394,8 @@
       }, 3200);
     }
 
-    function renderDashboard(opts) {
-      ensureDashboardStyles();
-      const prevScrollTop = opts && opts.resetScroll ? 0 : document.querySelector('.ag-body')?.scrollTop || 0;
-
-      // 활성 레인이 초기화·만료되었으면 메인으로 자동 복귀
-      if (activeLaneId !== 'main' && activeLaneId !== 'plugin_summary' && !store.pluginLanes.has(activeLaneId)) {
-        activeLaneId = 'main';
-      }
-      if (activeLaneId === 'plugin_summary' && store.pluginLanes.size === 0) {
-        activeLaneId = 'main';
-      }
-
-      const activePluginLane =
-        activeLaneId !== 'main' && activeLaneId !== 'plugin_summary' ? store.pluginLanes.get(activeLaneId) || null : null;
-      const isPluginSummaryView = activeLaneId === 'plugin_summary';
-      const isPluginSubLaneView = Boolean(activePluginLane);
-      const st = evaluateActiveScopeStatus();
-      const ring = RING_COLORS[st.severity] || RING_COLORS.idle;
-      const headUri = ANCHAN_HEADS[st.mood] || ANCHAN_HEADS.sleep;
-      const pluginSummary = computePluginSummaryMetrics(store);
-      const activeMainModels = new Set((store.mainHistory || []).filter((h) => !h.isError).map((h) => h.model));
-
-      const buildScopeExportOpts = () => ({
-        scope: activeLaneId,
-        store,
-        lane: activePluginLane,
-        includePluginDiffSnippets,
-        assistSummary: buildAssistExportSummary(),
-        assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
-      });
-
-      const getScopeFileSlug = () => {
-        if (activeLaneId === 'main') return 'main';
-        if (activeLaneId === 'plugin_summary') return 'plugins';
-        const slug = String(activePluginLane?.familySlug || 'plugin')
-          .toLowerCase()
-          .replace(/[^a-z0-9_-]+/g, '-')
-          .slice(0, 24);
-        return slug || 'plugin';
-      };
-
-      const visibleLogs = isPluginSummaryView
-        ? []
-        : isPluginSubLaneView
-          ? activePluginLane.history
-          : showIgnoredAuxLogs
-            ? [...store.mainHistory, ...store.ignoredAuxHistory].sort((a, b) => (b._seq || 0) - (a._seq || 0))
-            : store.mainHistory;
-
-      const deviceStorageBannerHtml = deviceStorageLoadFailed
-        ? `<div class="ag-banner ag-banner-danger" id="ag-device-storage-banner" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <div><b>장치 설정 저장소 보호 모드:</b> ${escapeHtml(deviceStorageError || '손상된 장치 설정 데이터 감지')} 기존 데이터를 보호하기 위해 자동 저장이 잠겨 있습니다.</div>
-            <button class="ag-btn ag-btn-sm" id="ag-device-reset-corrupt-storage" style="flex-shrink:0;">장치 설정 저장소 초기화</button>
-          </div>`
-        : '';
+    function buildDashboardBannersHtml(ctx) {
+      const { activePluginLane, isPluginSummaryView, isPluginSubLaneView, st, isPrefixWatchMode, buildScopeExportOpts } = ctx;
       let bannersHtml = '';
       if (showConsultExport) {
         const consultText = buildAiConsultExport(
@@ -21063,7 +21422,7 @@
           : selfDiagText
             ? `<div class="ag-diag-result" id="ag-self-diag-result">
                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                   <span style="font-size:11.5px;font-weight:700;color:#bae6fd;">${selfDiagRunning ? `내 AI 분석 중 (${escapeHtml(diagTargetLabel)})...` : `내 AI 분석 결과 (${escapeHtml(diagTargetLabel)})`}</span>
+                   <span style="font-size:11.5px;font-weight:700;color:var(--ag-diag-heading);">${selfDiagRunning ? `내 AI 분석 중 (${escapeHtml(diagTargetLabel)})...` : `내 AI 분석 결과 (${escapeHtml(diagTargetLabel)})`}</span>
                    <button class="ag-btn ag-btn-sm" id="ag-self-diag-copy-btn" ${selfDiagRunning ? 'disabled' : ''}>결과 복사</button>
                  </div>
                  ${
@@ -21074,7 +21433,7 @@
                         </details>`
                      : ''
                  }
-                 <pre class="ag-diag-pre" id="ag-self-diag-answer">${escapeHtml(parsedDiag.answer || (selfDiagRunning ? '응답을 생성 중입니다...' : selfDiagText))}</pre>
+                 <div class="ag-diag-md" id="ag-self-diag-answer">${renderSafeDiagMarkdownHtml(parsedDiag.answer || (selfDiagRunning ? '응답을 생성 중입니다...' : selfDiagText))}</div>
                </div>`
             : selfDiagRunning
               ? `<div class="ag-diag-result" id="ag-self-diag-result">
@@ -21085,7 +21444,7 @@
           <div class="ag-export-box">
             <div class="ag-export-head">
               <div>
-                <div style="font-weight:700;color:#e0f2fe;font-size:12.5px;">AI 상담용 로그 Export (Gemini · Claude · ChatGPT 복붙용)</div>
+                <div style="font-weight:700;color:var(--ag-diag-heading);font-size:12.5px;">AI 상담용 로그 Export (Gemini · Claude · ChatGPT 복붙용)</div>
                 <div style="font-size:11px;color:#94a3b8;margin-top:2px;">
                   API 키·토큰·사설 프록시 주소는 자동 마스킹되며, 플러그인 레인의 대화 입력 스니펫은 기본 제외됩니다.
                 </div>
@@ -21100,7 +21459,7 @@
             <div class="ag-diag-box" id="ag-self-diag-panel">
               <div class="ag-diag-controls">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  <span style="font-weight:700;font-size:12px;color:#bae6fd;">내 AI로 바로 분석</span>
+                  <span style="font-weight:700;font-size:12px;color:var(--ag-diag-heading);">내 AI로 바로 분석</span>
                   <select class="ag-select" id="ag-self-diag-mode" style="width:auto;min-width:132px;font-size:11.5px;padding:4px 8px;" ${selfDiagRunning ? 'disabled' : ''}>
                     <option value="otherAx" ${selfDiagMode === 'otherAx' ? 'selected' : ''}>보조 모델 (otherAx)</option>
                     <option value="model" ${selfDiagMode === 'model' ? 'selected' : ''}>메인 모델 (model)</option>
@@ -21169,11 +21528,6 @@
             ${escapeHtml(st.deadzoneDiag.summary)}
           </div>`;
       }
-      const isPrefixWatchMode =
-        activeLaneId === 'main' &&
-        Boolean(st.hasOpaqueStream) &&
-        st.measuredHitPct == null &&
-        (st.chatMeasuredCount || 0) === 0;
       if (st.hasOpaqueStream) {
         const shiftSuspectCount = Number(store.diagnostics?.pipeFetchLogShiftSuspectCount) || 0;
         const shiftRescuedCount = Number(store.diagnostics?.pipeFetchLogRescuedCount) || 0;
@@ -21228,25 +21582,13 @@
         }
       }
 
-      const ttlBadgeHtml = st.ttlInfo
-        ? `<span id="ag-ttl-live" class="ag-badge ${st.ttlInfo.expired ? 'ag-badge-dim' : st.ttlInfo.expiringSoon ? 'ag-badge-amber' : 'ag-badge-info'}" title="${escapeHtml(st.ttlInfo.tooltip || '')}">${escapeHtml(st.ttlInfo.label)}</span>`
-        : '';
-      const effAlarmOn = config.ttlAlarmSec > 0 && config.alertBubble;
-      const ttlAlarmLabel =
-        config.ttlAlarmSec > 0
-          ? config.alertBubble
-            ? `만료알람 ${config.ttlAlarmSec}s`
-            : '만료알람 OFF(말풍선꺼짐)'
-          : '만료알람 OFF';
-      const ttlAlarmToggleHtml =
-        activeLaneId === 'main' && config.ttlMode !== 'off'
-          ? `<button type="button" id="ag-ttl-alarm-toggle" class="ag-badge ${effAlarmOn ? 'ag-badge-amber' : 'ag-badge-dim'}" style="cursor:pointer;" title="클릭해 캐시 만료 임박 알람 켜기/끄기">${escapeHtml(ttlAlarmLabel)}</button>`
-          : '';
+      return bannersHtml;
+    }
 
-      let tabBodyHtml = '';
-      if (activeTab === 'logs') {
-        // Progressive-disclosure: 플러그인 레인이 1개 이상일 때만 .ag-body 내부 단일 행 가로 스크롤 스위처 노출
-        let laneSwitcherHtml = '';
+    function buildDashboardLogsTabHtml(ctx, bannersHtml) {
+      const { activePluginLane, isPluginSummaryView, isPluginSubLaneView, st, isPrefixWatchMode, pluginSummary, activeMainModels, visibleLogs } = ctx;
+      // Progressive-disclosure: 플러그인 레인이 1개 이상일 때만 .ag-body 내부 단일 행 가로 스크롤 스위처 노출
+      let laneSwitcherHtml = '';
         if (store.pluginLanes.size > 0) {
           const pluginPills = pluginSummary.rows
             .map(
@@ -21497,7 +21839,7 @@
                 <tbody>${rowsHtml}</tbody>
               </table>
             </div>`;
-          tabBodyHtml = `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${hintBanners}${minTokBanner}${summaryTableHtml}`;
+          return `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${hintBanners}${minTokBanner}${summaryTableHtml}`;
         } else {
           const sparkHtml = renderSparklineHtml(visibleLogs, { prefixOnly: isPrefixWatchMode });
           const diag = store.diagnostics || {};
@@ -21749,7 +22091,7 @@
                               : `<button class="ag-btn ag-btn-sm ag-btn-primary ag-diag-enable-assist-btn" data-module="${escapeHtml(fix.moduleKey)}">이 보정 바로 켜기</button>`;
                         return `
                           <div class="ag-fix-card">
-                            <div style="flex:1;min-width:180px;">
+                            <div style="flex:1 1 180px;min-width:0;">
                               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;">
                                 ${statusNote}
                                 <b>${escapeHtml(fix.moduleName)}</b>
@@ -21806,9 +22148,11 @@
               .join('')}</div>`;
           }
 
-          tabBodyHtml = `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${sparkHtml}${filterBar}${listHtml}`;
+          return `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${sparkHtml}${filterBar}${listHtml}`;
         }
-      } else if (activeTab === 'assist') {
+    }
+
+    function buildDashboardAssistTabHtml() {
         const curModelCtx = resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints);
         const curElig = evaluateAssistEligibility(assistConfig, lastKnownChatKey, curModelCtx);
         const curChatState = assistChatStates.get(lastKnownChatKey) || null;
@@ -21927,12 +22271,12 @@
         const disabledAttr = !assistConfig.enabled || assistStorageLoadFailed ? 'disabled' : '';
         const focusCls = (key) => (assistFocusModule === key ? ' focused' : '');
 
-        tabBodyHtml = `
+        return `
           ${
             assistStorageLoadFailed
               ? `<div class="ag-banner ag-banner-danger" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
                    <div><b>보정 저장소 보호 모드:</b> ${escapeHtml(assistStorageError || '손상된 저장소 데이터 감지')} 기존 데이터를 보호하기 위해 자동 저장이 잠겨 있습니다.</div>
-                   <button class="ag-btn ag-btn-sm" id="ag-assist-reset-corrupt-storage">손상된 보정 저장소 초기화</button>
+                   <button class="ag-btn ag-btn-sm" id="ag-assist-reset-corrupt-storage" style="flex-shrink:0;">손상된 보정 저장소 초기화</button>
                  </div>`
               : ''
           }
@@ -21946,9 +22290,9 @@
           }
           <div class="ag-assist-card master">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:700;font-size:13.5px;color:#f8fafc;">
-                  <span>Gemini 암시적 캐싱 보정 (Opt-in)</span>
+                  <span>Gemini 암시적 캐싱 보정 (선택 기능 · 기본 꺼짐)</span>
                   <span class="ag-badge ${curElig.active ? 'ag-badge-ok' : assistConfig.enabled ? 'ag-badge-amber' : 'ag-badge-dim'}">${escapeHtml(curElig.label)}</span>
                 </div>
                 <div class="ag-setting-desc" style="margin-top:4px;line-height:1.5;">
@@ -22021,7 +22365,7 @@
 
           <div class="ag-assist-card${focusCls('lorebookAnchor')}" data-assist-module="lorebookAnchor">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
                   <span>1. 턴-앵커 기반 동적 로어북 Append-Only 승격 · 상시 CBS 보호</span>
                   <span class="ag-badge ag-badge-info">injected_before_cache</span>
@@ -22038,7 +22382,7 @@
 
           <div class="ag-assist-card">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;color:#e0f2fe;">
                   <span>플러그인 실행 순서 (beforeRequest 맨 뒤 우선순위)</span>
                   ${prioBadgeHtml}
@@ -22062,7 +22406,7 @@
 
           <div class="ag-assist-card${focusCls('tailRelocation')}" data-assist-module="tailRelocation">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
                   <span>2. Depth 고정 주입 · 범용 장기기억(LTM) 꼬리 재배치 & 스마트 분할</span>
                   <span class="ag-badge ag-badge-info">depth_shifted</span>
@@ -22103,7 +22447,7 @@
 
           <div class="ag-assist-card${focusCls('quantizedWindow')}" data-assist-module="quantizedWindow">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
                   <span>3. 청크 단위 슬라이딩 윈도우 (<code>db</code> 권한 불필요)</span>
                   <span class="ag-badge ag-badge-info">sliding_window</span>
@@ -22133,7 +22477,7 @@
 
           <div class="ag-assist-card${focusCls('systemFreeze')}" data-assist-module="systemFreeze">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
                   <span>4. 시스템 선두 미세변동 동결 + 꼬리 델타 패치</span>
                   <span class="ag-badge ag-badge-amber">실험적 · 기본 OFF</span>
@@ -22156,7 +22500,7 @@
 
           <div class="ag-assist-card${focusCls('promoteStaticToSystem')}" data-assist-module="promoteStaticToSystem">
             <div class="ag-assist-row">
-              <div style="flex:1;min-width:200px;">
+              <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
                   <span>5. 체크포인트 #1 안전망: 대형 정적 블록 systemInstruction 승격</span>
                   <span class="ag-badge ag-badge-amber">선택 · 기본 OFF</span>
@@ -22188,7 +22532,9 @@
             <b>자동 충돌 회피 & 무변조 안전망:</b>
             보조 요청(<code>type !== 'model'</code>), <b>그룹챗 매니저 루쨩</b> 릴레이, <b>TokenSaver</b> 이어붙이기/PDF, <b>Explicit Cache(cachedContent)</b>, 보조 플러그인 프롬프트가 감지되면 자동으로 100% 패스스루합니다. 예외 발생 시에도 최상위 <code>try/catch</code>로 원본 요청을 그대로 전송합니다.
           </div>`;
-      } else {
+    }
+
+    function buildDashboardSettingsTabHtml() {
         const ignoredChips =
           config.ignoredModels.length > 0
             ? config.ignoredModels
@@ -22211,7 +22557,7 @@
                 .join('')
             : '<span style="font-size:11.5px;color:#64748b;">없음</span>';
 
-        tabBodyHtml = `
+        return `
           <div class="ag-banner ag-banner-safe">
             <b>100% 오프라인 로컬 분석기 · 최소 권한:</b> 외부 통신 코드가 0줄이며, [캐시 보정]을 켜지 않는 한 <code>replacer</code> 권한을 전혀 요청하지 않습니다.
             플로팅 위젯을 끄면 메인 DOM에도 접근하지 않으며, 채팅·설정 메뉴 버튼으로 언제든 수동 스캔할 수 있습니다.
@@ -22325,70 +22671,10 @@
             </div>
             <button class="ag-btn" id="ag-reset-pos">위치 초기화</button>
           </div>`;
-      }
+    }
 
-      const assistTabElig = evaluateAssistEligibility(
-        assistConfig,
-        lastKnownChatKey,
-        resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints)
-      );
-      const assistTabPill = assistTabElig.active
-        ? '<span class="ag-tab-pill ag-tab-pill-on">ON</span>'
-        : assistConfig.enabled
-          ? '<span class="ag-tab-pill ag-tab-pill-wait">대기</span>'
-          : '<span class="ag-tab-pill ag-tab-pill-off">OFF</span>';
-
-      document.body.innerHTML = `
-        <div class="ag-backdrop" id="ag-backdrop">
-          <div class="ag-modal">
-            <div class="ag-header">
-              <div class="ag-brand">
-                <div class="ag-head-img" style="border-color:${ring};background-image:url('${headUri}');"></div>
-                <div>
-                  <div class="ag-title">
-                    캐시 감시관 안쨩
-                    <span style="font-size:11px;color:#64748b;font-weight:500;">v${PLUGIN_VERSION}</span>
-                    ${ttlBadgeHtml}
-                    ${ttlAlarmToggleHtml}
-                  </div>
-                  <div class="ag-sub">${escapeHtml(st.shortTitle)}</div>
-                </div>
-              </div>
-              <div class="ag-actions">
-                <button class="ag-btn ag-btn-primary" id="ag-scan-btn">지금 스캔</button>
-                <button class="ag-btn ${showConsultExport ? 'ag-btn-accent' : ''}" id="ag-consult-toggle-btn">AI 상담 Export</button>
-                <button class="ag-btn" id="ag-copy-report-btn">진단서 복사</button>
-                <button class="ag-btn" id="ag-clear-btn">기록 초기화</button>
-                <button class="ag-btn" id="ag-close-btn">닫기</button>
-              </div>
-            </div>
-            <div class="ag-tabs">
-              <button class="ag-tab ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">감시 로그 · Diff</button>
-              <button class="ag-tab ${activeTab === 'assist' ? 'active' : ''}" data-tab="assist">캐시 보정 ${assistTabPill}</button>
-              <button class="ag-tab ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">위젯 · 경보 설정</button>
-            </div>
-            <div id="ag-toast-slot"></div>
-            <div class="ag-body">${deviceStorageBannerHtml}${tabBodyHtml}</div>
-          </div>
-        </div>`;
-
-      renderToastSlot();
-
-      // 스크롤 위치 보존 또는 리셋 (+ 진단 카드 점프 시 포커스 모듈 카드 자동 스크롤)
-      const bodyEl = document.querySelector('.ag-body');
-      if (bodyEl) bodyEl.scrollTop = prevScrollTop;
-      if (activeTab === 'assist' && assistFocusModule) {
-        try {
-          const focusedCard = document.querySelector(`[data-assist-module="${assistFocusModule}"]`);
-          if (focusedCard && typeof focusedCard.scrollIntoView === 'function') {
-            focusedCard.scrollIntoView({ block: 'nearest' });
-          }
-        } catch {}
-      }
-
-      if (st.ttlInfo && !st.ttlInfo.expired && !isPluginSummaryView) ensureTtlInterval();
-      else stopTtlInterval();
-
+    function bindDashboardHeaderAndExportEvents(ctx) {
+      const { getScopeFileSlug } = ctx;
       // 이벤트 바인딩
       const backdrop = document.getElementById('ag-backdrop');
       if (backdrop) {
@@ -22695,7 +22981,10 @@
             : '캐시 만료 임박 알람을 껐습니다.'
         );
       });
+    }
 
+    function bindDashboardLogsAndNavigationEvents(ctx) {
+      const { activeMainModels } = ctx;
       document.querySelectorAll('.ag-tab').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const nextTab = btn.getAttribute('data-tab') || 'logs';
@@ -22884,7 +23173,9 @@
           }
         });
       });
+    }
 
+    function bindDashboardSettingsTabEvents() {
       // 설정 변경 핸들러 (범위 클램프 + 화면 입력값 즉시 동기화)
       document.getElementById('ag-set-scope')?.addEventListener('change', async (e) => {
         const prevMode = config.collectionMode;
@@ -22995,7 +23286,9 @@
           showTempToast('위치만 임시 초기화되었습니다. 장치 설정 저장소 보호 모드로 저장이 보류되었습니다.');
         }
       });
+    }
 
+    function bindDashboardAssistTabEvents() {
       const guardAssistEdit = (opts) => {
         if (!assistStorageLoadFailed) return false;
         if (opts?.toast !== false) {
@@ -23243,6 +23536,172 @@
         renderDashboard();
         showTempToast('커스텀 장기기억 마커를 모두 삭제했습니다.');
       });
+    }
+
+    function renderDashboard(opts) {
+      ensureDashboardStyles();
+      const prevScrollTop = opts && opts.resetScroll ? 0 : document.querySelector('.ag-body')?.scrollTop || 0;
+
+      // 활성 레인이 초기화·만료되었으면 메인으로 자동 복귀
+      if (activeLaneId !== 'main' && activeLaneId !== 'plugin_summary' && !store.pluginLanes.has(activeLaneId)) {
+        activeLaneId = 'main';
+      }
+      if (activeLaneId === 'plugin_summary' && store.pluginLanes.size === 0) {
+        activeLaneId = 'main';
+      }
+
+      const activePluginLane =
+        activeLaneId !== 'main' && activeLaneId !== 'plugin_summary' ? store.pluginLanes.get(activeLaneId) || null : null;
+      const isPluginSummaryView = activeLaneId === 'plugin_summary';
+      const isPluginSubLaneView = Boolean(activePluginLane);
+      const st = evaluateActiveScopeStatus();
+      const ring = RING_COLORS[st.severity] || RING_COLORS.idle;
+      const headUri = ANCHAN_HEADS[st.mood] || ANCHAN_HEADS.sleep;
+      const pluginSummary = computePluginSummaryMetrics(store);
+      const activeMainModels = new Set((store.mainHistory || []).filter((h) => !h.isError).map((h) => h.model));
+
+      const buildScopeExportOpts = () => ({
+        scope: activeLaneId,
+        store,
+        lane: activePluginLane,
+        includePluginDiffSnippets,
+        assistSummary: buildAssistExportSummary(),
+        assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
+      });
+
+      const getScopeFileSlug = () => {
+        if (activeLaneId === 'main') return 'main';
+        if (activeLaneId === 'plugin_summary') return 'plugins';
+        const slug = String(activePluginLane?.familySlug || 'plugin')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .slice(0, 24);
+        return slug || 'plugin';
+      };
+
+      const visibleLogs = isPluginSummaryView
+        ? []
+        : isPluginSubLaneView
+          ? activePluginLane.history
+          : showIgnoredAuxLogs
+            ? [...store.mainHistory, ...store.ignoredAuxHistory].sort((a, b) => (b._seq || 0) - (a._seq || 0))
+            : store.mainHistory;
+
+      const isPrefixWatchMode =
+        activeLaneId === 'main' &&
+        Boolean(st.hasOpaqueStream) &&
+        st.measuredHitPct == null &&
+        (st.chatMeasuredCount || 0) === 0;
+
+      const ctx = {
+        activePluginLane,
+        isPluginSummaryView,
+        isPluginSubLaneView,
+        st,
+        isPrefixWatchMode,
+        pluginSummary,
+        activeMainModels,
+        visibleLogs,
+        buildScopeExportOpts,
+        getScopeFileSlug,
+      };
+
+      const deviceStorageBannerHtml = deviceStorageLoadFailed
+        ? `<div class="ag-banner ag-banner-danger" id="ag-device-storage-banner" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div><b>장치 설정 저장소 보호 모드:</b> ${escapeHtml(deviceStorageError || '손상된 장치 설정 데이터 감지')} 기존 데이터를 보호하기 위해 자동 저장이 잠겨 있습니다.</div>
+            <button class="ag-btn ag-btn-sm" id="ag-device-reset-corrupt-storage" style="flex-shrink:0;">장치 설정 저장소 초기화</button>
+          </div>`
+        : '';
+      const bannersHtml = activeTab === 'logs' ? buildDashboardBannersHtml(ctx) : '';
+
+      const ttlBadgeHtml = st.ttlInfo
+        ? `<span id="ag-ttl-live" class="ag-badge ${st.ttlInfo.expired ? 'ag-badge-dim' : st.ttlInfo.expiringSoon ? 'ag-badge-amber' : 'ag-badge-info'}" title="${escapeHtml(st.ttlInfo.tooltip || '')}">${escapeHtml(st.ttlInfo.label)}</span>`
+        : '';
+      const effAlarmOn = config.ttlAlarmSec > 0 && config.alertBubble;
+      const ttlAlarmLabel =
+        config.ttlAlarmSec > 0
+          ? config.alertBubble
+            ? `만료알람 ${config.ttlAlarmSec}s`
+            : '만료알람 OFF(말풍선꺼짐)'
+          : '만료알람 OFF';
+      const ttlAlarmToggleHtml =
+        activeLaneId === 'main' && config.ttlMode !== 'off'
+          ? `<button type="button" id="ag-ttl-alarm-toggle" class="ag-badge ${effAlarmOn ? 'ag-badge-amber' : 'ag-badge-dim'}" style="cursor:pointer;" title="클릭해 캐시 만료 임박 알람 켜기/끄기">${escapeHtml(ttlAlarmLabel)}</button>`
+          : '';
+
+      const tabBodyHtml =
+        activeTab === 'logs'
+          ? buildDashboardLogsTabHtml(ctx, bannersHtml)
+          : activeTab === 'assist'
+            ? buildDashboardAssistTabHtml()
+            : buildDashboardSettingsTabHtml();
+
+      const assistTabElig = evaluateAssistEligibility(
+        assistConfig,
+        lastKnownChatKey,
+        resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints)
+      );
+      const assistTabPill = assistTabElig.active
+        ? '<span class="ag-tab-pill ag-tab-pill-on">ON</span>'
+        : assistConfig.enabled
+          ? '<span class="ag-tab-pill ag-tab-pill-wait">대기</span>'
+          : '<span class="ag-tab-pill ag-tab-pill-off">OFF</span>';
+
+      document.body.innerHTML = `
+        <div class="ag-backdrop" id="ag-backdrop">
+          <div class="ag-modal">
+            <div class="ag-header">
+              <div class="ag-brand">
+                <div class="ag-head-img" style="border-color:${ring};background-image:url('${headUri}');"></div>
+                <div>
+                  <div class="ag-title">
+                    캐시 감시관 안쨩
+                    <span style="font-size:11px;color:#64748b;font-weight:500;">v${PLUGIN_VERSION}</span>
+                    ${ttlBadgeHtml}
+                    ${ttlAlarmToggleHtml}
+                  </div>
+                  <div class="ag-sub">${escapeHtml(st.shortTitle)}</div>
+                </div>
+              </div>
+              <div class="ag-actions">
+                <button class="ag-btn ag-btn-primary" id="ag-scan-btn">지금 스캔</button>
+                <button class="ag-btn ${showConsultExport ? 'ag-btn-accent' : ''}" id="ag-consult-toggle-btn">AI 상담 Export</button>
+                <button class="ag-btn" id="ag-copy-report-btn">진단서 복사</button>
+                <button class="ag-btn" id="ag-clear-btn">기록 초기화</button>
+                <button class="ag-btn" id="ag-close-btn">닫기</button>
+              </div>
+            </div>
+            <div class="ag-tabs">
+              <button class="ag-tab ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">감시 로그 · Diff</button>
+              <button class="ag-tab ${activeTab === 'assist' ? 'active' : ''}" data-tab="assist">캐시 보정 ${assistTabPill}</button>
+              <button class="ag-tab ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">위젯 · 경보 설정</button>
+            </div>
+            <div id="ag-toast-slot"></div>
+            <div class="ag-body">${deviceStorageBannerHtml}${tabBodyHtml}</div>
+          </div>
+        </div>`;
+
+      renderToastSlot();
+
+      // 스크롤 위치 보존 또는 리셋 (+ 진단 카드 점프 시 포커스 모듈 카드 자동 스크롤)
+      const bodyEl = document.querySelector('.ag-body');
+      if (bodyEl) bodyEl.scrollTop = prevScrollTop;
+      if (activeTab === 'assist' && assistFocusModule) {
+        try {
+          const focusedCard = document.querySelector(`[data-assist-module="${assistFocusModule}"]`);
+          if (focusedCard && typeof focusedCard.scrollIntoView === 'function') {
+            focusedCard.scrollIntoView({ block: 'nearest' });
+          }
+        } catch {}
+      }
+
+      if (st.ttlInfo && !st.ttlInfo.expired && !isPluginSummaryView) ensureTtlInterval();
+      else stopTtlInterval();
+
+      bindDashboardHeaderAndExportEvents(ctx);
+      bindDashboardLogsAndNavigationEvents(ctx);
+      bindDashboardSettingsTabEvents();
+      bindDashboardAssistTabEvents();
     }
 
     async function openDashboard(openOpts) {
