@@ -23233,3 +23233,2712 @@ await asyncTest('T266: v0.9.5 runSelfDiagLlm settles immediately with aborted:tr
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 room isolation, lossless deltas and persistence
+const gem096 = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+const user096 = (memo = 'u1') => ({ role: 'user', memo, removable: true, content: 'Continue the journey.' });
+const sys096 = (content) => ({ role: 'system', content });
+const joined096 = (msgs) => msgs.map((m) => m.content).join('\n');
+const occurrences096 = (msgs, text, count) => assert.equal(joined096(msgs).split(text).length - 1, count, text);
+function apply096(messages, chatState, modules, extra = {}) {
+  const res = core.applyImplicitCacheAssist(messages, {
+    type: 'model', chatKey: 'char1:room1', chatState, modelCtx: gem096,
+    assistConfig: {
+      ...core.createDefaultAssistConfig(), enabled: true, autoDetectUnknownLtm: false, ltmStrategy: 'smart_split',
+      modules: { lorebookAnchor: false, tailRelocation: false, quantizedWindow: false, systemFreeze: false, ...modules },
+    },
+    ...extra,
+  });
+  assert.equal(res.telemetry.modelDiag.confidence, 'known_gemini');
+  assert.ok(['applied', 'noop'].includes(res.telemetry.status), res.telemetry.reason);
+  return res;
+}
+
+const storage096 = 'anchan_cache_guard_assist_v1';
+async function runtime096(chatStates = {}, config = {}) {
+  const h = createMockRuntimeHarness({
+    cbsVars: { model: 'google_gemini_2_5_pro' },
+    initialPluginStorage: { [storage096]: JSON.stringify({
+      schemaVersion: 1, config: { ...core.createDefaultAssistConfig(), enabled: true, ...config }, chatStates,
+    }) },
+  });
+  await h.bootSettle();
+  assert.equal(h.getActiveReplacerCount(), 1);
+  const writes = [];
+  const api = h.sandbox.Risuai;
+  const save = api.pluginStorage.setItem;
+  api.pluginStorage.setItem = async (k, v) => {
+    if (k === storage096) writes.push(v);
+    return save(k, v);
+  };
+  return { h, api, writes };
+}
+const request096 = (memo) => [
+  sys096('Base world.'), { ...sys096('ROOM_MEMORY_MARKER'), memo: 'supaMemory' }, user096(memo),
+];
+
+await asyncTest('T267: forced refresh errors, missing IDs and invalid indices bypass a primed room by reference', async () => {
+  const { h, api, writes } = await runtime096();
+  try {
+    const warm = await h.runBeforeRequest(request096('u1'));
+    assert.equal(warm.at(-1).memo, 'anchan_assist_tail');
+    assert.equal(writes.length, 1);
+    const saved = h.pluginStorageMap.get(storage096);
+    assert.ok(JSON.parse(saved).chatStates['char1:room1']);
+    const fail = async () => { throw new Error('refresh failed'); };
+    for (const [method, replacement] of [
+      ['getCurrentCharacterIndex', fail], ['getCurrentChatIndex', fail],
+      ['getCurrentCharacterIndex', async () => -1], ['getCurrentChatIndex', async () => -1],
+      ['getCharacter', fail], ['getChatFromIndex', fail], ['getCharacter', async () => ({ name: 'No stable ID' })],
+    ]) {
+      const original = api[method];
+      api[method] = replacement;
+      const input = request096('u2');
+      assert.strictEqual(await h.runBeforeRequest(input), input, method);
+      api[method] = original;
+    }
+    h.setActiveRoom(0, 0, 'char1', '');
+    const input = request096('u3');
+    assert.strictEqual(await h.runBeforeRequest(input), input);
+    assert.equal(writes.length, 1);
+    assert.equal(h.pluginStorageMap.get(storage096), saved);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T268: index drift, same-index identity changes and conflicting hydrated IDs abort before commit', async () => {
+  for (const target of [[1, 0, 'char1', 'room1'], [0, 1, 'char1', 'room1'], [0, 0, 'char1', 'room2'], [0, 0, 'other', 'room1']]) {
+    const { h, api, writes } = await runtime096();
+    try {
+      let prepared = 0;
+      api.getCurrentLorebookEntries = async () => { prepared++; h.setActiveRoom(...target); return []; };
+      const input = request096('u2');
+      assert.strictEqual(await h.runBeforeRequest(input), input);
+      assert.equal(prepared, 1);
+      api.getChatFromIndex = async () => ({ id: 'disagrees' });
+      assert.strictEqual(await h.runBeforeRequest(input), input);
+      assert.equal(writes.length, 0);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T269: a stable listed ID supports an unhydrated placeholder without leaking another room', async () => {
+  const { h, api, writes } = await runtime096();
+  try {
+    api.getChatFromIndex = async () => ({ _placeholder: true });
+    const out = await h.runBeforeRequest(request096('u1'));
+    assert.equal(out.at(-1).memo, 'anchan_assist_tail');
+    occurrences096(out, 'ROOM_MEMORY_MARKER', 1);
+    assert.deepEqual(Object.keys(JSON.parse(writes.at(-1)).chatStates), ['char1:room1']);
+  } finally { await h.triggerUnload(); }
+});
+
+const lines096 = ['### Compact Index', ...Array.from({ length: 120 }, (_, i) => '- Index_' + i + ' records a separate district.')];
+const lore096 = { id: 'world096', comment: 'World Index', alwaysActive: true, mode: 'constant',
+  content: lines096.map((line, i) => i ? '{{#if {{getvar::district' + i + '}}}}' + line + '{{/if}}' : line).join('\n') };
+function cbs096(lines, state, ram, chatKey = 'c:world096') {
+  const body = lines.join('\n');
+  return apply096([sys096('Base world.\n\n' + body), user096()], state, { lorebookAnchor: true, systemFreeze: true }, {
+    chatKey, ramAlwaysLoreCache: ram, lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+  });
+}
+
+test('T270: ambiguous room keys cannot populate or touch a shared CBS RAM map', () => {
+  for (const key of ['default', '', '   ', '0:1']) {
+    const ram = new Map();
+    const first = cbs096(lines096, null, ram, key);
+    assert.equal(first.telemetry.alwaysObservedCount, 1);
+    assert.equal(ram.size, 0);
+    const next = cbs096(lines096.slice(0, -1), first.nextChatState, ram, key);
+    assert.equal(next.telemetry.alwaysDeltaFrozenCount, 0);
+    occurrences096(next.messages, 'Index_119 ', 0);
+    assert.equal(ram.size, 0);
+  }
+});
+
+const dyn096 = (tag) => '[Regional update]\n' + 'A shared introduction to all the regions in the northern kingdom. '.repeat(2) + tag;
+function blocks096(bodies, state, users = [user096()]) {
+  return apply096([sys096('Primary instruction.'), sys096('Stable secondary instruction.'), ...bodies.map(sys096), ...users],
+    state, { lorebookAnchor: true });
+}
+
+test('T271: three new dynamic blocks sharing a key reach one tail exactly once each', () => {
+  const base = blocks096([]).nextChatState;
+  const tags = ['REGION_ALPHA', 'REGION_BETA', 'REGION_GAMMA'];
+  const res = blocks096(tags.map(dyn096), base);
+  assert.equal(res.telemetry.status, 'applied');
+  assert.equal(res.nextChatState.loreLedger.length, 0);
+  assert.equal(res.messages.at(-1).memo, 'anchan_assist_tail');
+  for (const tag of tags) {
+    occurrences096(res.messages, tag, 1);
+    occurrences096([res.messages.at(-1)], tag, 1);
+  }
+  occurrences096(res.messages, 'Stable secondary instruction.', 1);
+});
+
+test('T272: exact ledger body survives either collision order, unmatched siblings never overwrite it', () => {
+  const seed = blocks096([dyn096('FIXED_MARK')], blocks096([]).nextChatState);
+  assert.equal(seed.telemetry.promotedLoreCount, 1);
+  for (const tags of [['FIXED_MARK', 'EXTRA_MARK'], ['EXTRA_MARK', 'FIXED_MARK']]) {
+    const result = blocks096(tags.map(dyn096), seed.nextChatState);
+    assert.equal(result.telemetry.status, 'applied');
+    assert.deepEqual(result.nextChatState.loreLedger, seed.nextChatState.loreLedger);
+    for (const tag of tags) occurrences096(result.messages, tag, 1);
+    occurrences096([result.messages.at(-1)], 'FIXED_MARK', 0);
+    occurrences096([result.messages.at(-1)], 'EXTRA_MARK', 1);
+  }
+});
+
+test('T273: ordinary cross-turn mutations still go volatile and overflow preserves 200 front anchors', () => {
+  const base = blocks096([]).nextChatState;
+  const a = blocks096([dyn096('FIRST_MARK')], base);
+  const b = blocks096([dyn096('SECOND_MARK')], a.nextChatState, [user096(), user096('u2')]);
+  const c = blocks096([dyn096('THIRD_MARK')], b.nextChatState, [user096(), user096('u2'), user096('u3')]);
+  assert.equal(c.telemetry.status, 'applied');
+  assert.equal(c.nextChatState.volatileLoreKeys.length, 1);
+  occurrences096(c.messages, 'FIRST_MARK', 0);
+  occurrences096(c.messages, 'SECOND_MARK', 0);
+  occurrences096(c.messages, 'THIRD_MARK', 1);
+  base.loreLedger = Array.from({ length: 200 }, (_, i) => ({ key: 'lb:' + i, text: 'Stable<' + i + '>', anchorId: 'u1' }));
+  const full = blocks096([dyn096('OVERFLOW_MARK')], base);
+  assert.equal(full.nextChatState.loreLedger.length, 200);
+  occurrences096(full.messages, 'Stable<0>', 1);
+  occurrences096(full.messages, 'Stable<199>', 1);
+  occurrences096(full.messages, 'OVERFLOW_MARK', 1);
+});
+
+const entry096 = (n) => 'EVENT<' + n + '> ' + 'The party passed the eastern gate. '.repeat(6).trim();
+function nested096(note, extra = []) {
+  const wrap = (name, ids) => '<' + name + '>\n' + ids.map(entry096).join('\n\n') + '\n</' + name + '>';
+  return '<Previous Conversation>\n' + wrap('Past Events Summary', [1, 2]) + '\n' + note + '\n' +
+    wrap('Past Events Details', [3, 4, ...extra]) + '\n</Previous Conversation>';
+}
+function memory096(text, state) {
+  return apply096([sys096('Stable system.'), { ...sys096(text), memo: 'supaMemory' }, user096()], state,
+    { tailRelocation: true, systemFreeze: true });
+}
+
+test('T274: nested residual edits, additions and deletions rebaseline before M3 can restore stale prose', () => {
+  for (const [prev, next] of [['OLD_ORDER', 'NEW_ORDER'], ['', 'NEW_ORDER'], ['OLD_ORDER', '']]) {
+    const base = memory096(nested096(prev));
+    assert.equal(base.telemetry.ltmSplitStatus, 'baselined');
+    const res = memory096(nested096(next, [5]), base.nextChatState);
+    assert.equal(res.telemetry.ltmSplitStatus, 'rebaselined');
+    assert.equal(res.telemetry.systemFreezeStatus, 'baselined');
+    occurrences096(res.messages, 'OLD_ORDER', 0);
+    occurrences096(res.messages, 'NEW_ORDER', next ? 1 : 0);
+    for (let i = 1; i <= 5; i++) occurrences096(res.messages, 'EVENT<' + i + '>', 1);
+    assert.equal(res.messages[1].content, nested096(next, [5]));
+  }
+});
+
+test('T275: unchanged nested prose permits append-only split, including one additional copy of an item', () => {
+  const original = nested096('KEEP_ORDER');
+  const base = memory096(original);
+  for (const novel of [5, 4]) {
+    const res = memory096(nested096('KEEP_ORDER', [novel]), base.nextChatState);
+    assert.equal(res.telemetry.status, 'applied');
+    assert.equal(res.telemetry.ltmSplitDeltaCount, 1);
+    assert.equal(res.messages[1].content, original);
+    occurrences096(res.messages, 'KEEP_ORDER', 1);
+    occurrences096(res.messages, 'EVENT<4>', novel === 4 ? 2 : 1);
+    occurrences096([res.messages.at(-1)], 'EVENT<' + novel + '>', 1);
+    occurrences096([res.messages.at(-1)], '</Past Events Details>', 0);
+  }
+});
+
+function freeze096(lines, state) {
+  return apply096([sys096('Permanent setting. '.repeat(50) + '\n' + lines.join('\n')), user096()], state, { systemFreeze: true });
+}
+
+test('T276: M3 preserves order and multiplicity across moves, duplicate reduction and mixed canceled edits', () => {
+  for (const [prev, curr] of [
+    [['A1', 'B2', 'C3'], ['B2', 'C3', 'A1']],
+    [['A1', 'B2', 'A1'], ['A1', 'B2']],
+    [['A1', 'B2', 'A1'], ['A1', 'B2', 'C3']],
+    [['A1', 'B2', 'C3', 'D4'], ['X7', 'B2', 'A1', 'D4']],
+    [['A1', 'B2', 'C3', 'D4', 'E5'], ['B2', 'C3', 'A1', 'D4', 'F6']],
+  ]) {
+    const base = freeze096(prev);
+    assert.equal(base.telemetry.systemFreezeStatus, 'baselined');
+    const res = freeze096(curr, base.nextChatState);
+    assert.equal(res.telemetry.systemFreezeStatus, 'rebaselined_major_change');
+    assert.ok(res.messages[0].content.endsWith(curr.join('\n')));
+    occurrences096(res.messages, 'A1', 1);
+    occurrences096(res.messages, 'E5', 0);
+    assert.equal(res.messages.length, 2);
+  }
+});
+
+test('T277: M3 still freezes whitespace and emits an ordinary representable delta', () => {
+  const base = freeze096(['Alpha', 'Beta', 'Gamma']);
+  const white = freeze096([' Alpha ', '', 'Beta', '\tGamma'], base.nextChatState);
+  assert.equal(white.telemetry.status, 'applied');
+  assert.equal(white.telemetry.systemFreezeStatus, 'frozen_whitespace');
+  assert.equal(white.messages[0].content, base.messages[0].content);
+  const edit = freeze096(['Alpha', 'RevisedBeta', 'Gamma'], base.nextChatState);
+  assert.equal(edit.telemetry.status, 'applied');
+  assert.equal(edit.telemetry.systemFreezeStatus, 'frozen_with_delta');
+  occurrences096(edit.messages, 'RevisedBeta', 1);
+});
+
+test('T278: observed and delta-frozen CBS both reject mixed canceled edits and invalidate M3', () => {
+  for (const frozen of [false, true]) {
+    const ram = new Map();
+    let base = cbs096(lines096, null, ram);
+    if (frozen) {
+      base = cbs096(lines096.slice(0, -1), base.nextChatState, ram);
+      assert.equal(base.telemetry.alwaysDeltaFrozenCount, 1);
+    }
+    const reordered = [...lines096];
+    reordered.splice(7, 0, ...reordered.splice(2, 1));
+    reordered[14] = '- REVISED_DISTRICT';
+    const res = cbs096(reordered, base.nextChatState, ram);
+    assert.equal(res.telemetry.alwaysRebaselinedCount, 1);
+    assert.equal(res.telemetry.systemFreezeStatus, 'baselined');
+    assert.ok(res.messages[0].content.endsWith(reordered.join('\n')));
+    occurrences096(res.messages, 'REVISED_DISTRICT', 1);
+    occurrences096(res.messages, 'Index_13 ', 0);
+    occurrences096(res.messages, '[Lorebook Snapshot Delta', 0);
+  }
+});
+
+test('T279: cold seed and actual four-room LRU eviction reset M3 before the next warm CBS delta', () => {
+  for (const evict of [false, true]) {
+    const ram = new Map();
+    const base = cbs096(lines096, null, ram);
+    assert.equal(base.telemetry.systemFreezeStatus, 'baselined');
+    assert.ok(ram.has('c:world096'));
+    if (evict) {
+      for (let i = 0; i < 4; i++) cbs096(lines096, null, ram, 'other:' + i);
+      assert.equal(ram.size, 4);
+    } else ram.clear();
+    assert.equal(ram.has('c:world096'), false);
+    const cold = cbs096(lines096.slice(0, -1), base.nextChatState, ram);
+    assert.equal(cold.telemetry.systemFreezeStatus, 'baselined');
+    assert.equal(cold.telemetry.alwaysObservedCount, 1);
+    occurrences096(cold.messages, 'Index_119 ', 0);
+    const warm = cbs096(lines096.slice(0, -2), cold.nextChatState, ram);
+    assert.equal(warm.telemetry.status, 'applied');
+    assert.equal(warm.telemetry.alwaysDeltaFrozenCount, 1);
+    assert.equal(warm.telemetry.systemFreezeStatus, 'intact');
+    occurrences096(warm.messages, 'Index_119 ', 0);
+    occurrences096(warm.messages, '[Lorebook Snapshot Delta', 1);
+    occurrences096(warm.messages, 'Omitted from current snapshot', 1);
+    occurrences096([warm.messages.at(-1)], 'Index_118 ', 1);
+    assert.equal(warm.messages[0].content, cold.messages[0].content);
+  }
+});
+
+test('T280: oversized CBS snapshots and excessive drift advance observed baselines without stale system patches', () => {
+  for (const huge of [false, true]) {
+    const ram = new Map();
+    const lines = huge ? lines096.map((l) => l + 'x'.repeat(150)) : lines096;
+    const base = cbs096(lines, null, ram);
+    assert.equal(base.telemetry.alwaysObservedCount, 1);
+    const changed = lines.slice(0, huge ? -1 : -18);
+    const res = cbs096(changed, base.nextChatState, ram);
+    assert.equal(res.telemetry.systemFreezeStatus, 'baselined');
+    assert.equal(res.telemetry.alwaysDeltaFrozenCount, 0);
+    assert.equal(huge ? res.telemetry.alwaysObservedCount : res.telemetry.alwaysRebaselinedCount, 1);
+    assert.equal(res.nextChatState.frozenSystemBlocks[0].text, 'Base world.\n\n' + changed.join('\n'));
+    occurrences096(res.messages, 'Index_119 ', 0);
+  }
+});
+
+test('T281: all lifecycle fields participate in persistence while reordered timestamps alone are ignored', () => {
+  const state = core.normalizeChatAssistState({
+    ltmFrozenSlots: {
+      first: { baselineText: 'A'.repeat(20000), itemHashes: ['one'], updatedAt: 5, promotedToPre: true,
+        missCount: 1, stableStreak: 2, lastSeenHash: 'seen', label: 'First' },
+      second: { baselineText: 'B', itemHashes: ['two'], updatedAt: 3 },
+    },
+    bardWikiStability: { first: { hash: 'seen', stableStreak: 2, updatedAt: 1 } },
+    preUserSuffixTracker: { prevText: 'C'.repeat(30000), targetOrigIdx: 2, confirmCount: 1 },
+    frozenSystemBlocks: [{ text: 'D'.repeat(12000) }],
+  });
+  const later = structuredClone(state);
+  later.updatedAt++;
+  later.bardWikiStability.first.updatedAt++;
+  later.ltmFrozenSlots.second.updatedAt = 10;
+  assert.equal(core.hasAssistStateChanged(state, core.normalizeChatAssistState(later)), false);
+  const changes = [
+    ...Object.entries({ promotedToPre: false, missCount: 2, stableStreak: 3, lastSeenHash: 'edited',
+      label: 'Updated', itemHashes: ['new'], baselineText: 'A'.repeat(19999) + 'Z' })
+      .map(([k, v]) => (s) => { s.ltmFrozenSlots.first[k] = v; }),
+    (s) => { s.bardWikiStability.first.stableStreak++; },
+    (s) => { s.preUserSuffixTracker.targetOrigIdx++; },
+    (s) => { s.preUserSuffixTracker.prevText += 'Z'; },
+    (s) => { s.frozenSystemBlocks[0].text += 'Z'; },
+  ];
+  for (const change of changes) {
+    const copy = structuredClone(state);
+    change(copy);
+    assert.equal(core.hasAssistStateChanged(state, copy), true);
+  }
+});
+
+await asyncTest('T282: identical rerolls suppress timestamp writes, a new observed ID persists', async () => {
+  const { h, writes } = await runtime096({}, { autoDetectUnknownLtm: false });
+  try {
+    for (const id of ['u1', 'u1', 'u2']) {
+      const res = await h.runBeforeRequest(request096(id));
+      assert.equal(res.at(-1).memo, 'anchan_assist_tail');
+      await h.advanceTime(50);
+    }
+    assert.deepEqual(writes.map((v) => JSON.parse(v).chatStates['char1:room1'].lastObservedTurnId), ['u1', 'u2']);
+  } finally { await h.triggerUnload(); }
+});
+
+function previous096() {
+  return {
+    ...core.createEmptyChatAssistState(), prevFirstChatId: 'u0', prevLastChatId: 'u9', prevChatCount: 10,
+    prevChatIds: ['u0', 'u3', 'u4', 'u7'], lastObservedTurnId: 'u9',
+    staticAnchorLedger: [{ key: 'keep', label: 'Base', placement: 'pre', text: 'IMMUTABLE_FRONT_ANCHOR' }],
+    baselinePreChatHashes: ['10:aaaaaaaa'],
+  };
+}
+
+test('T283: without chat hydration, previous-last and other known explicit IDs prevent a false full reset', () => {
+  for (const quantizedWindow of [true, false]) {
+    for (const id of ['u9', 'u3']) {
+      const res = apply096([sys096('Main.'), user096(id)], previous096(), { quantizedWindow });
+      assert.equal(res.nextChatState.staticAnchorLedger[0]?.key, 'keep');
+      assert.deepEqual(res.nextChatState.baselinePreChatHashes, ['10:aaaaaaaa']);
+      assert.equal(res.nextChatState.prevLastChatId, id);
+    }
+  }
+});
+
+test('T284: fresh, anonymous and zero-message resets still clear previous front anchors', () => {
+  for (const quantizedWindow of [true, false]) {
+    for (const id of ['u10', 'anon:coincidence', null]) {
+      const state = previous096();
+      if (id === 'anon:coincidence') state.prevLastChatId = id;
+      const res = apply096([sys096('Main.'), ...(id ? [user096(id)] : [])], state, { quantizedWindow });
+      assert.equal(res.nextChatState.staticAnchorLedger.length, 0);
+      assert.equal(res.nextChatState.baselinePreChatHashes, null);
+      occurrences096(res.messages, 'IMMUTABLE_FRONT_ANCHOR', 0);
+    }
+  }
+});
+
+test('T285: older ledger gives way to an affordable active system snapshot and suffix trackers', () => {
+  const active = core.normalizeChatAssistState({
+    updatedAt: 100, frozenSystemBlocks: [{ text: 'S'.repeat(25000) }],
+    sys0SuffixTracker: { prevText: 'P'.repeat(4000) }, preUserSuffixTracker: { prevText: 'U'.repeat(4000) },
+  });
+  const old = { updatedAt: 1, loreLedger: [{ anchorId: 'old', key: 'large', text: 'L'.repeat(17000) }] };
+  const trimmed = core.trimAssistStateMapForStorage({ old, active }, 40000);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) <= 40000);
+  assert.deepEqual(trimmed.active, active);
+  assert.equal(trimmed.old?.loreLedger.length || 0, 0);
+});
+
+function metadata096() {
+  return {
+    preSysSlotTracker: Array.from({ length: 128 }, (_, i) => ({ hash: (100000 + i) + ':abcdef01', prevLen: 100000 + i, prevHead: '한'.repeat(120) })),
+    loreLedger: [{ anchorId: 'u1', key: 'front', text: 'FIRST_ANCHOR' }],
+    staticAnchorLedger: [{ key: 'static', text: 'STATIC_MARK', placement: 'pre' }],
+  };
+}
+
+test('T286: multibyte tracker pressure compacts deterministically without consuming front anchors', () => {
+  const data = { current: metadata096() };
+  const full = core.trimAssistStateMapForStorage(data, 512000);
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) > 60000);
+  const trimmed = core.trimAssistStateMapForStorage(data, 60000);
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) <= 60000);
+  assert.deepEqual(trimmed, core.trimAssistStateMapForStorage(data, 60000));
+  assert.ok(trimmed.current.preSysSlotTracker.length < 128);
+  assert.equal(trimmed.current.loreLedger[0].text, 'FIRST_ANCHOR');
+  assert.equal(trimmed.current.staticAnchorLedger[0].text, 'STATIC_MARK');
+  assert.equal(data.current.preSysSlotTracker.length, 128);
+});
+
+await asyncTest('T287: actual normal and fallback writes include config and serialized multibyte room keys in cap', async () => {
+  const state = metadata096();
+  state.frozenSystemBlocks = [{ text: '큰'.repeat(140000) }];
+  const { h, api } = await runtime096({ 'char1:room1': state }, {
+    autoDetectUnknownLtm: false, roomOverrides: { ['방'.repeat(500)]: 'force_on' },
+  });
+  const attempts = [];
+  try {
+    api.pluginStorage.setItem = async (k, v) => {
+      if (k === storage096) attempts.push(v);
+      return attempts.length > 1;
+    };
+    await h.runBeforeRequest(request096('u1'));
+    assert.equal(attempts.length, 2);
+    assert.ok(Buffer.byteLength(attempts[0]) > 60000);
+    for (const [i, cap] of [512000, 60000].entries()) {
+      assert.ok(Buffer.byteLength(attempts[i]) <= cap);
+      const saved = JSON.parse(attempts[i]);
+      assert.equal(saved.config.roomOverrides['방'.repeat(500)].mode, 'force_on');
+      assert.equal(saved.chatStates['char1:room1'].loreLedger[0].key, 'front');
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T288: unrepresentable config never reaches setItem, even on fallback', async () => {
+  for (const [size, expected] of [[65000, 1], [520000, 0]]) {
+    const { h, api } = await runtime096({}, { roomOverrides: { ['R'.repeat(size)]: 'force_on' } });
+    const attempts = [];
+    try {
+      api.pluginStorage.setItem = async (k, v) => {
+        if (k === storage096) attempts.push(Buffer.byteLength(v));
+        return false;
+      };
+      const out = await h.runBeforeRequest(request096('u1'));
+      assert.equal(out.at(-1).memo, 'anchan_assist_tail');
+      assert.equal(attempts.length, expected);
+      assert.ok(attempts.every((size) => size <= 512000));
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+test('T289: changed outer instructions and reordered interstitial prose cannot hide behind identical item hashes', () => {
+  const block = (outer, a, b) => outer + '\n' + nested096(a).replace('</Previous Conversation>', b + '\n</Previous Conversation>');
+  const seed = memory096(block('PREFACE_FIRST', 'NOTE_A', 'NOTE_B'));
+  assert.equal(seed.telemetry.ltmSplitStatus, 'baselined');
+  for (const text of [block('PREFACE_OTHER', 'NOTE_A', 'NOTE_B'), block('PREFACE_FIRST', 'NOTE_B', 'NOTE_A')]) {
+    const result = memory096(text, seed.nextChatState);
+    assert.equal(result.telemetry.ltmSplitStatus, 'rebaselined');
+    assert.equal(result.messages[1].content, text);
+    occurrences096(result.messages, 'NOTE_A', 1);
+    occurrences096(result.messages, 'NOTE_B', 1);
+  }
+});
+
+test('T290: tracker pressure and unbounded imported history IDs preserve both ledger fronts when possible', () => {
+  const state = metadata096();
+  state.prevChatIds = ['X'.repeat(520000)];
+  const result = core.trimAssistStateMapForStorage({ active: state }, 512000);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 512000);
+  assert.equal(result.active.loreLedger[0].key, 'front');
+  assert.equal(result.active.staticAnchorLedger[0].key, 'static');
+  assert.deepEqual(result.active.prevChatIds, []);
+  assert.deepEqual(core.trimAssistStateMapForStorage({ ['Z'.repeat(60001)]: state }, 60000), {});
+});
+
+test('T291: v0.9.6 header, original argument literals, API contract, license and state schema', () => {
+  const { createHash } = require('node:crypto');
+  const version = rawSource.match(/^\/\/@version (.+)$/m);
+  const update = rawSource.match(/^\/\/@update-url (.+)$/m);
+  assert.equal(version[1], '0.9.6');
+  assert.equal(core.PLUGIN_VERSION, version[1]);
+  for (const m of [version, update]) assert.ok(Buffer.byteLength(rawSource.slice(0, m.index + m[0].length)) <= 500);
+  const args = rawSource.match(/^\/\/@arg .+$/gm);
+  assert.equal(args.length, 9);
+  assert.equal(createHash('sha256').update(args.join('\n')).digest('hex'),
+    'd1486043d4ab2c76539f639a737313c33493349d5085be50cdff20d3d9782527');
+  assert.equal(rawSource.match(/\b(?:fetch|nativeFetch|risuFetch|getDatabase)\s*\(|\bMIT\b|옵트인|Opt-in/g), null);
+  assert.match(rawSource, /All Rights Reserved/);
+  assert.deepEqual([...rawSource.matchAll(/\.runLLMModel\(([^)]*)\)/g)].map((m) => m[1]),
+    ['{ messages, mode, allowPlugins: true }']);
+  const fields = [
+    'updatedAt', 'loreLedger', 'volatileLoreKeys', 'loreKeyChangeCounts', 'staticAnchorLedger',
+    'volatileStaticAnchorKeys', 'staticAnchorChangeCounts', 'staticTailCandidates', 'systemPromotionState',
+    'baselinePreChatHashes', 'postChatSystemHashes', 'postSystemBaselined', 'frozenSystemBlocks', 'ltmFrozenSlots',
+    'alwaysLoreTracker', 'frozenAlwaysLore', 'bardWikiStability', 'preSysSlotTracker', 'sys0SuffixTracker',
+    'preUserSuffixTracker', 'lastObservedTurnId', 'windowStartChatId', 'windowStartChatIndex', 'inferredCeilingTokens',
+    'prevTotalBeforeTokens', 'prevChatIds', 'prevFirstChatId', 'prevChatCount', 'prevLastChatId',
+  ];
+  assert.deepEqual(Object.keys(core.createEmptyChatAssistState()).sort(), fields.sort());
+  assert.deepEqual(Object.keys(core.cloneChatAssistState(previous096())).sort(), fields);
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 S6 convergence
+await asyncTest('T292: B01 live-set Pass 2 rejects changed room keys or index pairs before assist access', async () => {
+  for (const target of [[0, 0, 'char1', 'room2'], [0, 1, 'char1', 'room1'], [1, 0, 'char1', 'room1']]) {
+    const key = target[2] + ':' + target[3];
+    const state = { loreLedger: [{ key: 'lb:private', anchorId: 'u1', text: 'DESTINATION_ONLY_CANARY' }] };
+    const { h, api, writes } = await runtime096({ [key]: state }, { inFlightTailYield: true });
+    try {
+      let switched = 0;
+      let fetched = 0;
+      api.getCurrentLorebookEntries = async () => { fetched++; return []; };
+      const input = request096('u1');
+      const switchRoom = (messages) => {
+        switched++;
+        h.setActiveRoom(...target);
+        return messages;
+      };
+      h.addExternalBeforeRequest(switchRoom);
+      const out = await h.runBeforeRequestLiveSet(input);
+      assert.equal(switched, 1);
+      assert.equal(h.getBeforeRequestSetOrder()[0], switchRoom, 'Pass 1 must actually move the replacer to the tail');
+      assert.strictEqual(out, input);
+      occurrences096(out, 'DESTINATION_ONLY_CANARY', 0);
+      assert.equal(fetched, 0);
+      assert.equal(writes.length, 0);
+      h.removeExternalBeforeRequest(switchRoom);
+      const control = await h.runBeforeRequest(request096('u1'));
+      occurrences096(control, 'DESTINATION_ONLY_CANARY', 1);
+      assert.equal(control.at(-1).memo, 'anchan_assist_tail');
+      assert.equal(writes.length, 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T293: B02 indexed character identity must agree with current character even for the same chat ID', async () => {
+  const { h, api, writes } = await runtime096();
+  try {
+    const calls = [];
+    let indexedId = 'conflicting-character';
+    api.getCharacterFromIndex = async (ci) => {
+      calls.push(ci);
+      return { chaId: indexedId, chats: [{ id: 'room1', _placeholder: true }] };
+    };
+    const input = request096('u1');
+    assert.strictEqual(await h.runBeforeRequest(input), input);
+    assert.deepEqual(calls, [0]);
+    assert.equal(writes.length, 0);
+    indexedId = 'char1';
+    api.getChatFromIndex = async () => ({ _placeholder: true });
+    const out = await h.runBeforeRequest(input);
+    assert.equal(out.at(-1).memo, 'anchan_assist_tail');
+    assert.deepEqual(Object.keys(JSON.parse(writes[0]).chatStates), ['char1:room1']);
+    assert.ok(calls.length >= 3);
+    api.getCharacterFromIndex = async () => { throw new Error('index unavailable'); };
+    assert.strictEqual(await h.runBeforeRequest(input), input);
+    assert.equal(writes.length, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T294: B03 u1 A, u2 B, reroll A, reroll A+B leaves one older anchor and one tail body', () => {
+  const a = dyn096('REGION_A_ONLY');
+  const b = dyn096('REGION_B_ONLY');
+  const users = [user096(), user096('u2')];
+  const first = blocks096([a], blocks096([]).nextChatState);
+  assert.equal(first.telemetry.status, 'applied');
+  const second = blocks096([b], first.nextChatState, users);
+  assert.deepEqual(second.nextChatState.loreLedger.map((e) => e.text), [a, b]);
+  assert.equal(new Set(second.nextChatState.loreLedger.map((e) => e.key)).size, 1);
+  const forward = blocks096([a], second.nextChatState, [...users, user096('u3')]);
+  assert.equal(forward.nextChatState.volatileLoreKeys.length, 1, 'a genuine third turn still goes volatile');
+  occurrences096(forward.messages, 'REGION_A_ONLY', 1);
+  occurrences096(forward.messages, 'REGION_B_ONLY', 0);
+  const back = blocks096([a], second.nextChatState, users);
+  assert.equal(back.telemetry.status, 'applied');
+  assert.deepEqual(back.nextChatState.loreLedger, first.nextChatState.loreLedger);
+  occurrences096(back.messages, 'REGION_A_ONLY', 1);
+  occurrences096(back.messages, 'REGION_B_ONLY', 0);
+  for (const pair of [[a, b], [b, a]]) {
+    const both = blocks096(pair, back.nextChatState, users);
+    assert.equal(both.telemetry.status, 'applied');
+    assert.deepEqual(both.nextChatState.loreLedger, first.nextChatState.loreLedger);
+    occurrences096(both.messages, 'REGION_A_ONLY', 1);
+    occurrences096(both.messages, 'REGION_B_ONLY', 1);
+    occurrences096([both.messages.at(-1)], 'REGION_B_ONLY', 1);
+  }
+});
+
+test('T295: B04 a fresh pre-system LTM baseline replaces surviving M3 after fallback slot eviction', () => {
+  const first = memory096(nested096('OLD_ORDER'));
+  assert.equal(first.telemetry.ltmSplitStatus, 'baselined');
+  const state = first.nextChatState;
+  const slot = Object.keys(state.ltmFrozenSlots)[0];
+  assert.ok(state.ltmFrozenSlots[slot].baselineText.includes('OLD_ORDER'));
+  state.ltmFrozenSlots.newer = { baselineText: 'x'.repeat(57500), updatedAt: state.updatedAt + 1, itemHashes: ['x'] };
+  const packed = JSON.stringify(core.trimAssistStateMapForStorage({ current: state }, 60000));
+  assert.ok(Buffer.byteLength(packed) <= 60000);
+  const restored = JSON.parse(packed).current;
+  assert.equal(restored.ltmFrozenSlots[slot], undefined);
+  assert.ok(restored.frozenSystemBlocks.some((b) => b.text.includes('OLD_ORDER')));
+  const current = memory096(nested096('NEW_ORDER'), restored);
+  assert.equal(current.telemetry.ltmSplitStatus, 'baselined');
+  assert.equal(current.telemetry.systemFreezeStatus, 'baselined');
+  assert.ok(current.nextChatState.frozenSystemBlocks.some((b) => b.text.includes('NEW_ORDER')));
+  occurrences096(current.messages, 'OLD_ORDER', 0);
+  occurrences096(current.messages, 'NEW_ORDER', 1);
+});
+
+test('T296: B05 full 700-character-prefix identities survive whitespace, reorder and duplicate reduction', () => {
+  const prefix = 'p'.repeat(700);
+  const a = prefix + 'ALPHA';
+  const b = prefix + 'BETA';
+  for (const [from, to] of [[[a, b], [b + ' ', a + '  ']], [[a, a], [a, b]]]) {
+    const diff = core.computeSystemDelta(from.join('\n'), to.join('\n'));
+    assert.equal(diff.suppressedSemanticChange, true);
+    const seed = freeze096(from);
+    const result = freeze096(to, seed.nextChatState);
+    assert.equal(result.telemetry.systemFreezeStatus, 'rebaselined_major_change');
+    assert.ok(result.messages[0].content.endsWith(to.join('\n')));
+    occurrences096(result.messages, 'ALPHA', 1);
+    occurrences096(result.messages, 'BETA', 1);
+    assert.equal(result.messages.length, 2);
+  }
+  const valid = freeze096([b], freeze096([a]).nextChatState);
+  assert.equal(valid.telemetry.systemFreezeStatus, 'frozen_with_delta');
+  assert.equal(valid.telemetry.status, 'applied');
+  occurrences096(valid.messages, 'BETA', 1);
+});
+
+test('T297: B06 eviction, empty CBS evaluation and observed re-entry leave a single MID to LATEST delta', () => {
+  const ram = new Map();
+  const status = (value) => [...lines096, 'STATUS_' + value];
+  const old = cbs096(status('OLD'), null, ram);
+  assert.equal(old.telemetry.alwaysObservedCount, 1);
+  assert.equal(old.telemetry.systemFreezeStatus, 'baselined');
+  for (let i = 0; i < 4; i++) cbs096(lines096, null, ram, 'evict:' + i);
+  assert.equal(ram.size, 4);
+  assert.ok(!ram.has('c:world096'));
+  const empty = cbs096([], old.nextChatState, ram);
+  assert.deepEqual(empty.nextChatState.alwaysLoreTracker, {});
+  assert.equal(empty.telemetry.systemFreezeStatus, 'baselined');
+  occurrences096(empty.messages, 'STATUS_OLD', 0);
+  for (const state of [empty.nextChatState, { ...empty.nextChatState, frozenSystemBlocks: old.nextChatState.frozenSystemBlocks }]) {
+    const mid = cbs096(status('MID'), state, ram);
+    assert.equal(mid.telemetry.alwaysObservedCount, 1);
+    assert.equal(mid.telemetry.systemFreezeStatus, 'baselined');
+    occurrences096(mid.messages, 'STATUS_OLD', 0);
+    occurrences096(mid.messages, 'STATUS_MID', 1);
+    const latest = cbs096(status('LATEST'), mid.nextChatState, ram);
+    assert.equal(latest.telemetry.status, 'applied');
+    assert.equal(latest.telemetry.alwaysDeltaFrozenCount, 1);
+    assert.equal(latest.telemetry.systemFreezeStatus, 'intact');
+    occurrences096(latest.messages, 'STATUS_OLD', 0);
+    occurrences096(latest.messages, 'STATUS_MID -> STATUS_LATEST', 1);
+    occurrences096(latest.messages, 'STATUS_LATEST', 1);
+    occurrences096(latest.messages, '[Lorebook Snapshot Delta', 1);
+  }
+});
+
+await asyncTest('T298: B07 failed BardWiki demotion retries until successful, then suppresses timestamp writes', async () => {
+  const wiki = 'Narrative continuity:\n- Treat retrieved sources as evidence.\n\nRelevant narrative memory:\n' +
+    Array.from({ length: 16 }, (_, i) => '- [source "narrative-memory:retry_' + i + '"] ' +
+      (i === 0 ? 'STALE_PROMOTION ' : '') + 'Archive content sentence with persistent details. '.repeat(12)).join('\n');
+  const cfg = { autoDetectUnknownLtm: false };
+  const key = 'char1:room1';
+  const slot = 'bw:narrative:0';
+  const { h, writes } = await runtime096({}, cfg);
+  const initial = [sys096('Base.'), user096(), sys096(wiki), user096('u2')];
+  const pre = [sys096('Base.'), sys096(wiki), user096(), user096('u2')];
+  const probe = [sys096('Base.'), user096(), user096('u2')];
+  try {
+    const promoted = await h.runBeforeRequest(initial);
+    assert.ok(promoted.some((m) => m.memo === 'anchan_assist_ltm_anchor'));
+    const original = h.pluginStorageMap.get(storage096);
+    assert.equal(JSON.parse(original).chatStates[key].ltmFrozenSlots[slot].promotedToPre, true);
+    h.setFailPluginStorageSetReturnFalse(true);
+    const demoted = await h.runBeforeRequest(pre);
+    occurrences096(demoted, 'STALE_PROMOTION', 1);
+    assert.equal(demoted.some((m) => m.memo === 'anchan_assist_ltm_anchor'), false);
+    assert.equal(writes.length, 3, 'initial save and both failed attempts');
+    assert.equal(JSON.parse(writes.at(-1)).chatStates[key].ltmFrozenSlots[slot].promotedToPre, false);
+    h.setFailPluginStorageSetReturnFalse(false);
+    h.setFailPluginStorageSetThrow(true);
+    await h.runBeforeRequest(pre);
+    assert.equal(writes.length, 5);
+    assert.equal(h.pluginStorageMap.get(storage096), original);
+    h.setFailPluginStorageSetThrow(false);
+    await h.runBeforeRequest(pre);
+    assert.equal(writes.length, 6);
+    const saved = h.pluginStorageMap.get(storage096);
+    assert.equal(JSON.parse(saved).chatStates[key].ltmFrozenSlots[slot].promotedToPre, false);
+    await h.advanceTime(50);
+    await h.runBeforeRequest(pre);
+    assert.equal(writes.length, 6, 'timestamp-only reroll must stop retrying');
+    for (const [raw, expected] of [[original, 1], [saved, 0]]) {
+      const restored = await runtime096(JSON.parse(raw).chatStates, cfg);
+      try {
+        const result = await restored.h.runBeforeRequest(probe);
+        occurrences096(result, 'STALE_PROMOTION', expected);
+      } finally { await restored.h.triggerUnload(); }
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+test('T299: B08 equal length 32-bit FNV collisions in every projected text field require exact comparison', () => {
+  const a = '6844c394';
+  const b = '6e536a9d';
+  const make = (text) => core.normalizeChatAssistState({
+    frozenSystemBlocks: [{ text }], ltmFrozenSlots: { x: { baselineText: text, itemHashes: ['fixed'] } },
+    preUserSuffixTracker: { prevText: text }, sys0SuffixTracker: { prevText: text },
+  });
+  const base = make(a);
+  for (const value of [a, b]) assert.equal(make(value).frozenSystemBlocks[0].hash, '8:2bf85afc');
+  for (const field of ['frozenSystemBlocks', 'ltmFrozenSlots', 'preUserSuffixTracker', 'sys0SuffixTracker']) {
+    const other = make(a);
+    other[field] = make(b)[field];
+    assert.equal(core.hasAssistStateChanged(base, other), true, field);
+  }
+  const identical = Object.fromEntries(Object.entries(base).reverse());
+  identical.updatedAt++;
+  assert.equal(core.hasAssistStateChanged(base, identical), false);
+});
+
+await asyncTest('T300: B09 equal timestamp LRU and explicit active room preserve a 30KB M3 snapshot at 60KB', async () => {
+  const old = { updatedAt: 0, loreLedger: [{ key: 'lb:old', anchorId: 'u1', text: 'L'.repeat(39000) }] };
+  const text = 'M'.repeat(30000);
+  const active = { updatedAt: 0, frozenSystemBlocks: [{ text }] };
+  const key = 'char1:room1';
+  const rooms = new Map([['older:room', old], [key, active]]);
+  for (const packed of [
+    core.trimAssistStateMapForStorage(rooms, 60000),
+    core.trimAssistStateMapForStorage(new Map([...rooms].reverse()), 60000, key),
+  ]) {
+    assert.ok(Buffer.byteLength(JSON.stringify(packed)) <= 60000);
+    assert.equal(packed[key].frozenSystemBlocks[0].text, text);
+    assert.equal(packed['older:room']?.loreLedger.length || 0, 0);
+  }
+  const { h, api } = await runtime096({ 'older:room': { ...old, updatedAt: 1764300000000 } },
+    { autoDetectUnknownLtm: false, modules: { systemFreeze: true } });
+  const attempts = [];
+  try {
+    api.pluginStorage.setItem = async (k, v) => {
+      if (k === storage096) attempts.push(v);
+      return attempts.length > 1;
+    };
+    await h.runBeforeRequest([sys096(text), user096()]);
+    assert.equal(attempts.length, 2);
+    const normal = JSON.parse(attempts[0]).chatStates;
+    assert.equal(normal['older:room'].updatedAt, normal[key].updatedAt);
+    assert.ok(Buffer.byteLength(attempts[0]) > 60000);
+    assert.ok(Buffer.byteLength(attempts[1]) <= 60000);
+    const fallback = JSON.parse(attempts[1]).chatStates;
+    assert.equal(fallback[key].frozenSystemBlocks[0].text, text);
+    assert.equal(fallback['older:room']?.loreLedger.length || 0, 0);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T301: M01 live Set fetches hints, lore and evaluated CBS once after the intervening plugin', async () => {
+  const { h, api, writes } = await runtime096({}, { inFlightTailYield: true });
+  try {
+    const calls = [];
+    const parse = api.parseRisuChat;
+    api.getCurrentLorebookEntries = async () => { calls.push('lore'); return [lore096]; };
+    api.parseRisuChat = async (template, opts) => {
+      if (opts?.processRegex === false) {
+        calls.push('CBS');
+        return lines096.join('\n');
+      }
+      calls.push('hints');
+      return parse(template, opts);
+    };
+    h.addExternalBeforeRequest((messages) => {
+      calls.push('intervening');
+      return [sys096('Base world.\n\n' + lines096.join('\n')), ...messages.slice(1)];
+    });
+    const out = await h.runBeforeRequestLiveSet(request096('u1'));
+    assert.deepEqual(calls, ['intervening', 'hints', 'lore', 'CBS']);
+    assert.equal(out.at(-1).memo, 'anchan_assist_tail');
+    occurrences096(out, 'ROOM_MEMORY_MARKER', 1);
+    const saved = JSON.parse(writes.at(-1)).chatStates['char1:room1'];
+    assert.equal(saved.alwaysLoreTracker['lb:id:world096'].state, 'observed');
+  } finally { await h.triggerUnload(); }
+});
+
+test('T302: M02 whitespace realignment plus Z remains one semantic addition on consecutive M3 and CBS turns', () => {
+  const before = 'A\n\nB\nC';
+  const after = 'A\n B\n\nC\nZ';
+  const diff = core.computeSystemDelta(before, after);
+  assert.equal(diff.suppressedSemanticChange, false);
+  assert.deepEqual(diff.changes, [{ type: 'add', oldText: '', newText: 'Z' }]);
+  assert.equal(core.computeSystemDelta(before, 'A\n C\n\nB\nZ').suppressedSemanticChange, true);
+  const ram = new Map();
+  let frozen = freeze096([before]);
+  let cbs = cbs096([...lines096, before], null, ram);
+  for (let i = 0; i < 2; i++) {
+    frozen = freeze096([after], frozen.nextChatState);
+    assert.equal(frozen.telemetry.status, 'applied');
+    assert.equal(frozen.telemetry.systemFreezeStatus, 'frozen_with_delta');
+    assert.ok(frozen.messages[0].content.endsWith(before));
+    occurrences096(frozen.messages, 'Z', 1);
+    cbs = cbs096([...lines096, after], cbs.nextChatState, ram);
+    assert.equal(cbs.telemetry.alwaysDeltaFrozenCount, 1);
+    assert.equal(cbs.telemetry.systemFreezeStatus, 'intact');
+    assert.ok(cbs.messages[0].content.endsWith(before));
+    occurrences096(cbs.messages, 'Z', 1);
+  }
+});
+
+test('T303: M03 malformed and numeric identities cannot populate or read shared CBS RAM', () => {
+  const shared = new Map();
+  const first = cbs096(lines096, null, shared, 'good:room');
+  assert.equal(shared.size, 1);
+  const seed = shared.get('good:room');
+  for (const key of [':room', 'char:', ' 0:1 ', '0:1', 'a::room', ' :room', 'a: ', 'a:room ', 'a: room', 'bare']) {
+    const ram = new Map();
+    const observed = cbs096(lines096, null, ram, key);
+    assert.equal(observed.telemetry.alwaysObservedCount, 1);
+    assert.equal(ram.size, 0, key);
+    ram.set(key, seed);
+    const reload = cbs096(lines096.slice(0, -1), structuredClone(first.nextChatState), ram, key);
+    assert.equal(reload.telemetry.alwaysDeltaFrozenCount, 0, key);
+    occurrences096(reload.messages, 'Index_119 ', 0);
+    assert.strictEqual(ram.get(key), seed);
+  }
+  const control = cbs096(lines096.slice(0, -1), first.nextChatState, shared, 'good:room');
+  assert.equal(control.telemetry.alwaysDeltaFrozenCount, 1);
+  assert.equal(control.telemetry.status, 'applied');
+});
+
+await asyncTest('T304: B01 and M01 drift during re-registration also rejects the resulting live-set pass', async () => {
+  const { h, api, writes } = await runtime096({}, { inFlightTailYield: true });
+  try {
+    let moved = 0;
+    let parsed = 0;
+    const add = api.addRisuReplacer;
+    api.addRisuReplacer = async (...args) => {
+      const result = await add(...args);
+      h.setActiveRoom(0, 0, 'char1', 'switched');
+      moved++;
+      return result;
+    };
+    const parse = api.parseRisuChat;
+    api.parseRisuChat = async (...args) => { parsed++; return parse(...args); };
+    const input = request096('u1');
+    assert.strictEqual(await h.runBeforeRequestLiveSet(input), input);
+    assert.equal(moved, 1);
+    assert.equal(parsed, 0);
+    assert.equal(writes.length, 0);
+    const next = await h.runBeforeRequest(request096('u2'));
+    assert.equal(next.at(-1).memo, 'anchan_assist_tail');
+    assert.equal(writes.length, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T305: B06 small observed CBS removal invalidates M3 on empty evaluation and missing rendered span', () => {
+  const status = 'STATUS_OLD district active.';
+  const fixed = 'Stable setting. '.repeat(250);
+  const render = (text, evaluation, state) => apply096([sys096(fixed + '\n\n' + text), user096()], state,
+    { lorebookAnchor: true, systemFreeze: true }, {
+      chatKey: 'test:small', lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', evaluation]]),
+    });
+  const observed = render(status, status);
+  assert.equal(observed.telemetry.alwaysObservedCount, 1);
+  const control = apply096([sys096(fixed + '\n\n'), user096()], observed.nextChatState, { systemFreeze: true });
+  assert.equal(control.telemetry.systemFreezeStatus, 'frozen_with_delta', 'M3 alone would restore the obsolete line');
+  for (const evaluated of ['', status]) {
+    const cleared = render('', evaluated, observed.nextChatState);
+    assert.deepEqual(cleared.nextChatState.alwaysLoreTracker, {});
+    assert.equal(cleared.telemetry.systemFreezeStatus, 'baselined');
+    occurrences096(cleared.messages, 'STATUS_OLD', 0);
+  }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 converge-2
+const destination306 = (key) => ({
+  [key]: { loreLedger: [{ key: 'lb:destination', anchorId: 'u1', text: 'DESTINATION_306_CANARY' }] },
+});
+
+await asyncTest('T306: N01 concurrent initial reads detect a room switch inside the first character-index await', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:roomA'));
+  try {
+    const input = request096('u1');
+    const readIndex = api.getCurrentCharacterIndex;
+    let switched = false;
+    api.getCurrentCharacterIndex = async () => {
+      const ci = await readIndex();
+      if (!switched) {
+        switched = true;
+        h.setActiveRoom(0, 1, 'char1', 'roomA');
+      }
+      return ci;
+    };
+    const out = await h.runBeforeRequest(input);
+    assert.ok(switched);
+    occurrences096(out, 'DESTINATION_306_CANARY', 0);
+    assert.strictEqual(out, input);
+    assert.equal(writes.length, 0);
+    const control = await h.runBeforeRequest(request096('u1'));
+    occurrences096(control, 'DESTINATION_306_CANARY', 1);
+    assert.equal(writes.length, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T307: N01 final verification catches same-index character and chat replacement', async () => {
+  for (const [charId, chatId] of [['changed', 'room1'], ['char1', 'changed']]) {
+    const { h, api, writes } = await runtime096(destination306('char1:room1'));
+    try {
+      const input = request096('u1');
+      let prepared = false;
+      let checks = 0;
+      api.getCurrentLorebookEntries = async () => { prepared = true; return []; };
+      api.getCharacterFromIndex = async () => api.getCharacter();
+      api.getCurrentCharacterIndex = async () => {
+        if (prepared && ++checks === 2) h.setActiveRoom(0, 0, charId, chatId);
+        return 0;
+      };
+      const out = await h.runBeforeRequest(input);
+      assert.equal(checks, 2);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, input);
+      assert.equal(writes.length, 0);
+      const control = await h.runBeforeRequest(request096('u1'));
+      assert.equal(control.at(-1).memo, 'anchan_assist_tail');
+      assert.deepEqual(Object.keys(JSON.parse(writes[0]).chatStates).sort(), ['char1:room1', charId + ':' + chatId].sort());
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T308: B01 recovery that re-registers in another room cannot run the destination replacer on Pass 2', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+  try {
+    const originalAdd = api.addRisuReplacer;
+    let adds = 0;
+    let parsed = 0;
+    api.addRisuReplacer = async (...args) => {
+      if (++adds === 1) throw new Error('registration interrupted');
+      const ok = await originalAdd(...args);
+      h.setActiveRoom(0, 1, 'char1', 'roomA');
+      return ok;
+    };
+    const parse = api.parseRisuChat;
+    api.parseRisuChat = async (...args) => { parsed++; return parse(...args); };
+    const input = request096('u1');
+    const out = await h.runBeforeRequestLiveSet(input);
+    assert.equal(adds, 2);
+    assert.equal(h.getActiveReplacerCount(), 1);
+    occurrences096(out, 'DESTINATION_306_CANARY', 0);
+    assert.strictEqual(out, input);
+    assert.equal(parsed, 0);
+    assert.equal(writes.length, 0);
+    const control = await h.runBeforeRequest(input);
+    occurrences096(control, 'DESTINATION_306_CANARY', 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T309: M01 successful throw recovery yields before hints, lore and CBS, then evaluates once', async () => {
+  const { h, api, writes } = await runtime096({}, { inFlightTailYield: true });
+  try {
+    const calls = [];
+    const add = api.addRisuReplacer;
+    api.addRisuReplacer = async (...args) => {
+      if (!calls.length) { calls.push('throw'); throw new Error('first add failed'); }
+      calls.push('recover');
+      return add(...args);
+    };
+    const parse = api.parseRisuChat;
+    api.parseRisuChat = async (template, opts) => {
+      if (opts?.processRegex === false) { calls.push('CBS'); return lines096.join('\n'); }
+      calls.push('hints');
+      return parse(template, opts);
+    };
+    api.getCurrentLorebookEntries = async () => { calls.push('lore'); return [lore096]; };
+    const input = request096('u1');
+    let pass1;
+    h.addExternalBeforeRequest((msgs) => {
+      calls.push('between');
+      pass1 = msgs;
+      return [sys096('Base world.\n\n' + lines096.join('\n')), ...msgs.slice(1)];
+    });
+    const out = await h.runBeforeRequestLiveSet(input);
+    assert.deepEqual(calls, ['throw', 'recover', 'between', 'hints', 'lore', 'CBS']);
+    assert.strictEqual(pass1, input);
+    assert.equal(writes.length, 1);
+    assert.equal(JSON.parse(writes[0]).chatStates['char1:room1'].alwaysLoreTracker['lb:id:world096'].state, 'observed');
+    assert.equal(out.at(-1).memo, 'anchan_assist_tail');
+    occurrences096(out, 'ROOM_MEMORY_MARKER', 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T310: B01 unrelated model requests and output hooks cannot consume a pending room guard', async () => {
+  for (const intervening of ['different-memo', 'different-text', 'hash-collision', 'output']) {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      if (intervening === 'hash-collision') input.at(-1).content = '6844c394';
+      assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+      assert.equal(writes.length, 0);
+      if (intervening === 'output') {
+        await h.advanceTime(500);
+        await h.triggerScanViaOutputHook();
+      } else {
+        const other = request096(intervening === 'different-memo' ? 'other' : 'u1');
+        if (intervening === 'hash-collision') other.at(-1).content = '6e536a9d';
+        if (intervening === 'different-text') other.at(-1).content = 'An independent turn with the same memo.';
+        assert.equal((await h.runBeforeRequestSnapshot(other)).at(-1).memo, 'anchan_assist_tail');
+      }
+      const before = writes.length;
+      h.setActiveRoom(0, 1, 'char1', 'roomA');
+      let fetched = 0;
+      api.getCurrentLorebookEntries = async () => { fetched++; return []; };
+      const pass2 = [sys096('System changed by later plugin.'), ...input.slice(1)];
+      const out = await h.runBeforeRequestSnapshot(pass2);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, pass2);
+      assert.equal(fetched, 0);
+      assert.equal(writes.length, before);
+      occurrences096(await h.runBeforeRequestSnapshot(pass2), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+test('T311: M03 signed index pairs never seed or reuse shared CBS RAM', () => {
+  const shared = new Map();
+  const warm = cbs096(lines096, null, shared, 'valid:room');
+  const seed = shared.get('valid:room');
+  assert.ok(seed?.size);
+  for (const key of ['-1:0', '0:-1', '-1:-1', '+1:-2', '0:+1', ' 0:1 ', ':room', 'char:', 'default']) {
+    const ram = new Map();
+    const stored = cbs096(lines096, null, ram, key);
+    assert.equal(stored.telemetry.alwaysObservedCount, 1);
+    assert.equal(ram.size, 0, key);
+    ram.set(key, seed);
+    const next = cbs096(lines096.slice(0, -1), stored.nextChatState, ram, key);
+    assert.equal(next.telemetry.alwaysDeltaFrozenCount, 0);
+    occurrences096(next.messages, 'Index_119 ', 0);
+    assert.strictEqual(ram.get(key), seed);
+  }
+  assert.equal(cbs096(lines096.slice(0, -1), warm.nextChatState, shared, 'valid:room').telemetry.alwaysDeltaFrozenCount, 1);
+});
+
+test('T312: B03 repeated u2 A/B rerolls do not accumulate forward volatility', () => {
+  const a = dyn096('OSCILLATION_A');
+  const b = dyn096('OSCILLATION_B');
+  const users = [user096(), user096('u2')];
+  const first = blocks096([a], blocks096([]).nextChatState);
+  const key = first.nextChatState.loreLedger[0].key;
+  let state = first.nextChatState;
+  for (const text of [b, a, b, a, b]) {
+    const result = blocks096([text], state, users);
+    state = result.nextChatState;
+    assert.equal(result.telemetry.status, 'applied');
+    assert.deepEqual(state.volatileLoreKeys, []);
+    assert.deepEqual(state.loreLedger.map((e) => [e.anchorId, e.text]),
+      text === a ? [['u1', a]] : [['u1', a], ['u2', b]]);
+    occurrences096(result.messages, 'OSCILLATION_A', 1);
+    occurrences096(result.messages, 'OSCILLATION_B', text === a ? 0 : 1);
+    assert.equal(state.loreKeyChangeCounts[key] || 0, text === a ? 0 : 1);
+  }
+  const forward = blocks096([dyn096('OSCILLATION_C')], state, [...users, user096('u3')]);
+  assert.deepEqual(forward.nextChatState.volatileLoreKeys, [key]);
+  occurrences096(forward.messages, 'OSCILLATION_A', 0);
+  occurrences096(forward.messages, 'OSCILLATION_B', 0);
+  occurrences096(forward.messages, 'OSCILLATION_C', 1);
+});
+
+test('T313: N02 emergency 60KB and 512KB reload reconciles surviving dynamic anchors before rebuilding pre hashes', () => {
+  const a = dyn096('COMPACT_A');
+  const b = dyn096('COMPACT_B');
+  const anchored = blocks096([a], blocks096([]).nextChatState);
+  assert.equal(anchored.telemetry.promotedLoreCount, 1);
+  for (const cap of [60000, 512000]) {
+    const oversized = { ...anchored.nextChatState, prevChatIds: ['x'.repeat(cap)] };
+    const serialized = JSON.stringify(core.trimAssistStateMapForStorage({ active: oversized }, cap));
+    assert.ok(Buffer.byteLength(serialized) <= cap);
+    const saved = JSON.parse(serialized).active;
+    assert.equal(saved.baselinePreChatHashes, null);
+    assert.equal(saved.loreLedger[0].text, a);
+    for (const bodies of [[a, b], [b, a]]) {
+      const restored = blocks096(bodies, saved);
+      assert.equal(restored.telemetry.status, 'applied');
+      occurrences096(restored.messages, 'COMPACT_A', 1);
+      occurrences096(restored.messages, 'COMPACT_B', 1);
+      occurrences096(restored.messages.filter((m) => m.role === 'system'), 'COMPACT_A', 0);
+      assert.equal(restored.nextChatState.baselinePreChatHashes.length, 2);
+      const warm = blocks096(bodies, restored.nextChatState);
+      occurrences096(warm.messages, 'COMPACT_A', 1);
+      occurrences096(warm.messages, 'COMPACT_B', 1);
+    }
+  }
+});
+
+test('T314: N03 inline smart-split coverage loss resets M3 with and without the old LTM slot', () => {
+  const lead = 'World setting. '.repeat(2000);
+  const render = (note, state) => apply096([sys096(lead + '\n\n' + nested096(note)), user096()],
+    state, { tailRelocation: true, systemFreeze: true });
+  const original = render('OLD_ORDER');
+  assert.equal(original.telemetry.ltmSplitStatus, 'baselined');
+  assert.equal(original.telemetry.systemFreezeStatus, 'baselined');
+  assert.ok(Object.keys(original.nextChatState.ltmFrozenSlots)[0].startsWith('inline:'));
+  for (const evicted of [false, true]) {
+    const state = structuredClone(original.nextChatState);
+    if (evicted) state.ltmFrozenSlots = {};
+    const result = render('NEW_ORDER ' + 'residual '.repeat(65), state);
+    assert.equal(result.telemetry.status, 'applied');
+    assert.equal(result.telemetry.relocatedTailCount, 1);
+    assert.equal(result.messages.at(-1).memo, 'anchan_assist_tail');
+    occurrences096(result.messages, 'OLD_ORDER', 0);
+    occurrences096(result.messages, 'NEW_ORDER', 1);
+    occurrences096([result.messages.at(-1)], 'NEW_ORDER', 1);
+    for (let i = 1; i <= 4; i++) occurrences096(result.messages, 'EVENT<' + i + '>', 1);
+    assert.equal(result.telemetry.systemFreezeStatus, 'baselined');
+    assert.equal(result.nextChatState.frozenSystemBlocks[0].text, lead);
+    const steady = render('NEXT_ORDER ' + 'residual '.repeat(65), result.nextChatState);
+    assert.equal(steady.telemetry.systemFreezeStatus, 'intact');
+    occurrences096(steady.messages, 'NEXT_ORDER', 1);
+    occurrences096(steady.messages, 'NEW_ORDER', 0);
+  }
+});
+
+test('T315: N04 M3 rejects reciprocal block replacements and duplicate reductions across sibling blocks', () => {
+  const render = (blocks, state) => apply096([...blocks.map(sys096), user096()], state, { systemFreeze: true });
+  const prefix = 'k'.repeat(700);
+  const a = prefix + 'BLOCK_A';
+  const b = prefix + 'BLOCK_B';
+  const one = 'one '.repeat(100);
+  const two = 'two '.repeat(100);
+  for (const [initial, current] of [
+    [[a, b], [b, a]],
+    [[one + '\nBLOCK_A', two + '\nBLOCK_A'], [one + '\nBLOCK_A', two]],
+    [[one + '\nBLOCK_A', two], [one, two + '\n  BLOCK_A  ']],
+  ]) {
+    const seed = render(initial);
+    assert.equal(seed.telemetry.systemFreezeStatus, 'baselined');
+    assert.equal(seed.nextChatState.frozenSystemBlocks.length, 2);
+    const result = render(current, seed.nextChatState);
+    assert.equal(result.telemetry.systemFreezeStatus, 'rebaselined_major_change');
+    assert.deepEqual(result.messages.slice(0, 2).map((m) => m.content), current);
+    occurrences096(result.messages, 'BLOCK_A', 1);
+    occurrences096(result.messages, 'Removed (no longer active)', 0);
+    occurrences096(result.messages, '[Updated System Values', 0);
+  }
+  const control = render([a, prefix + 'BLOCK_C'], render([a, b]).nextChatState);
+  assert.equal(control.telemetry.status, 'applied');
+  assert.equal(control.telemetry.systemFreezeStatus, 'frozen_with_delta');
+  occurrences096(control.messages, 'BLOCK_C', 1);
+});
+
+await asyncTest('T316: B06 failed lore lookup, INTERIM M3 and unchanged OLD CBS reseed leave one LATEST update', async () => {
+  const status = (phase) => [...lines096, 'STATUS_' + phase];
+  const original = cbs096(status('OLD'), null, new Map());
+  assert.equal(original.telemetry.alwaysObservedCount, 1);
+  const key = 'char1:room1';
+  const reloaded = { ...original.nextChatState, frozenSystemBlocks: null };
+  const { h, api, writes } = await runtime096({ [key]: reloaded }, {
+    autoDetectUnknownLtm: false,
+    modules: { lorebookAnchor: true, systemFreeze: true, tailRelocation: false, quantizedWindow: false },
+  });
+  try {
+    let phase;
+    let failures = 0;
+    const parse = api.parseRisuChat;
+    api.parseRisuChat = async (template, opts) => opts?.processRegex === false
+      ? status(phase).join('\n') : parse(template, opts);
+    api.getCurrentLorebookEntries = async () => {
+      if (phase === 'INTERIM') { failures++; throw new Error('lore unavailable'); }
+      return [lore096];
+    };
+    const run = (value) => {
+      phase = value;
+      return h.runBeforeRequest([sys096('Base world.\n\n' + status(phase).join('\n')), user096()]);
+    };
+    const interim = await run('INTERIM');
+    assert.equal(failures, 1);
+    occurrences096(interim, 'STATUS_INTERIM', 1);
+    const saved = () => JSON.parse(writes.at(-1)).chatStates[key];
+    assert.ok(saved().frozenSystemBlocks[0].text.endsWith('STATUS_INTERIM'));
+    const reseed = await run('OLD');
+    const steady = await run('OLD');
+    const latest = await run('LATEST');
+    occurrences096(latest, 'STATUS_INTERIM', 0);
+    occurrences096(latest, 'STATUS_OLD -> STATUS_LATEST', 1);
+    occurrences096(latest, 'STATUS_LATEST', 1);
+    occurrences096(latest, '[Updated System Values', 0);
+    occurrences096(latest, '[Lorebook Snapshot Delta', 1);
+    for (const msgs of [reseed, steady]) {
+      occurrences096(msgs, 'STATUS_OLD', 1);
+      occurrences096(msgs, 'STATUS_INTERIM', 0);
+    }
+    assert.equal(writes.length, 3, 'steady RAM hit must suppress timestamp-only persistence');
+    assert.equal(saved().alwaysLoreTracker['lb:id:world096'].state, 'delta_frozen');
+    assert.ok(saved().frozenSystemBlocks[0].text.endsWith('STATUS_OLD'));
+  } finally { await h.triggerUnload(); }
+});
+
+test('T317: N05 repeated single-ID host cuts preserve reset history until a fresh ID or zero chats with M4 on and off', () => {
+  const anchors = Array.from({ length: 3 }, (_, i) => ({
+    key: 'static' + i, placement: 'pre', label: 'Rule', text: 'CUT_ANCHOR_' + i,
+  }));
+  const prior = ['u1', 'u2', 'u3', 'u4', 'u5'];
+  for (const quantizedWindow of [true, false]) {
+    const render = (ids, state, chatObj = null) => apply096([sys096('Main system.'), ...ids.map(user096)],
+      state, { quantizedWindow, tailRelocation: true }, { chatObj });
+    const full = render(prior, { staticAnchorLedger: anchors });
+    assert.equal(full.nextChatState.prevChatCount, 5);
+    for (const id of ['u5', 'host-cut']) {
+      const hydrated = id === 'u5' ? null : { message: [...prior, id].map((chatId) => ({ role: 'user', chatId, data: 'text' })) };
+      const cut = render([id], full.nextChatState, hydrated);
+      const repeat = render([id], JSON.parse(JSON.stringify(cut.nextChatState)));
+      for (const r of [cut, repeat]) {
+        assert.equal(r.telemetry.status, 'applied');
+        assert.equal(r.nextChatState.staticAnchorLedger.length, 3);
+        assert.equal(r.nextChatState.prevLastChatId, id);
+        assert.deepEqual(r.nextChatState.prevChatIds, [id]);
+        for (const a of anchors) occurrences096(r.messages, a.text, 1);
+      }
+      for (const ids of [['fresh-id'], []]) {
+        const reset = render(ids, repeat.nextChatState);
+        assert.equal(reset.nextChatState.staticAnchorLedger.length, 0);
+        for (const a of anchors) occurrences096(reset.messages, a.text, 0);
+        assert.equal(reset.nextChatState.prevChatCount, ids.length);
+        assert.equal(reset.nextChatState.prevFirstChatId, ids[0] || null);
+      }
+      assert.equal(repeat.nextChatState.prevChatCount, 5);
+      assert.equal(repeat.nextChatState.prevFirstChatId, 'u1');
+    }
+  }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 converge-3
+await asyncTest('T318: N01 reject selection drift during final indexed hydration, including a stale successful read', async () => {
+  for (const stale of [false, true]) {
+    const { h, api, writes } = await runtime096(destination306('char1:room1'));
+    try {
+      const input = request096('u1');
+      let reads = 0;
+      api.getCharacterFromIndex = async () => {
+        const listed = await api.getCharacter();
+        if (++reads === 4) h.setActiveRoom(0, 1, 'char1', 'other');
+        return listed;
+      };
+      if (stale) api.getChatFromIndex = async () => ({ id: 'room1', message: [] });
+      const out = await h.runBeforeRequest(input);
+      assert.equal(reads, 4);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, input);
+      assert.equal(writes.length, 0);
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T319: N01 null hydration requires an explicitly listed placeholder with a stable ID', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:room1'));
+  try {
+    const input = request096('u1');
+    api.getChatFromIndex = async () => null;
+    assert.strictEqual(await h.runBeforeRequest(input), input);
+    assert.equal(writes.length, 0);
+    api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1', _placeholder: true }] });
+    const out = await h.runBeforeRequest(input);
+    occurrences096(out, 'DESTINATION_306_CANARY', 1);
+    assert.equal(writes.length, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T320: F01 an A-B-A switch between hints, lease and lore must abort before foreign lore ingestion', async () => {
+  for (const during of ['hints', 'lease']) {
+    const { h, api, writes } = await runtime096();
+    try {
+      const secret = 'The hidden registry records the names of local wardens. '.repeat(4).trim();
+      const input = [sys096('Base world.'), sys096(secret), ...request096('u1').slice(1)];
+      let switched = false;
+      let foreignReads = 0;
+      const switchToB = () => { switched = true; h.setActiveRoom(1, 0, 'charB', 'roomB'); };
+      const parse = api.parseRisuChat;
+      const get = api.safeLocalStorage.getItem;
+      api.parseRisuChat = async (...args) => {
+        const hints = await parse(...args);
+        if (during === 'hints') switchToB();
+        return hints;
+      };
+      api.safeLocalStorage.getItem = async (...args) => {
+        const lease = await get(...args);
+        if (during === 'lease') switchToB();
+        return lease;
+      };
+      api.getCurrentLorebookEntries = async () => {
+        if ((await api.getCharacter()).chaId !== 'charB') return [];
+        foreignReads++;
+        h.setActiveRoom(0, 0, 'char1', 'room1');
+        return [{ id: 'private', key: 'registry', comment: 'PRIVATE_B_LABEL', content: secret }];
+      };
+      const out = await h.runBeforeRequest(input);
+      assert.ok(switched);
+      assert.equal(foreignReads, 0);
+      assert.strictEqual(out, input);
+      occurrences096(out, 'PRIVATE_B_LABEL', 0);
+      assert.equal(writes.length, 0);
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      api.parseRisuChat = parse;
+      api.safeLocalStorage.getItem = get;
+      assert.equal((await h.runBeforeRequest(input)).at(-1).memo, 'anchan_assist_tail');
+      assert.equal(writes.length, 1);
+      assert.ok(!writes[0].includes('PRIVATE_B_LABEL'));
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+for (const [id, variant] of [['T321', 'two-memory'], ['T322', 'suffix'], ['T323', 'same-text'], ['T324', 'slow']]) {
+  await asyncTest(id + ': B01 live yield guard survives ' + variant, async () => {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      let pass2;
+      let before;
+      let fetches = 0;
+      const other = async (msgs) => {
+        assert.strictEqual(msgs, input);
+        assert.equal(writes.length, 0);
+        if (variant === 'same-text') {
+          const intervening = structuredClone(input);
+          intervening[0].content = 'Different origin, same memo and user text.';
+          const replacer = h.getBeforeRequestSetOrder().at(-1);
+          const unrelated = await replacer(intervening, 'model');
+          assert.equal(unrelated.at(-1).memo, 'anchan_assist_tail');
+          assert.equal(writes.length, 1);
+        }
+        if (variant === 'slow') {
+          await h.advanceTime(61000);
+          await h.triggerScanViaOutputHook();
+        }
+        pass2 = structuredClone(msgs);
+        if (variant === 'two-memory') pass2.at(-1).content += '\n[Memory]\nAlpha\n[/Memory]\n[Memory]\nBeta\n[/Memory]';
+        if (variant === 'suffix') pass2.at(-1).content += '\nOrdinary trailing plugin instructions.';
+        before = writes.length;
+        api.getCurrentLorebookEntries = async () => { fetches++; return []; };
+        h.setActiveRoom(0, 1, 'char1', 'roomA');
+        return pass2;
+      };
+      h.addExternalBeforeRequest(other);
+      const out = await h.runBeforeRequestLiveSet(input);
+      assert.ok(pass2);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, pass2);
+      assert.equal(fetches, 0);
+      assert.equal(writes.length, before);
+      h.removeExternalBeforeRequest(other);
+      const control = await h.runBeforeRequest(request096('u1'));
+      occurrences096(control, 'DESTINATION_306_CANARY', 1);
+      assert.equal(fetches, 1);
+    } finally { await h.triggerUnload(); }
+  });
+}
+
+test('T325: M03 mixed sentinels cannot read, seed or touch shared CBS RAM', () => {
+  const valid = new Map();
+  const seed = cbs096(lines096, null, valid, 'char:42');
+  assert.equal(valid.get('char:42').size, 1);
+  for (const key of ['char:-1', '-1:room', 'char:-23', 'default:room', 'unknown:room', 'x:null', 'undefined:a',
+    'x: room', 'x :y', 'x::y', '00:+1', '2:3']) {
+    const ram = new Map();
+    const base = cbs096(lines096, null, ram, key);
+    assert.equal(base.telemetry.alwaysObservedCount, 1);
+    assert.equal(ram.size, 0, key);
+    ram.set(key, valid.get('char:42'));
+    ram.set('valid:other', new Map());
+    const changed = cbs096(lines096.slice(0, -1), base.nextChatState, ram, key);
+    assert.deepEqual([...ram.keys()], [key, 'valid:other']);
+    assert.equal(changed.telemetry.alwaysDeltaFrozenCount, 0);
+    occurrences096(changed.messages, 'Index_119 ', 0);
+  }
+  assert.equal(cbs096(lines096.slice(0, -1), seed.nextChatState, valid, 'char:42').telemetry.alwaysDeltaFrozenCount, 1);
+});
+
+test('T326: N02 colliding full hashes cannot displace exact dynamic bodies after compaction and reload', () => {
+  const a = dyn096('DYNAMIC_292269b7');
+  const b = dyn096('DYNAMIC_f42e722e');
+  const seed = (text) => blocks096([text], blocks096([]).nextChatState).nextChatState;
+  assert.notEqual(a, b);
+  for (const text of [a, b]) assert.equal(seed(text).loreLedger[0].hash, '166:c34a103a');
+  for (const cap of [60000, 512000]) {
+    const oversized = { ...seed(a), prevChatIds: ['x'.repeat(cap)] };
+    const saved = JSON.parse(JSON.stringify(core.trimAssistStateMapForStorage({ active: oversized }, cap))).active;
+    assert.equal(saved.baselinePreChatHashes, null);
+    assert.equal(saved.loreLedger[0].text, a);
+    let state = saved;
+    for (const bodies of [[a, b], [a, b], [b, a], [a]]) {
+      const result = blocks096(bodies, state);
+      state = JSON.parse(JSON.stringify(result.nextChatState));
+      assert.equal(result.telemetry.status, 'applied');
+      assert.deepEqual(state.loreLedger.map((e) => e.text), [a]);
+      occurrences096(result.messages, a, 1);
+      occurrences096(result.messages, b, bodies.includes(b) ? 1 : 0);
+      occurrences096(result.messages.filter((m) => m.role === 'system'), a, 0);
+    }
+  }
+});
+
+test('T327: B03 overflow B/A/B rerolls cannot spend a forward change or evict any of 200 anchors', () => {
+  const a = dyn096('CAP_FRONT_A');
+  const b = dyn096('CAP_OVERFLOW_B');
+  let state = blocks096([a], blocks096([]).nextChatState).nextChatState;
+  const key = state.loreLedger[0].key;
+  for (let i = 1; i < 200; i++) state.loreLedger.push({ key: 'lb:' + i, text: 'Pinned<' + i + '>', anchorId: 'u1' });
+  const original = state.loreLedger.map((entry) => entry.text);
+  const users = [user096(), user096('u2')];
+  const counts = [];
+  for (const text of [b, a, b]) {
+    const result = blocks096([text], state, users);
+    state = result.nextChatState;
+    counts.push(state.loreKeyChangeCounts[key] || 0);
+    assert.equal(result.telemetry.status, 'applied');
+    assert.deepEqual(state.volatileLoreKeys, []);
+    assert.deepEqual(state.loreLedger.map((entry) => entry.text), original);
+    occurrences096(result.messages, a, 1);
+    occurrences096(result.messages, 'Pinned<199>', 1);
+    occurrences096(result.messages, b, text === b ? 1 : 0);
+    if (text === b) occurrences096([result.messages.at(-1)], b, 1);
+  }
+  assert.deepEqual(counts, [0, 0, 0]);
+  state.loreLedger.pop();
+  const accepted = blocks096([b], state, users);
+  assert.equal(accepted.nextChatState.loreLedger.at(-1).text, b);
+  assert.equal(accepted.nextChatState.loreKeyChangeCounts[key], 1);
+});
+
+test('T328: N04 ordinary prose moving into CBS cannot produce both an addition and a removal', () => {
+  for (const separate of [true, false]) {
+    const ram = new Map();
+    const render = (moved, state) => {
+      const body = [...lines096, ...(moved ? ['DUTY_FLAG_056'] : [])].join('\n');
+      const lead = 'The royal archive. '.repeat(80) + (moved ? '' : '\nDUTY_FLAG_056');
+      const blocks = separate ? [lead, 'Base world.\n\n' + body] : [lead + '\n\n' + body];
+      return apply096([...blocks.map(sys096), user096()], state, { lorebookAnchor: true, systemFreeze: true }, {
+        ramAlwaysLoreCache: ram, lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+      });
+    };
+    const base = render(false);
+    assert.equal(base.telemetry.alwaysObservedCount, 1);
+    occurrences096(base.messages, 'DUTY_FLAG_056', 1);
+    const moved = render(true, base.nextChatState);
+    const warm = render(true, moved.nextChatState);
+    for (const r of [moved, warm]) {
+      assert.equal(r.telemetry.status, 'applied');
+      assert.equal(r.telemetry.alwaysDeltaFrozenCount, 1);
+      occurrences096(r.messages, 'Added to current snapshot:\n- DUTY_FLAG_056', 1);
+      occurrences096(r.messages, 'DUTY_FLAG_056', 1);
+      occurrences096(r.messages, 'Removed (no longer active)', 0);
+      occurrences096(r.messages, '[Updated System Values', 0);
+    }
+    assert.equal(warm.telemetry.systemFreezeStatus, 'intact');
+  }
+});
+
+test('T329: F02 steady relocation of one inline span leaves its frozen sibling and whitespace handling intact', () => {
+  for (const reverse of [false, true]) {
+    const render = (state, note, gap = ' ') => {
+      const spans = [nested096('SIBLING_OK'), nested096(note)];
+      if (reverse) spans.reverse();
+      const lead = 'Front guide. '.repeat(1500) + gap + '\n' + spans.join('\n\nSeparate here.\n\n');
+      return apply096([sys096(lead), user096()], state, { tailRelocation: true, systemFreeze: true });
+    };
+    const seed = render(null, 'OLD_SECOND');
+    assert.equal(Object.keys(seed.nextChatState.ltmFrozenSlots).length, 2);
+    const tail = 'NEW_SECOND ' + 'residual '.repeat(65);
+    const transition = render(seed.nextChatState, tail);
+    const steady = render(transition.nextChatState, tail);
+    const spacing = render(steady.nextChatState, tail, '  ');
+    assert.equal(transition.telemetry.systemFreezeStatus, 'baselined');
+    assert.equal(steady.telemetry.systemFreezeStatus, 'intact');
+    assert.equal(spacing.telemetry.systemFreezeStatus, 'frozen_whitespace');
+    for (const r of [transition, steady, spacing]) {
+      assert.equal(r.telemetry.status, 'applied');
+      assert.equal(r.telemetry.relocatedTailCount, 1);
+      const slots = Object.values(r.nextChatState.ltmFrozenSlots);
+      assert.equal(slots.length, 1);
+      assert.ok(slots[0].baselineText.includes('SIBLING_OK'));
+      occurrences096([r.messages[0]], 'SIBLING_OK', 1);
+      occurrences096(r.messages, 'SIBLING_OK', 1);
+      occurrences096(r.messages, 'OLD_SECOND', 0);
+      occurrences096(r.messages, 'NEW_SECOND', 1);
+      occurrences096([r.messages.at(-1)], 'NEW_SECOND', 1);
+    }
+    assert.equal(spacing.messages[0].content, steady.messages[0].content);
+  }
+});
+
+const status330 = (phase) => [...lines096, 'STATUS_' + phase].join('\n');
+const lead330 = 'Immutable guide. '.repeat(3200) + '\n\n';
+function render330(phase, state, ram, available = true) {
+  const body = status330(phase);
+  return apply096([sys096(lead330 + body), user096()], state, { lorebookAnchor: true, systemFreeze: true }, {
+    chatKey: 'char1:room1', ramAlwaysLoreCache: ram, lorebookEntries: available ? [lore096] : null,
+    evaluatedLoreMap: available ? new Map([['lb:id:world096', body]]) : null,
+  });
+}
+function authoritative330(messages) {
+  occurrences096(messages, 'STATUS_INTERIM', 0);
+  occurrences096(messages, '[Updated System Values', 0);
+  occurrences096(messages, '[Lorebook Snapshot Delta', 1);
+  occurrences096(messages, 'STATUS_OLD -> STATUS_LATEST', 1);
+  occurrences096(messages, 'STATUS_LATEST', 1);
+  occurrences096([messages[0]], 'STATUS_OLD', 1);
+}
+
+await asyncTest('T330: B06 fallback retains frozen CBS but evicts M3 before an INTERIM lore failure', async () => {
+  const ram = new Map();
+  const first = render330('OLD', null, ram);
+  const mid = render330('MID', first.nextChatState, ram);
+  assert.equal(mid.telemetry.alwaysDeltaFrozenCount, 1);
+  assert.equal(mid.telemetry.systemFreezeStatus, 'intact');
+  const key = 'char1:room1';
+  const compact = JSON.stringify(core.trimAssistStateMapForStorage({ [key]: mid.nextChatState }, 60000));
+  assert.ok(Buffer.byteLength(compact) <= 60000);
+  const restored = JSON.parse(compact);
+  assert.equal(restored[key].frozenSystemBlocks, null);
+  assert.ok(restored[key].frozenAlwaysLore['lb:id:world096'].baselineText.endsWith('STATUS_OLD'));
+  const { h, api, writes } = await runtime096(restored, {
+    autoDetectUnknownLtm: false,
+    modules: { lorebookAnchor: true, systemFreeze: true, tailRelocation: false, quantizedWindow: false },
+  });
+  try {
+    let phase;
+    let failures = 0;
+    const parse = api.parseRisuChat;
+    api.parseRisuChat = async (t, o) => o?.processRegex === false ? status330(phase) : parse(t, o);
+    api.getCurrentLorebookEntries = async () => {
+      if (phase === 'INTERIM') { failures++; throw new Error('missing lore'); }
+      return [lore096];
+    };
+    const run = (next) => {
+      phase = next;
+      return h.runBeforeRequest([sys096(lead330 + status330(phase)), user096()]);
+    };
+    const snapshot = () => JSON.parse(writes.at(-1)).chatStates[key].frozenSystemBlocks[0].text;
+    occurrences096(await run('INTERIM'), 'STATUS_INTERIM', 1);
+    assert.equal(failures, 1);
+    assert.ok(snapshot().endsWith('STATUS_INTERIM'));
+    authoritative330(await run('LATEST'));
+    assert.ok(snapshot().endsWith('STATUS_OLD'));
+    const committed = writes.length;
+    authoritative330(await run('LATEST'));
+    assert.equal(writes.length, committed);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T331: B06 warm observed CBS retains sole ownership after M3 drifts during a missing lookup', () => {
+  const ram = new Map();
+  const first = render330('OLD', null, ram);
+  assert.equal(first.telemetry.alwaysObservedCount, 1);
+  const seed = ram.get('char1:room1').get('lb:id:world096');
+  const interim = render330('INTERIM', { ...first.nextChatState, frozenSystemBlocks: null }, ram, false);
+  assert.ok(interim.nextChatState.frozenSystemBlocks[0].text.endsWith('STATUS_INTERIM'));
+  assert.strictEqual(ram.get('char1:room1').get('lb:id:world096'), seed);
+  const latest = render330('LATEST', interim.nextChatState, ram);
+  const warm = render330('LATEST', latest.nextChatState, ram);
+  for (const r of [latest, warm]) {
+    assert.equal(r.telemetry.status, 'applied');
+    assert.equal(r.telemetry.alwaysDeltaFrozenCount, 1);
+    authoritative330(r.messages);
+  }
+  assert.equal(latest.telemetry.systemFreezeStatus, 'baselined');
+  assert.equal(warm.telemetry.systemFreezeStatus, 'intact');
+});
+
+test('T332: N05 overlapping short continuations retain reset detection with M4 on and off', () => {
+  const anchors = [1, 2, 3].map((i) => ({
+    key: 'static' + i, placement: 'pre', label: 'Rule', text: 'CUT_HISTORY_' + i,
+  }));
+  const lead = 'World guide. '.repeat(200) + '\n';
+  for (const quantizedWindow of [true, false]) {
+    const render = (ids, state, phase = 'OLD') => apply096([sys096(lead + 'POLICY_' + phase), ...ids.map(user096)],
+      state, { quantizedWindow, tailRelocation: true, systemFreeze: true });
+    const full = render(['u1', 'u2', 'u3', 'u4', 'u5'], { staticAnchorLedger: anchors });
+    let state = full.nextChatState;
+    assert.equal(state.prevChatCount, 5);
+    assert.equal(full.telemetry.systemFreezeStatus, 'baselined');
+    const history = [];
+    for (const ids of [['u5'], ['u5', 'u6'], ['u6']]) {
+      const r = render(ids, state);
+      assert.equal(r.telemetry.status, 'applied');
+      state = JSON.parse(JSON.stringify(r.nextChatState));
+      assert.equal(state.prevLastChatId, ids.at(-1));
+      assert.deepEqual(state.prevChatIds, ids);
+      assert.ok(state.frozenSystemBlocks[0].text.endsWith('POLICY_OLD'));
+      for (const anchor of anchors) occurrences096(r.messages, anchor.text, 1);
+      history.push([state.prevChatCount, state.prevFirstChatId]);
+    }
+    for (const ids of [[], ['fresh-id']]) {
+      const reset = render(ids, state, 'FRESH');
+      for (const anchor of anchors) occurrences096(reset.messages, anchor.text, 0);
+      occurrences096(reset.messages, 'POLICY_OLD', 0);
+      occurrences096(reset.messages, 'POLICY_FRESH', 1);
+      occurrences096(reset.messages, '[Updated System Values', 0);
+      assert.deepEqual(reset.nextChatState.staticAnchorLedger, []);
+      assert.equal(reset.nextChatState.prevChatCount, ids.length);
+      assert.equal(reset.nextChatState.prevFirstChatId, ids[0] || null);
+      if (ids.length) assert.ok(reset.nextChatState.frozenSystemBlocks[0].text.endsWith('POLICY_FRESH'));
+      else assert.equal(reset.nextChatState.frozenSystemBlocks, null);
+    }
+    assert.deepEqual(history, [[5, 'u1'], [5, 'u1'], [5, 'u1']]);
+  }
+});
+
+await asyncTest('T333: F01 mismatched character metadata cannot cross the hydration or lore boundary', async () => {
+  for (const source of ['hydration', 'lore']) {
+    const { h, api, writes } = await runtime096(destination306('char1:room1'));
+    try {
+      const input = request096('u1');
+      const read = api.getChatFromIndex;
+      const lore = api.getCurrentLorebookEntries;
+      if (source === 'hydration') api.getChatFromIndex = async () => ({ chaId: 'charB', id: 'room1', message: [] });
+      else api.getCurrentLorebookEntries = async () => [{ ...lore096, chaId: 'charB', comment: 'PRIVATE_B_LABEL' }];
+      const out = await h.runBeforeRequest(input);
+      assert.strictEqual(out, input);
+      assert.equal(writes.length, 0);
+      api.getChatFromIndex = read;
+      api.getCurrentLorebookEntries = lore;
+      occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T334: B01 a foreign same-text request with a different prefix cannot retire the original guard', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+  try {
+    const input = request096('u1');
+    assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+    h.setActiveRoom(0, 1, 'char1', 'roomA');
+    let reads = 0;
+    api.getCurrentLorebookEntries = async () => { reads++; return []; };
+    const intervening = request096('u1');
+    intervening[0].content = 'Different turn, identical user memo and text.';
+    assert.strictEqual(await h.runBeforeRequestSnapshot(intervening), intervening);
+    const pass2 = structuredClone(input);
+    pass2.at(-1).content += '\nAdditional context.';
+    const out = await h.runBeforeRequestSnapshot(pass2);
+    occurrences096(out, 'DESTINATION_306_CANARY', 0);
+    assert.strictEqual(out, pass2);
+    assert.equal(reads, 0);
+    assert.equal(writes.length, 0);
+    occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T335: F01 transient room drift during CBS chunk evaluation aborts before an isolated retry', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:room1'));
+  try {
+    const parse = api.parseRisuChat;
+    let calls = 0;
+    api.getCurrentLorebookEntries = async () => [1, 2].map((i) => ({
+      id: 'entry' + i, alwaysActive: true, mode: 'constant', content: 'Entry ' + i + ' {{getvar::status}}',
+    }));
+    api.parseRisuChat = async (t, o) => {
+      if (o?.processRegex !== false) return parse(t, o);
+      if (++calls === 1) {
+        h.setActiveRoom(1, 0, 'charB', 'roomB');
+        return null;
+      }
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      return 'PRIVATE_B_LABEL';
+    };
+    const input = request096('u1');
+    const out = await h.runBeforeRequest(input);
+    assert.equal(calls, 1);
+    assert.strictEqual(out, input);
+    assert.equal(writes.length, 0);
+    h.setActiveRoom(0, 0, 'char1', 'room1');
+    api.getCurrentLorebookEntries = async () => [];
+    occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T336: B06 an unchanged live CBS baseline also reconciles an INTERIM M3 snapshot exactly once', () => {
+  for (const frozen of [false, true]) {
+    const ram = new Map();
+    const first = render330('OLD', null, ram);
+    const base = frozen ? render330('MID', first.nextChatState, ram) : first;
+    const interim = render330('INTERIM', { ...base.nextChatState, frozenSystemBlocks: null }, ram, false);
+    assert.ok(interim.nextChatState.frozenSystemBlocks[0].text.endsWith('STATUS_INTERIM'));
+    const restored = render330('OLD', interim.nextChatState, ram);
+    const steady = render330('OLD', restored.nextChatState, ram);
+    assert.equal(restored.telemetry.systemFreezeStatus, 'baselined');
+    assert.equal(steady.telemetry.systemFreezeStatus, 'intact');
+    for (const r of [restored, steady]) {
+      occurrences096(r.messages, 'STATUS_INTERIM', 0);
+      occurrences096(r.messages, 'STATUS_OLD', 1);
+      occurrences096(r.messages, '[Updated System Values', 0);
+    }
+    authoritative330(render330('LATEST', steady.nextChatState, ram).messages);
+  }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 converge-4
+test('T337: R4 CBS-owned M3 blocks keep whitespace and CRLF byte-stable without persistence churn', () => {
+  const ram = new Map();
+  const body = lines096.join('\n');
+  const render = (prefix, state) => apply096([sys096(prefix + body), user096()], state,
+    { lorebookAnchor: true, systemFreeze: true }, {
+      lorebookEntries: [lore096], ramAlwaysLoreCache: ram,
+      evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+    });
+  const seed = render('Base world.\n\n');
+  assert.equal(seed.telemetry.alwaysObservedCount, 1);
+  assert.equal(seed.telemetry.systemFreezeStatus, 'baselined');
+  for (const prefix of ['Base world.\n\n\n', 'Base world.\r\n\r\n', '  Base world.  \r\n \r\n']) {
+    const r = render(prefix, seed.nextChatState);
+    assert.equal(r.telemetry.status, 'applied');
+    assert.equal(r.telemetry.systemFreezeStatus, 'frozen_whitespace');
+    assert.equal(r.messages[0].content, seed.messages[0].content);
+    assert.equal(core.hasAssistStateChanged(seed.nextChatState, r.nextChatState), false);
+    occurrences096(r.messages, '[Updated System Values', 0);
+    occurrences096(r.messages, '[Lorebook Snapshot Delta', 0);
+  }
+  const semantic = render('Base world.\nBase world.\n\n', seed.nextChatState);
+  assert.equal(semantic.telemetry.systemFreezeStatus, 'baselined');
+  occurrences096(semantic.messages, 'Base world.', 2);
+});
+
+test('T338: N04 CBS removals and replacements retained in ordinary prose rebaseline in either CBS state', () => {
+  for (const sibling of [false, true]) {
+    for (const frozen of [false, true]) {
+      for (const replace of [false, true]) {
+        const ram = new Map();
+        const render = (phase, state) => {
+          const moved = phase === 'moved';
+          const prose = 'World guide. '.repeat(60) + (moved ? '\n  DUTY_FLAG_056  ' : '');
+          const live = [...lines096];
+          if (!moved) live.push('DUTY_FLAG_056');
+          else if (replace) live.push('NEW_RULE_338');
+          if (phase !== 'seed') live.unshift('NEW_CAPTION_338');
+          const body = live.join('\n');
+          const blocks = sibling ? [prose, 'Index follows.\n\n' + body] : [prose + '\n\n' + body];
+          return apply096([...blocks.map(sys096), user096()], state, { lorebookAnchor: true, systemFreeze: true }, {
+            ramAlwaysLoreCache: ram, lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+          });
+        };
+        const seed = render('seed');
+        assert.equal(seed.telemetry.alwaysObservedCount, 1);
+        const mid = render('mid', seed.nextChatState);
+        assert.equal(mid.telemetry.alwaysDeltaFrozenCount, 1);
+        occurrences096(mid.messages, '[Lorebook Snapshot Delta', 1);
+        const result = render('moved', frozen ? mid.nextChatState : seed.nextChatState);
+        occurrences096(result.messages, 'DUTY_FLAG_056', 1);
+        occurrences096(result.messages, 'NEW_CAPTION_338', 1);
+        occurrences096(result.messages, 'NEW_RULE_338', replace ? 1 : 0);
+        occurrences096(result.messages, '[Lorebook Snapshot Delta', 0);
+        occurrences096(result.messages, '[Updated System Values', 0);
+        assert.equal(result.telemetry.alwaysRebaselinedCount, 1);
+        assert.equal(result.telemetry.systemFreezeStatus, 'baselined');
+        const steady = render('moved', result.nextChatState);
+        assert.equal(steady.telemetry.systemFreezeStatus, 'intact');
+        occurrences096(steady.messages, 'DUTY_FLAG_056', 1);
+      }
+    }
+  }
+});
+
+test('T339: B03 an older exact A precedes 200-anchor overflow across A+B, A, A forward turns', () => {
+  const a = dyn096('ANCHORED_A_339');
+  const b = dyn096('ANCHORED_B_339');
+  const users = [user096()];
+  let state = blocks096([a], blocks096([]).nextChatState).nextChatState;
+  for (let i = 1; i < 199; i++) state.loreLedger.push({ key: 'lb:' + i, text: 'Pinned<' + i + '>', anchorId: 'u1' });
+  users.push(user096('u2'));
+  state = blocks096([b], state, users).nextChatState;
+  const originals = state.loreLedger.map((e) => e.text);
+  assert.equal(originals.length, 200);
+  assert.equal(originals[0], a);
+  assert.equal(originals.at(-1), b);
+  assert.equal(state.loreLedger[0].key, state.loreLedger.at(-1).key);
+  const counters = { ...state.loreKeyChangeCounts };
+  for (const bodies of [[a, b], [a], [a]]) {
+    users.push(user096('u' + (users.length + 1)));
+    const r = blocks096(bodies, state, users);
+    assert.equal(r.telemetry.status, 'applied');
+    occurrences096(r.messages, a, 1);
+    occurrences096(r.messages, b, 1);
+    occurrences096(r.messages.filter((m) => m.memo === 'anchan_assist_tail'), a, 0);
+    state = r.nextChatState;
+    assert.deepEqual(state.loreLedger.map((entry) => entry.text), originals);
+    assert.deepEqual(state.loreKeyChangeCounts, counters);
+    assert.deepEqual(state.volatileLoreKeys, []);
+  }
+});
+
+await asyncTest('T340: B09 config and refreshed override saves preserve active room after a timestamp-tied reload', async () => {
+  const text = 'M'.repeat(30000);
+  const active = { updatedAt: 100, frozenSystemBlocks: [{ text }] };
+  const old = { updatedAt: 100, loreLedger: [{ key: 'lb:old', anchorId: 'u1', text: 'L'.repeat(39000) }] };
+  for (const mode of ['reload', 'config', 'override']) {
+    const override = mode === 'override';
+    const key = mode === 'config' ? 'char1:room1' : 'char1:room2';
+    // Reload without a current-room state exercises Map order alone. The other
+    // two saves must prefer the selected room even when storage listed it last.
+    const previous = mode === 'reload' ? key : 'older:room';
+    const state = core.trimAssistStateMapForStorage({ [key]: active, 'older:room': old }, 512000, previous);
+    assert.equal(Object.keys(state)[0], previous);
+    const { h, api } = await runtime096(JSON.parse(JSON.stringify(state)));
+    try {
+      await h.openDashboard();
+      await h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist').dispatch('click');
+      await h.flushMicrotasks();
+      if (override) h.setActiveRoom(0, 1, 'char1', 'room2');
+      const attempts = [];
+      api.pluginStorage.setItem = async (k, v) => {
+        if (k !== storage096) return true;
+        attempts.push(v);
+        return attempts.length > 1;
+      };
+      const field = override ? 'ag-assist-room-override' : 'ag-assist-model-scope';
+      await h.mockDocument.getElementById(field).dispatch('change', { value: override ? 'force_on' : 'all' });
+      assert.equal(attempts.length, 2);
+      assert.ok(Buffer.byteLength(attempts[0]) > 60000);
+      assert.ok(Buffer.byteLength(attempts[1]) <= 60000);
+      const normal = JSON.parse(attempts[0]).chatStates;
+      assert.equal(normal[key].updatedAt, normal['older:room'].updatedAt);
+      assert.equal(Object.keys(normal)[0], key);
+      const saved = JSON.parse(attempts[1]);
+      assert.equal(saved.chatStates[key].frozenSystemBlocks[0].text, text);
+      assert.equal(saved.chatStates['older:room']?.loreLedger.length || 0, 0);
+      if (override) assert.equal(saved.config.roomOverrides[key].mode, 'force_on');
+      else assert.equal(saved.config.modelScope, 'all');
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T341: N01 a torn same-character selection cannot reach hydration or pass final verification', async () => {
+  for (const when of ['initial', 'final']) {
+    const { h, api, writes } = await runtime096(destination306('char1:room1'));
+    try {
+      const input = request096('u1');
+      let prepared = false;
+      let checks = 0;
+      let switched = false;
+      let wrongHydrations = 0;
+      api.getCurrentLorebookEntries = async () => { prepared = true; return []; };
+      api.getCharacter = async () => {
+        if (!switched && (when === 'initial' || (prepared && ++checks === 3))) {
+          switched = true;
+          h.setActiveRoom(0, 1, 'char1', 'roomB');
+        }
+        return { chaId: 'char1', chats: [{ id: 'room1' }, { id: 'roomB' }] };
+      };
+      api.getChatFromIndex = async (ci, chi) => {
+        if (chi !== await api.getCurrentChatIndex()) {
+          wrongHydrations++;
+          h.setActiveRoom(0, 0, 'char1', 'room1');
+        }
+        return { id: chi === 0 ? 'room1' : 'roomB', message: [] };
+      };
+      const out = await h.runBeforeRequest(input);
+      assert.ok(switched);
+      assert.equal(wrongHydrations, 0);
+      assert.strictEqual(out, input);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.equal(writes.length, 0);
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T342: F01 a torn post-lease A-B-A selection cannot fetch B lore under A', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:room1'));
+  try {
+    let leased = false;
+    let switched = false;
+    let reads = 0;
+    const get = api.safeLocalStorage.getItem;
+    api.safeLocalStorage.getItem = async (key) => {
+      const result = await get(key);
+      leased = true;
+      return result;
+    };
+    api.getCharacter = async () => {
+      if (leased && !switched) {
+        switched = true;
+        h.setActiveRoom(0, 1, 'char1', 'roomB');
+      }
+      return { chaId: 'char1', chats: [{ id: 'room1' }, { id: 'roomB' }] };
+    };
+    api.getCurrentLorebookEntries = async () => {
+      reads++;
+      const foreign = await api.getCurrentChatIndex() === 1;
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      return foreign ? [{ ...lore096, comment: 'PRIVATE_B_LABEL' }] : [];
+    };
+    const input = request096('u1');
+    const out = await h.runBeforeRequest(input);
+    assert.ok(leased && switched);
+    assert.equal(reads, 0);
+    assert.strictEqual(out, input);
+    occurrences096(out, 'PRIVATE_B_LABEL', 0);
+    assert.equal(writes.length, 0);
+    h.setActiveRoom(0, 0, 'char1', 'room1');
+    occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+    assert.equal(reads, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T343: B01 cloned requests retain dialogue ownership across arbitrary prepends and paired memory', async () => {
+  for (const prefix of ['Ordinary context before the user.\n', '[Memory]\nOne\n[/Memory]\n[Memory]\nTwo\n[/Memory]\n']) {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      const pass2 = structuredClone(input);
+      pass2.unshift(sys096('Additional context from another plugin.'));
+      pass2.at(-1).content = prefix + pass2.at(-1).content + '\nOrdinary suffix.';
+      const other = (msgs) => {
+        assert.strictEqual(msgs, input);
+        h.setActiveRoom(0, 1, 'char1', 'roomA');
+        return pass2;
+      };
+      let reads = 0;
+      api.getCurrentLorebookEntries = async () => { reads++; return []; };
+      h.addExternalBeforeRequest(other);
+      const out = await h.runBeforeRequestLiveSet(input);
+      h.removeExternalBeforeRequest(other);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, pass2);
+      assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+      assert.equal(reads, 0);
+      assert.equal(writes.length, 0);
+      occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+      assert.equal(reads, 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T344: B01 repeated detached foreign hits cannot retire a pending original or an exact clone', async () => {
+  for (const exactClone of [false, true]) {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      input[0].content = 'Shared system introduction. '.repeat(8) + 'Origin only.';
+      const weak = structuredClone(input);
+      weak[0].content = weak[0].content.slice(0, 128) + 'Foreign variation.';
+      delete weak.at(-1).memo;
+      assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+      h.setActiveRoom(0, 1, 'char1', 'roomA');
+      let reads = 0;
+      api.getCurrentLorebookEntries = async () => { reads++; return []; };
+      for (const msgs of [weak, weak, structuredClone(weak), exactClone ? structuredClone(input) : input]) {
+        const out = await h.runBeforeRequestSnapshot(msgs);
+        occurrences096(out, 'DESTINATION_306_CANARY', 0);
+        assert.strictEqual(out, msgs);
+        assert.equal(reads, 0);
+        assert.equal(writes.length, 0);
+      }
+      occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+      assert.equal(reads, 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+test('T345: M03 opaque sentinel labels cannot follow the exact returned state through the WeakMap', () => {
+  for (const key of ['unknown', '-1', 'null', 'DEFAULT', 'UnDeFiNeD', 'UNKNOWN', '+12', '007', '  opaque', 'opaque ', '']) {
+    const ram = new Map();
+    const seed = cbs096(lines096, null, ram, key);
+    assert.equal(seed.telemetry.alwaysObservedCount, 1);
+    const next = cbs096(lines096.slice(0, -1), seed.nextChatState, ram, key);
+    assert.equal(next.telemetry.alwaysDeltaFrozenCount, 0, key);
+    assert.equal(ram.size, 0);
+    occurrences096(next.messages, 'Index_119 ', 0);
+    occurrences096(next.messages, '[Lorebook Snapshot Delta', 0);
+  }
+  const ram = new Map();
+  const base = cbs096(lines096, null, ram, 'legacy-label');
+  const warm = cbs096(lines096.slice(0, -1), base.nextChatState, ram, 'legacy-label');
+  assert.equal(warm.telemetry.alwaysDeltaFrozenCount, 1);
+  assert.equal(ram.size, 0);
+});
+
+test('T346: N05 disjoint short continuations preserve full-reset detection with M4 enabled and disabled', () => {
+  const anchors = [1, 2, 3].map((i) => ({
+    key: 'rule' + i, placement: 'pre', label: 'Rule', text: 'SURVIVING_RULE_' + i,
+  }));
+  for (const quantizedWindow of [false, true]) {
+    const render = (ids, state, policy = 'OLD') => apply096([
+      sys096('Instructions. '.repeat(200) + '\nPOLICY_346_' + policy), ...ids.map(user096),
+    ], state, { systemFreeze: true, tailRelocation: true, quantizedWindow });
+    const seed = render(['u1', 'u2', 'u3', 'u4', 'u5'], { staticAnchorLedger: anchors });
+    assert.equal(seed.telemetry.systemFreezeStatus, 'baselined');
+    let state = seed.nextChatState;
+    const trace = [];
+    for (const ids of [['u5'], ['u6', 'u7'], ['u7']]) {
+      const r = render(ids, state);
+      assert.equal(r.telemetry.status, 'applied');
+      state = JSON.parse(JSON.stringify(r.nextChatState));
+      trace.push([state.prevChatCount, state.prevFirstChatId]);
+      assert.deepEqual(state.prevChatIds, ids);
+      assert.equal(state.prevLastChatId, ids.at(-1));
+      for (const item of anchors) occurrences096(r.messages, item.text, 1);
+      assert.ok(state.frozenSystemBlocks[0].text.endsWith('POLICY_346_OLD'));
+    }
+    for (const ids of [['fresh'], []]) {
+      const r = render(ids, state, 'FRESH');
+      assert.equal(r.nextChatState.staticAnchorLedger.length, 0);
+      for (const item of anchors) occurrences096(r.messages, item.text, 0);
+      occurrences096(r.messages, 'POLICY_346_OLD', 0);
+      occurrences096(r.messages, 'POLICY_346_FRESH', 1);
+      occurrences096(r.messages, '[Updated System Values', 0);
+      assert.equal(r.nextChatState.prevChatCount, ids.length);
+      if (ids.length) assert.ok(r.nextChatState.frozenSystemBlocks[0].text.endsWith('POLICY_346_FRESH'));
+      else assert.equal(r.nextChatState.frozenSystemBlocks, null);
+    }
+    assert.deepEqual(trace, [[5, 'u1'], [5, 'u1'], [5, 'u1']]);
+    const rewind = render(['u2', 'u3'], seed.nextChatState);
+    assert.equal(rewind.nextChatState.prevChatCount, 2);
+    assert.equal(rewind.nextChatState.prevFirstChatId, 'u2');
+  }
+});
+
+await asyncTest('T347: B01 an unrelated same-room continuation sharing the prior reply leaves a cloned pass protected', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+  try {
+    const input = request096('u1');
+    input.splice(2, 0, { role: 'assistant', content: 'Shared previous reply.', memo: 'prior' });
+    assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+    const other = structuredClone(input);
+    other.at(-1).content = 'Independent request with a reused memo.';
+    const unrelated = await h.runBeforeRequestSnapshot(other);
+    assert.equal(unrelated.at(-1).memo, 'anchan_assist_tail');
+    assert.equal(writes.length, 1);
+    h.setActiveRoom(0, 1, 'char1', 'roomA');
+    let fetched = 0;
+    api.getCurrentLorebookEntries = async () => { fetched++; return []; };
+    const detached = structuredClone(input);
+    detached.at(-1).content = 'Context before the user.\n' + detached.at(-1).content;
+    const out = await h.runBeforeRequestSnapshot(detached);
+    occurrences096(out, 'DESTINATION_306_CANARY', 0);
+    assert.strictEqual(out, detached);
+    assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+    assert.equal(fetched, 0);
+    assert.equal(writes.length, 1);
+    occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+  } finally { await h.triggerUnload(); }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 converge-5
+await asyncTest('T348: N01 final post-lore chat-index read cannot hide a character switch at index zero', async () => {
+  for (const delayed of [false, true]) {
+    const { h, api, writes } = await runtime096(destination306('char1:room1'));
+    try {
+      const input = request096('u1');
+      let prepared = false;
+      let reads = 0;
+      let switched = false;
+      api.getCurrentLorebookEntries = async () => { prepared = true; return []; };
+      api.getCurrentChatIndex = async () => {
+        // Two indexed snapshots (three reads each), then the final selection pair.
+        if (prepared && ++reads === 8) {
+          if (delayed) await Promise.resolve();
+          h.setActiveRoom(1, 0, 'other', 'room1');
+          switched = true;
+        }
+        return 0;
+      };
+      const out = await h.runBeforeRequest(input);
+      assert.ok(switched);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, input);
+      assert.equal(writes.length, 0);
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+      assert.equal(writes.length, 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T349: F01 verified global and local lore bypass the unpinned A-B-A host read after lease lookup', async () => {
+  const { h, api, writes } = await runtime096();
+  try {
+    const global = { id: 'global349', key: 'zone', comment: 'A global', content: dyn096('GLOBAL_349') };
+    const local = { id: 'local349', key: 'zone', comment: 'A local', content: dyn096('LOCAL_349') };
+    const foreign = { id: 'foreign349', key: 'zone', comment: 'PRIVATE_B_LABEL', content: global.content };
+    let leased = false;
+    let foreignReads = 0;
+    const get = api.safeLocalStorage.getItem;
+    api.safeLocalStorage.getItem = async (...args) => { leased = true; return get(...args); };
+    api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [global] });
+    api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [local] });
+    api.getCurrentLorebookEntries = async () => {
+      h.setActiveRoom(1, 0, 'charB', 'roomB');
+      foreignReads++;
+      const list = [foreign];
+      h.setActiveRoom(0, 0, 'char1', 'room1');
+      return list;
+    };
+    const out = await h.runBeforeRequest([sys096('Base world.'), sys096(global.content), sys096(local.content), user096()]);
+    assert.ok(leased);
+    assert.equal(foreignReads, 0);
+    occurrences096(out, 'PRIVATE_B_LABEL', 0);
+    occurrences096(out, 'GLOBAL_349', 1);
+    occurrences096(out, 'LOCAL_349', 1);
+    assert.equal(writes.length, 1);
+    assert.ok(!writes[0].includes('PRIVATE_B_LABEL'));
+    const saved = JSON.parse(writes[0]).chatStates;
+    assert.deepEqual(Object.keys(saved), ['char1:room1']);
+    assert.deepEqual(saved['char1:room1'].loreLedger.map((e) => e.key), ['lb:id:global349', 'lb:id:local349']);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T350: B01 cloned live pass with prepended context and internal whitespace normalization stays isolated', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+  try {
+    const input = request096('u1');
+    input.at(-1).chatId = 'turn-350';
+    input.at(-1).content = 'Continue  the journey.';
+    const pass2 = structuredClone(input);
+    pass2.unshift(sys096('New plugin context.'));
+    pass2.at(-1).content = 'Continue the journey.';
+    let reads = 0;
+    api.getCurrentLorebookEntries = async () => { reads++; return []; };
+    const plugin = (msgs) => {
+      assert.strictEqual(msgs, input);
+      h.setActiveRoom(0, 1, 'char1', 'roomA');
+      return pass2;
+    };
+    h.addExternalBeforeRequest(plugin);
+    const out = await h.runBeforeRequestLiveSet(input);
+    h.removeExternalBeforeRequest(plugin);
+    occurrences096(out, 'DESTINATION_306_CANARY', 0);
+    assert.strictEqual(out, pass2);
+    assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+    assert.equal(reads, 0);
+    assert.equal(writes.length, 0);
+    occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T351: B01 quoted same-room user text cannot retire a pending guard before a foreign clone', async () => {
+  for (const reuseMemo of [false, true]) {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+      const quoted = structuredClone(input);
+      if (!reuseMemo) delete quoted.at(-1).memo;
+      quoted.at(-1).content = 'Please translate "Continue the journey." into French.';
+      assert.equal((await h.runBeforeRequestSnapshot(quoted)).at(-1).memo, 'anchan_assist_tail');
+      const prior = writes.length;
+      assert.ok(prior > 0);
+      h.setActiveRoom(0, 1, 'char1', 'roomA');
+      let reads = 0;
+      api.getCurrentLorebookEntries = async () => { reads++; return []; };
+      const clone = structuredClone(input);
+      const out = await h.runBeforeRequestSnapshot(clone);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, clone);
+      assert.equal(reads, 0);
+      assert.equal(writes.length, prior);
+      occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+test('T352: B03 exact bodies survive both metadata routing transitions at 200 anchors', () => {
+  const a = dyn096('SWITCH_A_352');
+  const b = dyn096('SWITCH_B_352');
+  const entries = [a, b].map((content, i) => ({ id: 'region352' + i, key: 'zone', comment: 'Region ' + i, content }));
+  const render = (bodies, state, ids, meta) => apply096([
+    sys096('Primary instruction.'), sys096('Stable secondary instruction.'), ...bodies.map(sys096), ...ids.map(user096),
+  ], state, { lorebookAnchor: true }, { lorebookEntries: meta ? entries : [] });
+  for (const meta of [false, true]) {
+    let state = blocks096([]).nextChatState;
+    state = render([a], state, ['u1'], meta).nextChatState;
+    state = render([b], state, ['u1', 'u2'], meta).nextChatState;
+    assert.deepEqual(state.loreLedger.map((e) => e.text), [a, b]);
+    assert.ok(state.loreLedger.every((e) => e.key.startsWith(meta ? 'lb:id:' : 'dynblk:')));
+    for (let i = 2; i < 200; i++) state.loreLedger.push({ key: 'lb:pin' + i, anchorId: 'u1', text: 'Pinned<' + i + '>' });
+    const original = state.loreLedger.map((e) => [e.key, e.text, e.anchorId]);
+    for (const bodies of [[a, b], [b, a]]) {
+      const result = render(bodies, state, ['u1', 'u2', 'u3'], !meta);
+      assert.equal(result.telemetry.status, 'applied');
+      state = result.nextChatState;
+      assert.deepEqual(state.loreLedger.map((e) => [e.key, e.text, e.anchorId]), original);
+      for (const body of [a, b]) {
+        occurrences096(result.messages, body, 1);
+        occurrences096(result.messages.filter((m) => m.memo === 'anchan_assist_tail'), body, 0);
+      }
+      occurrences096(result.messages, 'Pinned<199>', 1);
+      assert.deepEqual(state.volatileLoreKeys, []);
+    }
+  }
+});
+
+test('T353: cold CBS reseeds preserve M3 whitespace across reload and LRU eviction, but replace semantic drift', () => {
+  for (const evict of [false, true]) {
+    for (const prefix of ['Base world.\n\n\n', 'Base world.\r\n\r\n']) {
+      let ram = new Map();
+      const base = cbs096(lines096, null, ram);
+      assert.equal(base.telemetry.alwaysObservedCount, 1);
+      if (evict) {
+        for (let i = 0; i < 4; i++) cbs096(lines096, null, ram, 'other:room' + i);
+      } else ram = new Map();
+      assert.equal(ram.has('c:world096'), false);
+      const state = JSON.parse(JSON.stringify(base.nextChatState));
+      const body = lines096.join('\n');
+      const r = apply096([sys096(prefix + body), user096()], state, { lorebookAnchor: true, systemFreeze: true }, {
+        chatKey: 'c:world096', ramAlwaysLoreCache: ram,
+        lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+      });
+      assert.equal(r.telemetry.systemFreezeStatus, 'frozen_whitespace');
+      assert.equal(r.telemetry.status, 'applied');
+      assert.equal(r.messages[0].content, base.messages[0].content);
+      assert.equal(core.hasAssistStateChanged(state, r.nextChatState), false);
+      assert.equal(ram.get('c:world096').size, 1);
+      const drift = structuredClone(state);
+      drift.frozenSystemBlocks[0].text = 'INTERIM_353\n\n' + body;
+      const restored = cbs096(lines096, drift, new Map());
+      assert.equal(restored.telemetry.systemFreezeStatus, 'baselined');
+      occurrences096(restored.messages, 'INTERIM_353', 0);
+      occurrences096(restored.messages, '[Updated System Values', 0);
+      assert.equal(restored.nextChatState.frozenSystemBlocks[0].text, base.messages[0].content);
+    }
+  }
+});
+
+await asyncTest('T354: cold whitespace after runtime reload restores exact bytes and issues zero storage writes', async () => {
+  const config = {
+    autoDetectUnknownLtm: false,
+    modules: { lorebookAnchor: true, systemFreeze: true, quantizedWindow: false, tailRelocation: false },
+  };
+  const body = lines096.join('\n');
+  const request = async (states, prefix) => {
+    const { h, api, writes } = await runtime096(states, config);
+    try {
+      const parse = api.parseRisuChat;
+      api.parseRisuChat = async (t, o) => o?.processRegex === false ? body : parse(t, o);
+      api.getCurrentLorebookEntries = async () => [lore096];
+      const out = await h.runBeforeRequest([sys096(prefix + body), user096()]);
+      return { out, writes };
+    } finally { await h.triggerUnload(); }
+  };
+  const seed = await request({}, 'Base world.\n\n');
+  assert.equal(seed.writes.length, 1);
+  const saved = JSON.parse(seed.writes[0]).chatStates;
+  assert.equal(saved['char1:room1'].alwaysLoreTracker['lb:id:world096'].state, 'observed');
+  for (const prefix of ['Base world.\n\n\n', 'Base world.\r\n\r\n']) {
+    const cold = await request(saved, prefix);
+    assert.equal(cold.out[0].content, seed.out[0].content);
+    assert.equal(cold.writes.length, 0);
+    occurrences096(cold.out, '[Updated System Values', 0);
+  }
+});
+
+for (const [id, cbs] of [['T355', false], ['T356', true]]) {
+  test(id + ': N04 M1 ledger and tail retain a line moved from ' + (cbs ? 'CBS' : 'M3'), () => {
+    const duty = 'DUTY_056 Keep the northern gates locked.';
+    const policy = '[Gate policy]\n' + duty;
+    for (const full of [false, true]) {
+      const ram = new Map();
+      const render = (moved, state, replay = false) => {
+        const body = [...lines096, ...(moved ? [] : [duty])].join('\n');
+        return apply096([sys096('Base world.\n\n' + body), ...(moved && !replay ? [sys096(policy)] : []), user096()],
+          state, { lorebookAnchor: true, systemFreeze: true }, cbs ? {
+            ramAlwaysLoreCache: ram, lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+          } : {});
+      };
+      const seed = render(false);
+      assert.equal(seed.telemetry.systemFreezeStatus, 'baselined');
+      assert.equal(seed.telemetry.alwaysObservedCount, cbs ? 1 : 0);
+      if (full) seed.nextChatState.loreLedger = Array.from({ length: 200 }, (_, i) => ({
+        key: 'lb:pin' + i, anchorId: 'u1', text: 'GatePin<' + i + '>',
+      }));
+      const moved = render(true, seed.nextChatState);
+      const repeat = render(true, moved.nextChatState);
+      for (const r of [moved, repeat]) {
+        assert.equal(r.telemetry.status, 'applied');
+        occurrences096(r.messages, duty, 1);
+        occurrences096(r.messages, policy, 1);
+        occurrences096(r.messages, '[Updated System Values', 0);
+        occurrences096(r.messages, '[Lorebook Snapshot Delta', 0);
+        occurrences096(r.messages.filter((m) => m.memo === 'anchan_assist_tail'), duty, full ? 1 : 0);
+        assert.equal(r.nextChatState.loreLedger.length, full ? 200 : 1);
+      }
+      assert.equal(moved.telemetry.systemFreezeStatus, cbs ? 'baselined' : 'rebaselined_major_change');
+      if (cbs) assert.equal(moved.telemetry.alwaysRebaselinedCount, 1);
+      assert.equal(repeat.telemetry.systemFreezeStatus, 'intact');
+      if (!full) {
+        const replayOnly = render(true, { ...seed.nextChatState, loreLedger: moved.nextChatState.loreLedger }, true);
+        occurrences096(replayOnly.messages, duty, 1);
+        occurrences096(replayOnly.messages, '[Lorebook Snapshot Delta', 0);
+        occurrences096(replayOnly.messages, '[Updated System Values', 0);
+      }
+    }
+  });
+}
+
+test('T357: N05 known memo-only or chatId-only dialogue survives short cuts under both M4 modes', () => {
+  const anchors = [1, 2, 3].map((i) => ({ key: 'static' + i, placement: 'pre', label: 'Rule', text: 'MEMO_RULE_' + i }));
+  for (const quantizedWindow of [false, true]) {
+    for (const field of ['memo', 'chatId']) {
+      for (const role of ['user', 'assistant']) {
+        const render = (msgs, state, phase = 'OLD') => apply096([
+          sys096('World guide. '.repeat(150) + '\nMEMO_POLICY_' + phase), ...msgs,
+        ], state, { quantizedWindow, systemFreeze: true, tailRelocation: true });
+        const seed = render(['u1', 'u2', 'u3', 'u4', 'u5'].map(user096), { staticAnchorLedger: anchors });
+        assert.equal(seed.nextChatState.prevChatCount, 5);
+        let state = seed.nextChatState;
+        for (const id of ['u5', 'u7']) {
+          if (id === 'u7') state = render([user096('u6'), user096('u7')], state).nextChatState;
+          const r = render([{ role, [field]: id, content: 'Continue.' }], JSON.parse(JSON.stringify(state)));
+          state = r.nextChatState;
+          assert.equal(state.prevChatCount, 5);
+          assert.equal(state.prevFirstChatId, 'u1');
+          assert.equal(state.prevLastChatId, id);
+          assert.deepEqual(state.prevChatIds, [id]);
+          assert.equal(state.staticAnchorLedger.length, 3);
+          assert.equal(r.telemetry.systemFreezeStatus, 'intact');
+          assert.ok(state.frozenSystemBlocks[0].text.endsWith('MEMO_POLICY_OLD'));
+          for (const item of anchors) occurrences096(r.messages, item.text, 1);
+          for (const fresh of [[], [user096('fresh')], [{ role, [field]: 'fresh', content: 'Start again.' }]]) {
+            const reset = render(fresh, state, 'NEW');
+            assert.equal(reset.nextChatState.staticAnchorLedger.length, 0);
+            for (const item of anchors) occurrences096(reset.messages, item.text, 0);
+            occurrences096(reset.messages, 'MEMO_POLICY_OLD', 0);
+            occurrences096(reset.messages, 'MEMO_POLICY_NEW', 1);
+            if (!fresh.length) assert.equal(reset.nextChatState.frozenSystemBlocks, null);
+          }
+        }
+      }
+    }
+  }
+});
+
+await asyncTest('T358: B09 general config saves prioritize the room selected after opening Assist', async () => {
+  for (const field of ['ag-assist-model-scope', 'ag-assist-mod-sysfreeze']) {
+    const text = 'M'.repeat(30000);
+    const old = { updatedAt: 101, loreLedger: [{ key: 'lb:old', anchorId: 'u1', text: 'L'.repeat(39000) }] };
+    const active = { updatedAt: 100, frozenSystemBlocks: [{ text }] };
+    const { h, api } = await runtime096({ 'char1:room1': old, 'char1:room2': active });
+    try {
+      await h.openDashboard();
+      await h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist').dispatch('click');
+      await h.flushMicrotasks();
+      h.setActiveRoom(0, 1, 'char1', 'room2');
+      const attempts = [];
+      api.pluginStorage.setItem = async (key, raw) => {
+        if (key !== storage096) return true;
+        attempts.push(raw);
+        return attempts.length === 2;
+      };
+      await h.mockDocument.getElementById(field).dispatch('change', { value: 'all', checked: true });
+      assert.equal(attempts.length, 2);
+      assert.ok(Buffer.byteLength(attempts[0]) > 60000 && Buffer.byteLength(attempts[0]) <= 512000);
+      assert.ok(Buffer.byteLength(attempts[1]) <= 60000);
+      const saved = JSON.parse(attempts[1]);
+      assert.equal(Object.keys(saved.chatStates)[0], 'char1:room2');
+      assert.equal(saved.chatStates['char1:room2'].frozenSystemBlocks[0].text, text);
+      assert.equal(saved.chatStates['char1:room1']?.loreLedger.length || 0, 0);
+      if (field === 'ag-assist-model-scope') assert.equal(saved.config.modelScope, 'all');
+      else assert.equal(saved.config.modules.systemFreeze, true);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+test('T359: N05 a sole earlier known ID without host markers keeps the next reset detectable', () => {
+  for (const quantizedWindow of [true, false]) {
+    const render = (messages, state, label) => apply096([sys096('World guide. '.repeat(90) + '\n' + label), ...messages],
+      state, { quantizedWindow, systemFreeze: true, tailRelocation: true });
+    const seed = render(['u1', 'u2', 'u3', 'u4', 'u5'].map(user096), {
+      staticAnchorLedger: [{ key: 'rule359', placement: 'pre', label: 'Rule', text: 'SURVIVOR_359' }],
+    }, 'OLD_POLICY_359');
+    for (const memo of ['u1', 'u3']) {
+      const cut = render([{ role: 'user', memo, content: 'Earlier turn.' }], seed.nextChatState, 'OLD_POLICY_359');
+      assert.equal(cut.nextChatState.prevChatCount, 5);
+      assert.equal(cut.nextChatState.prevFirstChatId, 'u1');
+      assert.equal(cut.nextChatState.prevLastChatId, memo);
+      assert.deepEqual(cut.nextChatState.prevChatIds, [memo]);
+      occurrences096(cut.messages, 'SURVIVOR_359', 1);
+      for (const msgs of [[], [user096('fresh')]]) {
+        const reset = render(msgs, cut.nextChatState, 'NEW_POLICY_359');
+        assert.equal(reset.nextChatState.staticAnchorLedger.length, 0);
+        occurrences096(reset.messages, 'SURVIVOR_359', 0);
+        occurrences096(reset.messages, 'OLD_POLICY_359', 0);
+        occurrences096(reset.messages, 'NEW_POLICY_359', 1);
+      }
+    }
+  }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.6 converge-6
+await asyncTest('T360: N01 post-hydration listing conflict invalidates an ID-less placeholder', async () => {
+  const { h, api, writes } = await runtime096(destination306('char1:room1'));
+  try {
+    const input = request096('u1');
+    let conflict = false;
+    let hits = 0;
+    api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ _placeholder: true }] });
+    api.getCharacter = async () => {
+      if (!conflict) return api.getCharacterFromIndex(0);
+      hits++;
+      conflict = false;
+      return { chaId: 'char1', chats: [{ id: 'roomB' }] };
+    };
+    api.getChatFromIndex = async () => {
+      conflict = !hits;
+      return { id: 'room1', message: [] };
+    };
+    const out = await h.runBeforeRequest(input);
+    assert.equal(hits, 1);
+    occurrences096(out, 'DESTINATION_306_CANARY', 0);
+    assert.strictEqual(out, input);
+    assert.equal(writes.length, 0);
+    occurrences096(await h.runBeforeRequest(input), 'DESTINATION_306_CANARY', 1);
+    assert.equal(writes.length, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T361: F01 a thin indexed listing cannot displace verified local lore, including an empty array', async () => {
+  const local = { id: 'A', key: 'zone', comment: 'Local A', content: dyn096('LOCAL_361') };
+  for (const localLore of [[local], []]) {
+    const { h, api, writes } = await runtime096();
+    try {
+      let foreignReads = 0;
+      api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1', localLore }] });
+      api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1', _placeholder: true }] });
+      api.getChatFromIndex = async () => ({ id: 'room1', message: [] });
+      api.getCurrentLorebookEntries = async () => {
+        foreignReads++;
+        return [{ ...local, id: 'B', comment: 'PRIVATE_B_LABEL' }];
+      };
+      const out = await h.runBeforeRequest([sys096('Base world.'), sys096(local.content), user096()]);
+      assert.equal(foreignReads, 0);
+      occurrences096(out, 'LOCAL_361', 1);
+      occurrences096(out, 'PRIVATE_B_LABEL', 0);
+      assert.equal(writes.length, 1);
+      assert.doesNotMatch(writes[0], /PRIVATE_B_LABEL|lb:id:B/);
+      const saved = JSON.parse(writes[0]).chatStates['char1:room1'];
+      assert.deepEqual(saved.loreLedger.map((e) => e.key), localLore.length ? ['lb:id:A'] : []);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T362: B01 normalize detached dialogue and reject foreign live replay on any surviving dialogue ID', async () => {
+  for (const mode of ['both', 'text', 'memo', 'chatId', 'prior']) {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      input.splice(2, 0, { role: 'assistant', memo: 'a362', content: 'Choose a route.' });
+      Object.assign(input.at(-1), { content: 'Cafe\u0301 journey .', chatId: 'dialogue362' });
+      const clone = structuredClone(input);
+      clone.unshift(sys096('Earlier context.'));
+      clone.at(-2).content = 'Altered prior reply.';
+      if (mode !== 'prior') delete clone.at(-2).memo;
+      if (!['both', 'memo'].includes(mode)) delete clone.at(-1).memo;
+      if (!['both', 'chatId'].includes(mode)) delete clone.at(-1).chatId;
+      clone.at(-1).content = ['both', 'text'].includes(mode) ? 'Caf\u00e9 journey.' : 'Take the eastern road.';
+      let reads = 0;
+      api.getCurrentLorebookEntries = async () => { reads++; return []; };
+      const plugin = (msgs) => {
+        assert.strictEqual(msgs, input);
+        h.setActiveRoom(0, 1, 'char1', 'roomA');
+        return clone;
+      };
+      h.addExternalBeforeRequest(plugin);
+      const out = await h.runBeforeRequestLiveSet(input);
+      h.removeExternalBeforeRequest(plugin);
+      assert.strictEqual(out, clone);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+      assert.equal(reads, 0);
+      assert.equal(writes.length, 0);
+      occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T363: B01 same-room partial identities or appended dialogue cannot retire the original guard', async () => {
+  for (const partial of ['lostId', 'extraTurn']) {
+    const { h, api, writes } = await runtime096(destination306('char1:roomA'), { inFlightTailYield: true });
+    try {
+      const input = request096('u1');
+      input.at(-1).chatId = 'dialogue363';
+      assert.strictEqual(await h.runBeforeRequestSnapshot(input), input);
+      const other = structuredClone(input);
+      if (partial === 'lostId') delete other.at(-1).chatId;
+      else other.splice(2, 0, { role: 'assistant', content: 'Independent dialogue.' });
+      assert.equal((await h.runBeforeRequestSnapshot(other)).at(-1).memo, 'anchan_assist_tail');
+      const prior = writes.length;
+      assert.ok(prior > 0);
+      h.setActiveRoom(0, 1, 'char1', 'roomA');
+      let reads = 0;
+      api.getCurrentLorebookEntries = async () => { reads++; return []; };
+      const clone = structuredClone(input);
+      const out = await h.runBeforeRequestSnapshot(clone);
+      occurrences096(out, 'DESTINATION_306_CANARY', 0);
+      assert.strictEqual(out, clone);
+      assert.equal(reads, 0);
+      assert.equal(writes.length, prior);
+      occurrences096(await h.runBeforeRequestSnapshot(input), 'DESTINATION_306_CANARY', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+test('T364: B03 reserve a live exact anchor before either route processes the reroll sibling', () => {
+  const a = dyn096('REGION_A_364');
+  const b = dyn096('REGION_B_364');
+  const render = (bodies, state, content) => apply096([
+    sys096('Primary instruction.'), sys096('Stable secondary instruction.'), ...bodies.map(sys096), user096(),
+  ], state, { lorebookAnchor: true }, {
+    lorebookEntries: content ? [{ id: 'region364', key: 'zone', comment: 'Route', content }] : [],
+  });
+  for (const indexed of [false, true]) {
+    for (const count of [1, 200]) {
+      const state = render([a], blocks096([]).nextChatState, indexed ? a : null).nextChatState;
+      assert.deepEqual(state.loreLedger.map((e) => e.text), [a]);
+      assert.ok(state.loreLedger[0].key.startsWith(indexed ? 'lb:id:' : 'dynblk:'));
+      for (let i = 1; i < count; i++) state.loreLedger.push({ key: 'lb:p' + i, anchorId: 'u1', text: 'Pin<' + i + '>' });
+      for (const pair of [[a, b], [b, a]]) {
+        const r = render(pair, state, indexed ? b : a);
+        assert.equal(r.telemetry.status, 'applied');
+        occurrences096(r.messages, a, 1);
+        occurrences096(r.messages, b, 1);
+        const tail = r.messages.filter((m) => m.memo === 'anchan_assist_tail');
+        occurrences096(tail, a, 0);
+        occurrences096(tail, b, 1);
+        assert.equal(r.nextChatState.loreLedger.length, count);
+        assert.deepEqual(r.nextChatState.loreLedger[0], state.loreLedger[0]);
+        assert.deepEqual(r.nextChatState.volatileLoreKeys, []);
+      }
+    }
+  }
+});
+
+const internal365 = (blank) => lines096.map((line, i) => i === 25 ? line + (blank ? '\n' : '   ') : line);
+test('T365: cold CBS internal whitespace survives reload and eviction without tracker drift', () => {
+  for (const evict of [false, true]) {
+    for (const blank of [false, true]) {
+      let ram = new Map();
+      const seed = cbs096(lines096, null, ram);
+      assert.equal(seed.telemetry.alwaysObservedCount, 1);
+      const saved = JSON.parse(JSON.stringify(seed.nextChatState));
+      if (evict) {
+        for (let i = 0; i < 4; i++) cbs096(lines096, null, ram, 'other:room' + i);
+      } else ram = new Map();
+      assert.equal(ram.has('c:world096'), false);
+      const r = cbs096(internal365(blank), saved, ram);
+      assert.equal(r.telemetry.status, 'applied');
+      assert.equal(r.telemetry.systemFreezeStatus, 'frozen_whitespace');
+      assert.equal(r.telemetry.alwaysObservedCount, 1);
+      assert.equal(r.messages[0].content, seed.messages[0].content);
+      assert.equal(core.hasAssistStateChanged(saved, r.nextChatState), false);
+      assert.equal(ram.get('c:world096').get('lb:id:world096').text, lines096.join('\n'));
+      const latest = lines096.map((line, i) => i === 25 ? 'STATUS_LATEST_365' : line);
+      const drift = structuredClone(saved);
+      drift.frozenSystemBlocks[0].text = drift.frozenSystemBlocks[0].text.replace(lines096[25], 'INTERIM_365');
+      const changed = cbs096(latest, drift, new Map());
+      assert.equal(changed.telemetry.systemFreezeStatus, 'baselined');
+      occurrences096(changed.messages, 'STATUS_LATEST_365', 1);
+      occurrences096(changed.messages, 'INTERIM_365', 0);
+      occurrences096(changed.messages, '[Updated System Values', 0);
+    }
+  }
+});
+
+await asyncTest('T366: cold evaluated whitespace restores the serialized prompt without storage writes', async () => {
+  const request = async (states, lines) => {
+    const { h, api, writes } = await runtime096(states, {
+      autoDetectUnknownLtm: false,
+      modules: { lorebookAnchor: true, systemFreeze: true, quantizedWindow: false, tailRelocation: false },
+    });
+    try {
+      const body = lines.join('\n');
+      let evaluations = 0;
+      const parse = api.parseRisuChat;
+      api.parseRisuChat = async (t, o) => {
+        if (o?.processRegex !== false) return parse(t, o);
+        evaluations++;
+        return body;
+      };
+      api.getCurrentLorebookEntries = async () => [lore096];
+      const out = await h.runBeforeRequest([sys096('Base world.\n\n' + body), user096()]);
+      assert.equal(evaluations, 1);
+      return { out, writes };
+    } finally { await h.triggerUnload(); }
+  };
+  const seed = await request({}, lines096);
+  assert.equal(seed.writes.length, 1);
+  const states = JSON.parse(seed.writes[0]).chatStates;
+  assert.equal(states['char1:room1'].alwaysLoreTracker['lb:id:world096'].state, 'observed');
+  for (const blank of [true, false]) {
+    const cold = await request(states, internal365(blank));
+    assert.equal(cold.writes.length, 0);
+    assert.equal(joined096(cold.out), joined096(seed.out));
+  }
+});
+
+test('T367: a persisted CBS baseline reseeds the original span after a cold whitespace-only change', () => {
+  const ram = new Map();
+  const seed = cbs096(lines096, null, ram);
+  const frozen = cbs096(lines096.slice(0, -1), seed.nextChatState, ram).nextChatState;
+  const key = 'lb:id:world096';
+  assert.equal(frozen.alwaysLoreTracker[key].state, 'delta_frozen');
+  assert.equal(frozen.frozenAlwaysLore[key].baselineText, lines096.join('\n'));
+  const coldRam = new Map();
+  const r = cbs096(internal365(true), JSON.parse(JSON.stringify(frozen)), coldRam);
+  assert.equal(r.telemetry.systemFreezeStatus, 'frozen_whitespace');
+  assert.equal(r.messages[0].content, seed.messages[0].content);
+  assert.equal(core.hasAssistStateChanged(frozen, r.nextChatState), false);
+  assert.equal(coldRam.get('c:world096').get(key).text, lines096.join('\n'));
+  occurrences096(r.messages, '[Lorebook Snapshot Delta', 0);
+});
+
+for (const [id, cbs] of [['T368', false], ['T369', true]]) {
+  test(id + ': M2 depth cards prevent false ' + (cbs ? 'CBS' : 'M3') + ' removals before and after relocation', () => {
+    const duty = 'DEPTH_368 Keep the eastern gate locked.';
+    const card = '[Guard rotation]\n' + duty;
+    for (const lorebookAnchor of cbs ? [true] : [false, true]) {
+      for (const tailRelocation of [true, false]) {
+        const ram = new Map();
+        const render = (leading, state) => {
+          const body = [...lines096, ...(leading ? [duty] : [])].join('\n');
+          return apply096([
+            sys096('Base world.\n\n' + body), user096(), sys096(card),
+            { role: 'assistant', memo: 'a1', removable: true, content: 'All is quiet.' }, user096('u2'),
+          ], state, { lorebookAnchor, systemFreeze: true, tailRelocation }, cbs ? {
+            ramAlwaysLoreCache: ram, lorebookEntries: [lore096], evaluatedLoreMap: new Map([['lb:id:world096', body]]),
+          } : {});
+        };
+        const seed = render(true);
+        assert.equal(seed.telemetry.systemFreezeStatus, 'baselined');
+        assert.equal(seed.telemetry.alwaysObservedCount, cbs ? 1 : 0);
+        occurrences096(seed.messages, duty, 2);
+        const changed = render(false, seed.nextChatState);
+        const repeat = render(false, changed.nextChatState);
+        for (const r of [changed, repeat]) {
+          if (tailRelocation) assert.equal(r.telemetry.status, 'applied');
+          occurrences096(r.messages, duty, 1);
+          occurrences096(r.messages, card, 1);
+          occurrences096(r.messages.filter((m) => m.memo === 'anchan_assist_tail'), duty, tailRelocation ? 1 : 0);
+          occurrences096(r.messages, 'Removed (no longer active)', 0);
+          occurrences096(r.messages, '[Updated System Values', 0);
+          occurrences096(r.messages, '[Lorebook Snapshot Delta', 0);
+          assert.equal(r.nextChatState.loreLedger.length, 0);
+        }
+        assert.equal(changed.telemetry.systemFreezeStatus, cbs ? 'baselined' : 'rebaselined_major_change');
+        if (cbs) assert.equal(changed.telemetry.alwaysRebaselinedCount, 1);
+        assert.equal(repeat.telemetry.systemFreezeStatus, 'intact');
+      }
+    }
+  });
+}
+
+test('T370: N05 a known assistant after NewChat survives while a genuine greeting clears history', () => {
+  const anchors = [1, 2, 3].map((i) => ({ key: 'rule' + i, placement: 'pre', label: 'Rule', text: 'RULE_370_' + i }));
+  for (const quantizedWindow of [false, true]) {
+    for (const field of ['memo', 'chatId']) {
+      const render = (msgs, state, phase = 'OLD') => apply096([
+        sys096('World guide. '.repeat(150) + '\nPOLICY_370_' + phase),
+        { ...sys096('[New Chat]'), memo: 'NewChat' }, ...msgs,
+      ], state, { quantizedWindow, systemFreeze: true, tailRelocation: true });
+      const answer = { role: 'assistant', content: 'We should continue.' };
+      const seed = render([user096(), { ...answer, removable: true, memo: 'a1' }, user096('u2'),
+        { ...answer, removable: true, memo: 'a2' }], { staticAnchorLedger: anchors });
+      assert.equal(seed.nextChatState.prevChatCount, 4);
+      assert.equal(seed.nextChatState.prevLastChatId, 'a2');
+      const kept = render([{ ...answer, [field]: 'a2' }], seed.nextChatState);
+      const state = kept.nextChatState;
+      assert.equal(state.prevChatCount, 4);
+      assert.equal(state.prevFirstChatId, 'u1');
+      assert.equal(state.prevLastChatId, 'a2');
+      assert.deepEqual(state.prevChatIds, ['a2']);
+      assert.equal(state.staticAnchorLedger.length, 3);
+      assert.equal(kept.telemetry.systemFreezeStatus, 'intact');
+      assert.deepEqual(state.frozenSystemBlocks, seed.nextChatState.frozenSystemBlocks);
+      for (const rule of anchors) occurrences096(kept.messages, rule.text, 1);
+      for (const greeting of [answer, { ...answer, [field]: 'fresh' }]) {
+        const reset = render([greeting], state, 'NEW');
+        assert.equal(reset.nextChatState.prevChatCount, 0);
+        assert.equal(reset.nextChatState.prevLastChatId, null);
+        assert.equal(reset.nextChatState.staticAnchorLedger.length, 0);
+        for (const rule of anchors) occurrences096(reset.messages, rule.text, 0);
+        occurrences096(reset.messages, 'POLICY_370_OLD', 0);
+        occurrences096(reset.messages, 'POLICY_370_NEW', 1);
+      }
+    }
+  }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);

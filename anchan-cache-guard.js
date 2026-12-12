@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.9.5
+//@version 0.9.6
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.9.5';
+  const PLUGIN_VERSION = '0.9.6';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -9187,6 +9187,26 @@
     };
   }
 
+  function hasAssistStateChanged(prevState, nextState) {
+    if (!prevState) return true;
+    // Compare every persisted field, ignoring timestamp-driven slot ordering.
+    const project = (state, texts) => JSON.stringify(state, (key, value) => {
+      if (key === 'updatedAt' && typeof value === 'number') return undefined;
+      if (typeof value === 'string' && (key === 'text' || key === 'baselineText' || key === 'prevText')) {
+        texts.push(value);
+        return fullHashWithLen(value);
+      }
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        return Object.fromEntries(Object.keys(value).sort().map((k) => [k, value[k]]));
+      }
+      return value;
+    });
+    const prevTexts = [];
+    const nextTexts = [];
+    return project(prevState, prevTexts) !== project(nextState, nextTexts) ||
+      prevTexts.length !== nextTexts.length || prevTexts.some((text, i) => text !== nextTexts[i]);
+  }
+
   function utf8ByteLength(str) {
     const s = String(str ?? '');
     let bytes = 0;
@@ -9211,11 +9231,11 @@
     return bytes;
   }
 
-  function trimAssistStateMapForStorage(chatStatesMapOrObj, maxBytes) {
-    const capBytes = typeof maxBytes === 'number' && maxBytes > 4096 ? maxBytes : MAX_ASSIST_STORAGE_BYTES;
+  function trimAssistStateMapForStorage(chatStatesMapOrObj, maxBytes, activeChatKey) {
+    const capBytes = Number.isFinite(maxBytes) ? Math.max(2, maxBytes) : MAX_ASSIST_STORAGE_BYTES;
     const rawEntries =
       chatStatesMapOrObj instanceof Map
-        ? [...chatStatesMapOrObj.entries()]
+        ? [...chatStatesMapOrObj.entries()].reverse() // Newest LRU entry wins timestamp ties.
         : chatStatesMapOrObj && typeof chatStatesMapOrObj === 'object'
           ? Object.entries(chatStatesMapOrObj)
           : [];
@@ -9232,14 +9252,16 @@
         }
         return [k, cloned];
       })
-      .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+      .sort(([ka, a], [kb, b]) =>
+        Number(kb === activeChatKey) - Number(ka === activeChatKey) || b.updatedAt - a.updatedAt
+      )
       .slice(0, MAX_ASSIST_CHATS);
 
     const measure = () => utf8ByteLength(JSON.stringify(Object.fromEntries(ordered)));
     if (measure() <= capBytes) return Object.fromEntries(ordered);
 
     // Step 0: 다른 방(i >= 1)의 frozenAlwaysLore / ltmFrozenSlots / 초대형 frozenSystemBlocks(> 20 KB) 먼저 정리하고,
-    // 현재 방(index 0)은 초대형 frozenSystemBlocks(> 20 KB)와 suffixTracker.prevText만 정리 (활성 방 ltmFrozenSlots / frozenAlwaysLore는 타 방 축출 전까지 끝까지 보호!)
+    // Drop active snapshots here only if the active room cannot fit even on its own.
     for (let i = ordered.length - 1; i >= 1 && measure() > capBytes; i--) {
       ordered[i][1].frozenAlwaysLore = {};
       if (Array.isArray(ordered[i][1].frozenSystemBlocks) && ordered[i][1].frozenSystemBlocks.length > 0) {
@@ -9253,15 +9275,17 @@
       if (ordered[i][1].sys0SuffixTracker) ordered[i][1].sys0SuffixTracker.prevText = null;
       if (ordered[i][1].preUserSuffixTracker) ordered[i][1].preUserSuffixTracker.prevText = null;
     }
-    if (ordered.length >= 1 && measure() > capBytes && Array.isArray(ordered[0][1].frozenSystemBlocks)) {
+    const activeOverBudget = () => ordered.length > 0 &&
+      utf8ByteLength(JSON.stringify(Object.fromEntries([ordered[0]]))) > capBytes;
+    if (activeOverBudget() && Array.isArray(ordered[0][1].frozenSystemBlocks)) {
       if (utf8ByteLength(JSON.stringify(ordered[0][1].frozenSystemBlocks)) > 20000) {
         ordered[0][1].frozenSystemBlocks = null;
       }
     }
-    if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].sys0SuffixTracker) {
+    if (activeOverBudget() && ordered[0][1].sys0SuffixTracker) {
       ordered[0][1].sys0SuffixTracker.prevText = null;
     }
-    if (ordered.length >= 1 && measure() > capBytes && ordered[0][1].preUserSuffixTracker) {
+    if (activeOverBudget() && ordered[0][1].preUserSuffixTracker) {
       ordered[0][1].preUserSuffixTracker.prevText = null;
     }
     // 1단계: 오래된 방(i >= 1)부터 loreLedger / staticAnchorLedger 축소 (현재 방 index 0 원장 보호 + 앞단 앵커 보존)
@@ -9306,14 +9330,34 @@
           delete st.ltmFrozenSlots[k];
         }
       }
-      while (st.loreLedger.length > 0 && measure() > capBytes) {
-        st.loreLedger.pop();
-      }
-      while (Array.isArray(st.staticAnchorLedger) && st.staticAnchorLedger.length > 0 && measure() > capBytes) {
-        st.staticAnchorLedger.pop();
+      // Keep one front anchor in each ledger while reclaiming the newest entries.
+      while (st.loreLedger.length > 1 && measure() > capBytes) st.loreLedger.pop();
+      while (st.staticAnchorLedger.length > 1 && measure() > capBytes) st.staticAnchorLedger.pop();
+      if (measure() > capBytes) st.frozenSystemBlocks = null;
+
+      // Reconstructible trackers must not crowd out the front of either ledger.
+      const defaults = createEmptyChatAssistState();
+      const compact = [
+        'preSysSlotTracker', 'postChatSystemHashes', 'baselinePreChatHashes', 'alwaysLoreTracker',
+        'sys0SuffixTracker', 'preUserSuffixTracker', 'systemPromotionState',
+        'volatileLoreKeys', 'loreKeyChangeCounts', 'volatileStaticAnchorKeys', 'staticAnchorChangeCounts',
+      ];
+      for (const field of compact) {
+        if (measure() <= capBytes) break;
+        st[field] = defaults[field];
       }
       if (measure() > capBytes) {
-        st.frozenSystemBlocks = null;
+        // Even history IDs may be unbounded in an imported state.
+        const minimal = { ...defaults, updatedAt: st.updatedAt, loreLedger: st.loreLedger, staticAnchorLedger: st.staticAnchorLedger };
+        ordered[0][1] = minimal;
+        const ledgers = [minimal.loreLedger, minimal.staticAnchorLedger].sort(
+          (a, b) => utf8ByteLength(JSON.stringify(b)) - utf8ByteLength(JSON.stringify(a))
+        );
+        for (const ledger of ledgers) {
+          if (measure() <= capBytes) break;
+          ledger.pop();
+        }
+        if (measure() > capBytes) return {};
       }
     }
     return Object.fromEntries(ordered);
@@ -10015,7 +10059,7 @@
     return BARDWIKI_NARRATIVE_KIND_RE.test(s) ? 'narrative' : 'required';
   }
 
-  function splitLtmEntries(text, splittableKind) {
+  function splitLtmEntries(text, splittableKind, residual) {
     const raw = String(text || '').trim();
     if (!raw) return [];
     const kind = splittableKind || 'auto';
@@ -10134,13 +10178,21 @@
     const knownXmlRe =
       /<(Past\s+Events\s+Summary|Past\s+Events\s+Details|Previous\s+Conversation|hypamemory|supamemory|long_term_memory|memory_summary|archive_center|LIBRA_CLASSIC_RECALL|GRADIA_EXTERNAL_EVIDENCE)\b[^>]*>([\s\S]*?)<\/\1>/gi;
     // 순정 RisuAI(memory 카드 미사용)는 HypaV3/V2의 <Past Events Summary>를 <Previous Conversation>으로 이중 래핑함 -> 최대 2단 언랩!
+    // Keep ordered gaps and wrappers, including prose between nested siblings.
+    const recordGap = (gap) => {
+      if (residual && gap.trim()) residual.push(gap.trim());
+    };
     const unwrapKnownXml = (src, depth) => {
       const re = new RegExp(knownXmlRe.source, 'gi');
       const chunks = [];
+      let cursor = 0;
       let xm;
       while ((xm = re.exec(src)) !== null) {
         const innerXml = String(xm[2] || '').trim();
         if (!innerXml) continue;
+        const openEnd = xm.index + xm[0].indexOf('>') + 1;
+        recordGap(src.slice(cursor, openEnd));
+        cursor = openEnd + xm[2].length;
         if (depth < 2) {
           const nested = unwrapKnownXml(innerXml, depth + 1);
           if (nested.length > 0) {
@@ -10150,6 +10202,7 @@
         }
         chunks.push(innerXml);
       }
+      if (cursor) recordGap(src.slice(cursor));
       return chunks;
     };
     const unwrappedXmlChunks = unwrapKnownXml(raw, 0);
@@ -10164,11 +10217,18 @@
     const knownBracketRe =
       /\[(Memory|FLASHBACK\s+EVIDENCE|VECTOR\s+RAG\s+MEMORY|VERBATIM\s+PAST\s+EVIDENCE|HAYAKU\s+PACKET\s+MEMORY|HAYAKU\s+RAW\s+SOURCE\s+(?:ATTACHMENT|TIMELINE))\]([\s\S]*?)\[\/\1\]/gi;
     const bracketExtracted = [];
+    let bracketCursor = 0;
     let bm;
     while ((bm = knownBracketRe.exec(raw)) !== null) {
+      const openEnd = bm.index + bm[0].indexOf(']') + 1;
+      recordGap(raw.slice(bracketCursor, openEnd));
+      bracketCursor = openEnd + bm[2].length;
       bracketExtracted.push(...splitParagraphOrList(bm[2]));
     }
-    if (bracketExtracted.length > 0) return bracketExtracted;
+    if (bracketExtracted.length > 0) {
+      recordGap(raw.slice(bracketCursor));
+      return bracketExtracted;
+    }
 
     let inner = raw;
     const genericOuterXml = raw.match(/^<([^\s<>\/"'=][^<>\/"'=]{1,48})(?:\s[^>\r\n]*)?>([\s\S]*)<\/\1>$/);
@@ -10811,6 +10871,27 @@
     return false;
   }
 
+  function splitLtmWithResidual(text, kind) {
+    const source = text.trim().replace(/\r\n?/g, '\n');
+    const gaps = [];
+    const items = splitLtmEntries(source, kind, gaps);
+    // XML/bracket leaves consume every nonblank paragraph. Other formats
+    // must account for each item in order, without reusing any range.
+    if (!gaps.length && items.length <= MAX_SMART_SPLIT_ITEMS) {
+      let cursor = 0;
+      for (const item of items) {
+        const start = source.indexOf(item, cursor);
+        if (start < 0 || !item) return { items, residual: null };
+        const gap = source.slice(cursor, start).trim();
+        if (gap) gaps.push(gap);
+        cursor = start + item.length;
+      }
+      const suffix = source.slice(cursor).trim();
+      if (suffix) gaps.push(suffix);
+    }
+    return { items, residual: JSON.stringify(gaps) };
+  }
+
   function processLtmBlockForAssist(rawText, meta, state, config, dynamicTailItems, nowMs) {
     const trimmed = String(rawText || '').trim();
     if (!trimmed) {
@@ -10832,9 +10913,10 @@
 
     let useSmartSplit = false;
     let items = [];
+    let residual = null;
     let bwDemotedToTail = false;
     if (allowSmartSplit && !isDirective && (strategy === 'smart_split' || strategy === 'auto')) {
-      items = splitLtmEntries(trimmed, splittableKind);
+      ({ items, residual } = splitLtmWithResidual(trimmed, splittableKind));
       const strippedRawLen = trimmed
         .replace(/<\/?[A-Za-z가-힣_][A-Za-z0-9가-힣 _-]{0,40}(?:\s+[^>\r\n]{0,120})?>/g, '')
         .replace(/\[\/?[A-Za-z가-힣0-9 _:-]{2,64}\]/g, '')
@@ -10843,7 +10925,7 @@
       const itemsCharLen = items.reduce((acc, x) => acc + String(x || '').replace(/\s+/g, '').length, 0);
       const coverageOk = strippedRawLen === 0 || itemsCharLen >= strippedRawLen * 0.72;
       const withinItemCap = items.length <= MAX_SMART_SPLIT_ITEMS;
-      if (coverageOk && withinItemCap) {
+      if (coverageOk && withinItemCap && residual !== null) {
         const estTok = estimateTokens(trimmed);
         if (
           isBardWiki &&
@@ -10963,11 +11045,17 @@
       };
     }
 
-    const baseHashSet = new Set(prevSlot.itemHashes || []);
+    const baseline = splitLtmWithResidual(prevSlot.baselineText, splittableKind);
+    const coverageMatches = baseline.residual === residual &&
+      baseline.items.length === prevSlot.itemHashes.length &&
+      baseline.items.every((item, i) => fullHashWithLen(item) === prevSlot.itemHashes[i]);
+    const remaining = new Map();
+    for (const item of baseline.items) remaining.set(item, (remaining.get(item) || 0) + 1);
     let matchedCount = 0;
     const novelItems = [];
     for (let i = 0; i < items.length; i++) {
-      if (baseHashSet.has(currHashes[i])) {
+      if (remaining.get(items[i]) > 0) {
+        remaining.set(items[i], remaining.get(items[i]) - 1);
         matchedCount++;
       } else {
         novelItems.push(items[i]);
@@ -10980,7 +11068,7 @@
     const turns = Number(prevSlot.turnsSinceBaseline) || 0;
 
     // 겹침률 < 45% 또는 델타가 기준선의 65% 초과 또는 25턴 경과 -> 안전 자동 재기준선!
-    if (overlapRatio < 0.45 || deltaTok > baseTok * 0.65 || turns >= 25) {
+    if (!coverageMatches || overlapRatio < 0.45 || deltaTok > baseTok * 0.65 || turns >= 25) {
       state.ltmFrozenSlots[slotKey] = {
         baselineText: rawText,
         itemHashes: currHashes.slice(0, MAX_SMART_SPLIT_ITEMS),
@@ -11683,6 +11771,8 @@
       const hasMultimodals = Array.isArray(m.multimodals) && m.multimodals.length > 0;
       const contentStr = typeof m.content === 'string' ? m.content : flattenContentValue(m.content).text;
 
+      // A host cut can leave a single explicit dialogue ID without removable or hydrated metadata.
+      const knownId = [memo, m.chatId].find((id) => opts?.previousDialogueIds?.has(id));
       let isChatMsg = false;
       if ((role === 'user' || role === 'assistant') && !isNewChat && !isSupaMemory && !isExample) {
         if (hasExplicitRemovableOrIds) {
@@ -11692,6 +11782,7 @@
         } else if (messages.length >= 3 && idx >= afterLeadingSys) {
           isChatMsg = !isStandaloneLtmMessage(m, customRules);
         }
+        if (knownId) isChatMsg = true;
       }
 
       return {
@@ -11708,7 +11799,7 @@
         isChatMsg,
         isGreeting: false,
         isTrailingPrefill: false,
-        anchorId: '',
+        anchorId: isChatMsg && knownId ? knownId : '',
         region: 'pre',
         removed: false,
       };
@@ -11770,7 +11861,7 @@
       for (let i = newChatIdx + 1; i < items.length; i++) {
         const it = items[i];
         if (it.isChatMsg) {
-          if (!hasExplicitRemovableOrIds && it.role === 'assistant' && i === newChatIdx + 1) {
+          if (!it.anchorId && !hasExplicitRemovableOrIds && it.role === 'assistant' && i === newChatIdx + 1) {
             it.isChatMsg = false;
             it.isGreeting = true;
             greetingIdx = i;
@@ -11841,9 +11932,11 @@
     // 안정 anchorId 부여 (마지막 user에 JevArchive 등 앞/뒤 쌍 태그 LTM이 붙어 있으면 순수 유저 대사 기준으로 해시해 다음 턴 앵커 일치 보장!)
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      if (!it.isChatMsg) continue;
+      if (!it.isChatMsg || it.anchorId) continue;
       if (it.memo && it.memo !== 'NewChat' && it.memo !== 'supaMemory' && it.memo !== 'hypaMemory') {
         it.anchorId = it.memo;
+      } else if (typeof it.msg.chatId === 'string' && it.msg.chatId.trim() && !it.msg.chatId.startsWith('anon:')) {
+        it.anchorId = it.msg.chatId;
       } else {
         let hashSource =
           i === lastChatIdx && it.role === 'user' && typeof it.msg.content === 'string'
@@ -12785,8 +12878,16 @@
     let autoDetectedLtmCount = 0;
     let lastUserLtmRelocatedCount = 0;
 
-    const recordSplitStatus = (res, inPreSys) => {
+    const recordSplitStatus = (res, inPreSys, slotKey) => {
       if (!res) return;
+      if (inPreSys && res.action === 'relocate_to_tail') {
+        // Retire only this span. A sibling may still own a valid pre-system baseline.
+        const key = safeSlice(slotKey, 64);
+        if (state.ltmFrozenSlots?.[key]) {
+          delete state.ltmFrozenSlots[key];
+          ltmRebaselinedInPreSystem = true;
+        }
+      }
       if (res.status === 'split_delta') {
         ltmSplitStatus = 'split_delta';
         ltmSplitCachedCount += res.cachedCount || 0;
@@ -12797,6 +12898,7 @@
         }
         if (inPreSys) ltmRebaselinedInPreSystem = true;
       } else if (res.status === 'baselined') {
+        if (inPreSys && state.frozenSystemBlocks) ltmRebaselinedInPreSystem = true;
         if (!ltmSplitStatus) ltmSplitStatus = 'baselined';
         ltmSplitCachedCount += res.cachedCount || 0;
       } else if (res.status === 'intact') {
@@ -12933,7 +13035,7 @@
             dynamicTailItems,
             nowMs
           );
-          recordSplitStatus(res, it.region === 'pre' && (it.role === 'system' || isQualifyingStaticPreUserItem(struct, i, customRules)));
+          recordSplitStatus(res, it.region === 'pre' && (it.role === 'system' || isQualifyingStaticPreUserItem(struct, i, customRules)), slotKey);
           if (res.action === 'promoted_to_pre') {
             propagateCachePointBackward(struct, it);
             it.removed = true;
@@ -12969,6 +13071,7 @@
           if (it.origIdx === 0) sys0HadExplicitLtm = true;
           let curContent = it.msg.content;
           let mutThisMsg = false;
+          const relocatedKinds = new Set();
           // 형제 LTM 블록의 추가/삭제가 다른 종류의 slotKey를 밀지 않도록 정방향 기준 종류별 순번 선계산!
           const inlineKindCounts = new Map();
           const spanSlotKeys = ltmSpans.map((sp) => {
@@ -13009,8 +13112,9 @@
               dynamicTailItems,
               nowMs
             );
-            recordSplitStatus(res, true);
+            recordSplitStatus(res, true, slotKey);
             if (res.action === 'relocate_to_tail') {
+              relocatedKinds.add(sp.label);
               curContent = removeSpansPreservingSeam(curContent, [{ start: sp.start, end: sp.end }]);
               relocatedCount++;
               mutThisMsg = true;
@@ -13021,6 +13125,26 @@
             }
           }
           if (mutThisMsg) {
+            // Storage may have evicted the slot but retained M3. Account for surviving
+            // siblings before attributing a missing frozen span to a relocation.
+            if (relocatedKinds.size && !ltmRebaselinedInPreSystem && state.frozenSystemBlocks) {
+              const frozen = state.frozenSystemBlocks.find((b) => b.origIdx === it.origIdx);
+              if (frozen && frozen.text !== curContent) {
+                const remaining = new Map();
+                for (const sp of extractInlineLtmSpans(curContent, { customRules })) {
+                  remaining.set(sp.label, (remaining.get(sp.label) || 0) + 1);
+                }
+                for (const sp of extractInlineLtmSpans(frozen.text, { customRules })) {
+                  if (!relocatedKinds.has(sp.label)) continue;
+                  const count = remaining.get(sp.label) || 0;
+                  if (!count) {
+                    ltmRebaselinedInPreSystem = true;
+                    break;
+                  }
+                  remaining.set(sp.label, count - 1);
+                }
+              }
+            }
             it.msg.content = curContent;
             it.contentStr = curContent;
             stabilizedPreOrigIndices.add(it.origIdx);
@@ -13827,13 +13951,27 @@
   }
 
   const observedAlwaysLoreRamCache = new Map();
+  let stateLocalLoreSeeds = new WeakMap();
 
   function clearObservedAlwaysLoreRamCache() {
     observedAlwaysLoreRamCache.clear();
+    stateLocalLoreSeeds = new WeakMap();
   }
 
-  function getRamAlwaysLoreMap(cacheRoot, chatKey) {
-    const root = cacheRoot instanceof Map ? cacheRoot : observedAlwaysLoreRamCache;
+  function isRamIdentityPart(part) {
+    return typeof part === 'string' && part.length > 0 && part === part.trim() &&
+      !/^(?:default|unknown|null|undefined|-\d+)$/i.test(part);
+  }
+
+  function isTrustedRamChatKey(chatKey) {
+    if (typeof chatKey !== 'string' || !chatKey || chatKey !== chatKey.trim() || chatKey === 'default') return false;
+    const parts = chatKey.split(':');
+    return parts.length === 2 &&
+      parts.every(isRamIdentityPart) &&
+      !parts.every((part) => /^[+-]?\d+$/.test(part));
+  }
+
+  function getRamAlwaysLoreMap(root, chatKey) {
     const ck = String(chatKey || 'default');
     let m = root.get(ck);
     if (!m) return null;
@@ -13843,8 +13981,7 @@
     return m;
   }
 
-  function setRamAlwaysLoreEntry(cacheRoot, chatKey, loreKey, text, hash, nowMs) {
-    const root = cacheRoot instanceof Map ? cacheRoot : observedAlwaysLoreRamCache;
+  function setRamAlwaysLoreEntry(root, chatKey, loreKey, text, hash, nowMs) {
     const ck = String(chatKey || 'default');
     const normText = String(text || '');
     const entryBytes = utf8ByteLength(normText);
@@ -13876,8 +14013,7 @@
     return true;
   }
 
-  function deleteRamAlwaysLoreEntry(cacheRoot, chatKey, loreKey) {
-    const root = cacheRoot instanceof Map ? cacheRoot : observedAlwaysLoreRamCache;
+  function deleteRamAlwaysLoreEntry(root, chatKey, loreKey) {
     const ck = String(chatKey || 'default');
     const chatMap = root.get(ck);
     if (chatMap) {
@@ -13918,8 +14054,28 @@
     return lines;
   }
 
+  function addRetainedContextLines(lines, struct, dynamicTailItems) {
+    const add = (text) => {
+      if (typeof text === 'string') for (const line of semanticSystemLines(text)) lines.add(line);
+    };
+    for (const item of dynamicTailItems) {
+      if (!item.kind?.endsWith('_delta')) add(item.text);
+    }
+    for (const it of struct.items) {
+      if (!it.removed && it.role === 'system' && it.region !== 'pre') add(it.contentStr);
+    }
+  }
+
   function applyAlwaysDynamicLoreEngine(struct, state, lorebookEntries, dynamicTailItems, opts) {
+    // M1 has already stripped promoted blocks. Their live lines still belong to the prompt.
+    const activeLoreLines = new Set();
+    const addActiveLines = (text) => {
+      for (const line of semanticSystemLines(text)) activeLoreLines.add(line);
+    };
+    for (const entry of state.loreLedger) addActiveLines(entry.text);
+    addRetainedContextLines(activeLoreLines, struct, dynamicTailItems);
     const emptyRes = {
+      activeLoreLines,
       observedCount: 0,
       strippedCount: 0,
       deltaFrozenCount: 0,
@@ -13938,7 +14094,18 @@
     const chatKey = opts?.chatKey || 'default';
     const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     const evaluatedMap = opts?.evaluatedMap instanceof Map ? opts.evaluatedMap : null;
-    const ramCacheRoot = opts?.ramAlwaysLoreCache instanceof Map ? opts.ramAlwaysLoreCache : observedAlwaysLoreRamCache;
+    let ramCacheRoot;
+    if (isTrustedRamChatKey(chatKey)) {
+      ramCacheRoot = opts?.ramAlwaysLoreCache instanceof Map ? opts.ramAlwaysLoreCache : observedAlwaysLoreRamCache;
+    } else {
+      ramCacheRoot = new Map();
+      // Legacy opaque labels can follow the exact returned state, never a shared room cache.
+      if (isRamIdentityPart(chatKey) && !/[:\s]/.test(chatKey) && !/^[+-]?\d+$/.test(chatKey)) {
+        const previous = stateLocalLoreSeeds.get(opts?.previousState);
+        if (previous?.has(chatKey)) ramCacheRoot.set(chatKey, new Map(previous.get(chatKey)));
+        stateLocalLoreSeeds.set(state, ramCacheRoot);
+      }
+    }
     const prevObservedTurnId = opts?.prevObservedTurnId ?? state.lastObservedTurnId;
     const currentTurnId = survivingChats[survivingChats.length - 1].anchorId;
     const isNewDistinctTurn = Boolean(currentTurnId && prevObservedTurnId && currentTurnId !== prevObservedTurnId);
@@ -14010,9 +14177,7 @@
         const prevTr = state.alwaysLoreTracker[key];
         const hadFrozen = Boolean(state.frozenAlwaysLore[key]);
         if (prevTr || hadFrozen) {
-          if (prevTr?.state === 'delta_frozen' || prevTr?.state === 'tail_stripped' || hadFrozen) {
-            m1StructuralAlwaysChanged = true;
-          }
+          m1StructuralAlwaysChanged = true;
           delete state.frozenAlwaysLore[key];
           delete state.alwaysLoreTracker[key];
           deleteRamAlwaysLoreEntry(ramCacheRoot, chatKey, key);
@@ -14059,11 +14224,7 @@
       for (const key of Object.keys(state.alwaysLoreTracker)) {
         if (activeKeysThisTurn.has(key)) continue;
         if (!seenKeys.has(key)) continue;
-        const prevTr = state.alwaysLoreTracker[key];
-        const hadFrozen = Boolean(state.frozenAlwaysLore[key]);
-        if (prevTr?.state === 'delta_frozen' || prevTr?.state === 'tail_stripped' || hadFrozen) {
-          m1StructuralAlwaysChanged = true;
-        }
+        m1StructuralAlwaysChanged = true;
         delete state.frozenAlwaysLore[key];
         delete state.alwaysLoreTracker[key];
         deleteRamAlwaysLoreEntry(ramCacheRoot, chatKey, key);
@@ -14083,6 +14244,8 @@
     const existingTailMsg = formatDynamicTailMessage(dynamicTailItems);
     let projectedTailEstTokens = postNonSysEstTokens + (existingTailMsg ? estimateTokens(existingTailMsg.content) : 0);
 
+    for (const match of matchedItems) addActiveLines(match.currText);
+    const cbsManagedOrigIndices = new Set();
     const opsByItem = new Map();
     const pushOp = (item, op) => {
       if (!opsByItem.has(item)) opsByItem.set(item, []);
@@ -14108,14 +14271,39 @@
       return otherCount < MAX_FROZEN_ALWAYS_SLOTS && otherBytes + bLen <= MAX_FROZEN_ALWAYS_TOTAL_BYTES;
     };
 
+    // Include ordinary prose outside the matched spans, even when CBS shares a
+    // line with the surrounding prompt. Build once, only if a delta is considered.
+    let retainedLines = null;
+    const computeCbsDelta = (baseline, current) => {
+      if (!retainedLines) {
+        retainedLines = new Set(activeLoreLines);
+        for (const [idx, it] of struct.items.entries()) {
+          if (it.removed || it.region !== 'pre' || typeof it.msg.content !== 'string' ||
+              (it.role !== 'system' && !isQualifyingStaticPreUserItem(struct, idx, customRules))) continue;
+          const text = itemNormMap.get(it) ?? it.msg.content;
+          let start = 0;
+          const spans = occupiedByItem.get(it) || [];
+          for (const span of spans.sort((a, b) => a.start - b.start)) {
+            for (const line of semanticSystemLines(text.slice(start, span.start))) retainedLines.add(line);
+            start = span.end;
+          }
+          for (const line of semanticSystemLines(text.slice(start))) retainedLines.add(line);
+        }
+      }
+      return computeSystemDelta(baseline, current, { maxLineLen: 600, retainedLines });
+    };
+
+    let coldWhitespaceRestored = false;
     for (const m of matchedItems) {
       const { key, label, item, start, end, currText, currHash, currEstTokens } = m;
+      cbsManagedOrigIndices.add(item.origIdx);
       const tr = state.alwaysLoreTracker[key] || null;
       const ramMap = getRamAlwaysLoreMap(ramCacheRoot, chatKey);
       const ramSeed = ramMap ? ramMap.get(key) : null;
 
       if (!tr) {
         // Turn 1: OBSERVED — system[0] 무변조, 소형 메타만 저장, 원문은 RAM LRU 시드
+        if (state.frozenSystemBlocks) m1StructuralAlwaysChanged = true;
         state.alwaysLoreTracker[key] = {
           state: 'observed',
           baselineHash: currHash,
@@ -14130,10 +14318,37 @@
         continue;
       }
 
+      if (currHash !== tr.baselineHash && ramSeed?.hash !== tr.baselineHash && tr.state !== 'tail_stripped') {
+        const persisted = state.frozenAlwaysLore[key]?.baselineText;
+        if (persisted && equivalentSystemLines(persisted, currText)) {
+          pushOp(item, { start, end, mode: 'replace', replacement: persisted });
+          setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, persisted, fullHashWithLen(persisted), nowMs);
+          coldWhitespaceRestored = true;
+          blankRestoredCount++;
+          if (tr.state === 'observed') observedCount++;
+          else deltaFrozenCount++;
+          continue;
+        }
+        // Observed trackers store only a hash. Recover the actual span from M3 so
+        // neither the tracker nor the next warm delta adopts the whitespace edit.
+        const block = state.frozenSystemBlocks?.find((b) => b.origIdx === item.origIdx);
+        if (tr.state === 'observed' && block?.text) {
+          const prior = findLineSequenceSpanInText(block.text.replace(/\r\n?/g, '\n'), semanticSystemLines(currText), []);
+          const verifiedSpan = prior && fullHashWithLen(prior.text) === tr.baselineHash;
+          if (verifiedSpan) setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, prior.text, tr.baselineHash, nowMs);
+          // For inline spans without verified boundaries, leave restoration to M3.
+          if (verifiedSpan || equivalentSystemLines(block.text, itemNormMap.get(item))) {
+            observedCount++;
+            continue;
+          }
+        }
+      }
+
       if (tr.state === 'observed') {
         if (currHash === tr.baselineHash) {
           // 정적 상시 로어북(변화 없음): 무변조 유지, RAM 시드 미존재 시 보강 (64KB 초과 시 무한 재시드 방지)
           if ((!ramSeed || ramSeed.hash !== currHash) && utf8ByteLength(currText) <= MAX_RAM_ALWAYS_LORE_CHAT_BYTES) {
+            // The managed index above lets M3 distinguish semantic drift from whitespace on a cold seed.
             setRamAlwaysLoreEntry(ramCacheRoot, chatKey, key, currText, currHash, nowMs);
           }
           tr.lastHash = currHash;
@@ -14170,10 +14385,11 @@
 
         // 초대형(> 600 tok) 또는 꼬리 예산(1,400 tok) 초과 -> DELTA_FROZEN (기본 ON)
         if (ramSeed && ramSeed.hash === tr.baselineHash && canStoreFrozenAlways(key, ramSeed.text)) {
-          const delta = computeSystemDelta(ramSeed.text, currText, { maxLineLen: 600 });
+          const delta = computeCbsDelta(ramSeed.text, currText);
           const deltaLines = formatLoreDeltaLines(label, delta.changes);
           const deltaEstTokens = deltaLines.length > 0 ? estimateTokens(deltaLines.join('\n')) : 0;
           const isMajorReorg =
+            delta.suppressedSemanticChange ||
             delta.diffPct > ALWAYS_DELTA_MAX_DIFF_PCT ||
             deltaEstTokens > ALWAYS_DELTA_MAX_TOKENS ||
             delta.changes.length > ALWAYS_DELTA_MAX_CHANGES ||
@@ -14182,6 +14398,7 @@
 
           if (isMajorReorg) {
             // 단발 전면 개편(> 25%) 또는 누적 꼬리 예산(1,400 tok) 초과 -> 1회 리베이스라인으로 안전 종료
+            m1StructuralAlwaysChanged = true;
             tr.baselineHash = currHash;
             tr.lastHash = currHash;
             tr.turnsSinceBaseline = 0;
@@ -14229,6 +14446,8 @@
         }
 
         // RAM 시드 없음(새로고침 직후) 또는 16KB/24KB/64KB 한도 초과 -> 안전 리시드
+        // A cold seed is reconciled against the managed M3 block below.
+        if (ramSeed?.hash === tr.baselineHash) m1StructuralAlwaysChanged = true;
         tr.baselineHash = currHash;
         tr.lastHash = currHash;
         tr.turnsSinceBaseline = 0;
@@ -14309,10 +14528,11 @@
           continue;
         }
 
-        const delta = computeSystemDelta(frozen.baselineText, currText, { maxLineLen: 600 });
+        const delta = computeCbsDelta(frozen.baselineText, currText);
         const deltaLines = formatLoreDeltaLines(label, delta.changes);
         const deltaEstTokens = deltaLines.length > 0 ? estimateTokens(deltaLines.join('\n')) : 0;
         const driftExceeded =
+          delta.suppressedSemanticChange ||
           delta.diffPct > ALWAYS_DELTA_MAX_DIFF_PCT ||
           deltaEstTokens > ALWAYS_DELTA_MAX_TOKENS ||
           delta.changes.length > ALWAYS_DELTA_MAX_CHANGES ||
@@ -14389,6 +14609,7 @@
     const trackerEntries = Object.entries(state.alwaysLoreTracker);
     if (trackerEntries.length > MAX_ALWAYS_TRACKER_SLOTS) {
       trackerEntries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      m1StructuralAlwaysChanged = true;
       state.alwaysLoreTracker = Object.fromEntries(trackerEntries.slice(0, MAX_ALWAYS_TRACKER_SLOTS));
     }
 
@@ -14397,9 +14618,12 @@
       strippedCount,
       deltaFrozenCount,
       blankRestoredCount,
+      coldWhitespaceRestored,
       rebaselinedCount,
       clearedCount,
       m1StructuralAlwaysChanged,
+      activeLoreLines,
+      cbsManagedOrigIndices,
       stabilizedOrigIndices,
     };
   }
@@ -14526,28 +14750,18 @@
         baseCounts.set(h, (baseCounts.get(h) || 0) + 1);
       }
     }
-    // 이전 턴에 이미 동적 선두 블록(dynblk:)으로 승격되어 앵커링된 해시는 정적 블록 변조와 동시에 남아 있어도 선제 제거해 이중 중복·M3 붕괴 방지
-    const knownDynBlkByHash = new Map();
+    // Metadata can change the route (dynblk vs lb:id) without changing the anchored body.
+    const survivingLedgerByExactBody = new Map();
     for (const entry of state.loreLedger) {
-      if (entry && typeof entry.key === 'string' && entry.key.startsWith('dynblk:') && entry.hash) {
-        knownDynBlkByHash.set(entry.hash, entry);
-      }
+      if (typeof entry.text === 'string') survivingLedgerByExactBody.set(entry.text, entry);
     }
     const secondaryPre = [];
     const currSecHashes = [];
-    const reservedBaseCounts = new Map(baseCounts);
     for (const it of allSecondaryPre) {
       const body = it.contentStr.trim();
       const h = fullHashWithLen(body);
-      const remBase = reservedBaseCounts.get(h) || 0;
-      if (remBase > 0) {
-        reservedBaseCounts.set(h, remBase - 1);
-        secondaryPre.push(it);
-        currSecHashes.push(h);
-        continue;
-      }
-      if (hasBaseline && knownDynBlkByHash.has(h)) {
-        const known = knownDynBlkByHash.get(h);
+      const known = survivingLedgerByExactBody.get(body);
+      if (known) {
         extracted.push({ key: known.key, label: known.label, text: body });
         propagateCachePointBackward(struct, it);
         it.removed = true;
@@ -14627,14 +14841,28 @@
       latestByKey.set(entry.key, entry);
     }
 
+    // Reserve by body before a metadata change can redirect a sibling onto the old key.
+    const requestedHashes = new Map(extracted.map((ex) => [ex.text, fullHashWithLen(ex.text)]));
+    const reservedLedgerEntries = new Set(state.loreLedger.filter((entry) =>
+      requestedHashes.has(entry.text) && requestedHashes.get(entry.text) === entry.hash));
+    const reservedKeys = new Set([...reservedLedgerEntries].map((entry) => entry.key));
+    // A shared header and first 64 characters are only a routing hint.
+    const dynamicBodies = new Map();
+    for (const ex of extracted) {
+      if (!ex.key.startsWith('dynblk:')) continue;
+      if (!dynamicBodies.has(ex.key)) dynamicBodies.set(ex.key, new Set());
+      dynamicBodies.get(ex.key).add(ex.text);
+    }
+
     let promotedCount = 0;
     let volatileTailCount = 0;
     const seenThisTurn = new Set();
-    const routeVolatileToTail = (ex) => {
-      if (state.loreLedger.some((e) => e.key === ex.key)) {
-        state.loreLedger = state.loreLedger.filter((e) => e.key !== ex.key);
+    const routeVolatileToTail = (ex, preserveLedger = false) => {
+      if (!preserveLedger) {
+        state.loreLedger = state.loreLedger.filter((e) => e.key !== ex.key || reservedLedgerEntries.has(e));
+        latestByKey.delete(ex.key);
+        if (state.loreLedger.some((e) => e.key === ex.key && e.text === ex.text)) return;
       }
-      latestByKey.delete(ex.key);
       if (Array.isArray(dynamicTailItems)) {
         dynamicTailItems.push({
           kind: 'depth',
@@ -14647,39 +14875,57 @@
     };
 
     for (const ex of extracted) {
-      const hash = fullHashWithLen(ex.text);
-      const dedupSig = `${ex.key}|${hash}`;
+      const bodies = dynamicBodies.get(ex.key);
+      const hash = requestedHashes.get(ex.text);
+      const dedupSig = bodies ? `${ex.key}|${hash}|${ex.text}` : `${ex.key}|${hash}`;
       if (seenThisTurn.has(dedupSig)) continue;
       seenThisTurn.add(dedupSig);
 
+      const anchored = survivingLedgerByExactBody.get(ex.text);
+      if (anchored && anchored.key !== ex.key && anchored.text === ex.text &&
+          anchored.hash === hash && state.loreLedger.includes(anchored)) continue;
+      const prev = latestByKey.get(ex.key);
+      const reroll = prev && prev.anchorId === currentAnchorId && prev.position === currentAnchorPos;
+      const exact = state.loreLedger.find((e) => e.key === ex.key && e.hash === hash && e.text === ex.text);
+      // A committed forward A -> B -> A still qualifies as volatile. At capacity
+      // no forward change can commit, so a surviving body must never overflow.
+      const forwardChange = !reroll && bodies?.size === 1 && prev !== exact &&
+        state.loreLedger.length < MAX_LORE_ANCHORS && Number(changeCounts[ex.key]) >= 1;
+      if (exact && !forwardChange) {
+        // A reroll can return to an older anchor. Retire only superseded turn-local copies.
+        if (reroll && (exact.anchorId !== currentAnchorId || exact.position !== currentAnchorPos)) {
+          const before = state.loreLedger.length;
+          state.loreLedger = state.loreLedger.filter((e) =>
+            e.key !== ex.key || e.anchorId !== currentAnchorId || e.position !== currentAnchorPos ||
+            reservedLedgerEntries.has(e)
+          );
+          const retired = before - state.loreLedger.length;
+          if (retired) {
+            const remaining = (Number(changeCounts[ex.key]) || 0) - retired;
+            if (remaining > 0) changeCounts[ex.key] = remaining;
+            else delete changeCounts[ex.key];
+            latestByKey.set(ex.key, exact);
+          }
+        }
+        continue;
+      }
+      if (bodies?.size > 1 || (!exact && reservedKeys.has(ex.key))) {
+        routeVolatileToTail(ex, true);
+        continue;
+      }
       if (volatileSet.has(ex.key)) {
         routeVolatileToTail(ex);
         continue;
       }
 
-      const prev = latestByKey.get(ex.key);
-      if (prev && prev.hash === hash) {
-        // 이미 생존 턴 앵커에 동일 내용 고정됨 -> 중복 삽입 없음!
-        continue;
-      }
-      if (prev && prev.anchorId === currentAnchorId && prev.position === currentAnchorPos) {
+      if (reroll) {
         // 같은 턴 리롤/편집 중 로어북 본문만 미세 변경 -> 현재 턴 앵커 제자리 갱신
+        survivingLedgerByExactBody.set(ex.text, prev);
         prev.text = ex.text;
         prev.hash = hash;
         prev.label = ex.label;
         promotedCount++;
         continue;
-      }
-      if (prev) {
-        // 서로 다른 턴 앵커에서 2회 이상 변동 -> 매 턴 바뀌는 상태형/시간형 로어북으로 분류해 무한 누적 차단!
-        const nextCount = (Number(changeCounts[ex.key]) || 0) + 1;
-        changeCounts[ex.key] = Math.min(99, nextCount);
-        if (nextCount >= 2) {
-          volatileSet.add(ex.key);
-          state.volatileLoreKeys = [...volatileSet].slice(-MAX_VOLATILE_LORE_KEYS);
-          routeVolatileToTail(ex);
-          continue;
-        }
       }
       if (state.loreLedger.length >= MAX_LORE_ANCHORS) {
         // 상한 도달 시 앞단 캐시 앵커는 절대 축출하지 않고 초과 항목만 동적 꼬리로 우회 (무한 회전초밥 차단)
@@ -14694,6 +14940,14 @@
         volatileTailCount++;
         continue;
       }
+      // Overflow and ambiguous candidates do not commit a forward change.
+      const nextCount = prev ? (Number(changeCounts[ex.key]) || 0) + 1 : 0;
+      if (nextCount >= 2) {
+        volatileSet.add(ex.key);
+        state.volatileLoreKeys = [...volatileSet].slice(-MAX_VOLATILE_LORE_KEYS);
+        routeVolatileToTail(ex);
+        continue;
+      }
       const newEntry = {
         anchorId: currentAnchorId,
         position: currentAnchorPos,
@@ -14704,6 +14958,8 @@
         updatedFrom: prev ? prev.hash : null,
       };
       state.loreLedger.push(newEntry);
+      survivingLedgerByExactBody.set(ex.text, newEntry);
+      if (prev) changeCounts[ex.key] = nextCount;
       latestByKey.set(ex.key, newEntry);
       promotedCount++;
     }
@@ -14865,6 +15121,16 @@
     return revOps;
   }
 
+  function semanticSystemLines(text) {
+    return text.split(/\r\n?|\n/).map((line) => line.trim()).filter(Boolean);
+  }
+
+  function equivalentSystemLines(left, right) {
+    const before = semanticSystemLines(left);
+    const after = semanticSystemLines(right);
+    return before.length === after.length && before.every((line, i) => line === after[i]);
+  }
+
   function computeSystemDelta(frozenText, currText, opts) {
     const maxLineLen =
       Number.isFinite(Number(opts?.maxLineLen)) && Number(opts.maxLineLen) >= 80
@@ -14876,8 +15142,10 @@
       return { identical: true, changedChars: 0, totalChars: Math.max(1, fStr.length), diffPct: 0, changes: [] };
     }
 
-    const fLines = fStr.split('\n');
-    const cLines = cStr.split('\n');
+    // Align full semantic lines before diffing. Blank-line movement cannot cancel real edits.
+    const fLines = semanticSystemLines(fStr);
+    const cLines = semanticSystemLines(cStr);
+    const retainedLines = opts?.retainedLines || new Set(cLines);
     let head = 0;
     const minLines = Math.min(fLines.length, cLines.length);
     while (head < minLines && fLines[head] === cLines[head]) head++;
@@ -14894,6 +15162,10 @@
     const fMid = fLines.slice(head, fLines.length - tail);
     const cMid = cLines.slice(head, cLines.length - tail);
     const totalChars = Math.max(1, fStr.length, cStr.length);
+    if (!fMid.length && !cMid.length) {
+      return { identical: false, changedChars: 0, totalChars, diffPct: 0, changes: [], truncated: false };
+    }
+    let suppressedSemanticChange = false;
     const changes = [];
     let changedChars = 0;
     let anyLineTruncated = false;
@@ -14906,17 +15178,22 @@
       if (!oldTrim) {
         if (newTrim.length > maxLineLen) anyLineTruncated = true;
         changedChars += String(newLine ?? '').length;
-        changes.push({ type: 'add', oldText: '', newText: safeSlice(newTrim, maxLineLen), rawLen: String(newLine ?? '').length });
+        changes.push({ type: 'add', oldText: '', newText: newTrim, rawLen: newTrim.length });
         return;
       }
+      // Test the full source line before producing abbreviated display text.
+      if (retainedLines.has(oldTrim)) suppressedSemanticChange = true;
       if (!newTrim) {
         if (oldTrim.length > maxLineLen) anyLineTruncated = true;
         changedChars += String(oldLine ?? '').length;
-        changes.push({ type: 'remove', oldText: safeSlice(oldTrim, maxLineLen), newText: '', rawLen: String(oldLine ?? '').length });
+        changes.push({ type: 'remove', oldText: oldTrim, newText: '', rawLen: oldTrim.length });
         return;
       }
       const sc = computeInlineSpanChange(oldLine, newLine, maxLineLen);
-      if (sc.oldText === sc.newText) return;
+      if (sc.oldText === sc.newText) {
+        suppressedSemanticChange = true;
+        return;
+      }
       changedChars += sc.diffChars;
       changes.push({ type: 'replace', oldText: sc.oldText, newText: sc.newText, rawLen: sc.diffChars });
     };
@@ -14957,19 +15234,12 @@
       const pendingDel = [];
       const pendingAdd = [];
       const flushPending = () => {
-        // 공백/빈 줄은 페어링 전에 제거해 빈 줄과 실질 줄의 오페어링 및 유령 Old==New 패치 차단
-        const cleanDel = pendingDel.filter((l) => String(l ?? '').trim().length > 0);
-        const cleanAdd = pendingAdd.filter((l) => String(l ?? '').trim().length > 0);
-        const pairCount = Math.min(cleanDel.length, cleanAdd.length);
+        const pairCount = Math.min(pendingDel.length, pendingAdd.length);
         for (let p = 0; p < pairCount; p++) {
-          emitLinePairOrSingle(cleanDel[p], cleanAdd[p]);
+          emitLinePairOrSingle(pendingDel[p], pendingAdd[p]);
         }
-        for (let p = pairCount; p < cleanDel.length; p++) {
-          emitLinePairOrSingle(cleanDel[p], '');
-        }
-        for (let p = pairCount; p < cleanAdd.length; p++) {
-          emitLinePairOrSingle('', cleanAdd[p]);
-        }
+        for (let p = pairCount; p < pendingDel.length; p++) emitLinePairOrSingle(pendingDel[p], '');
+        for (let p = pairCount; p < pendingAdd.length; p++) emitLinePairOrSingle('', pendingAdd[p]);
         pendingDel.length = 0;
         pendingAdd.length = 0;
       };
@@ -15009,17 +15279,18 @@
           }
         }
       }
-      const currTrimmedLineSet = new Set(cLines.map((l) => String(l ?? '').trim()).filter(Boolean));
       finalChanges = [];
       let adjustedChangedChars = 0;
       for (let idx = 0; idx < changes.length; idx++) {
         if (cancelled.has(idx)) continue;
         const ch = changes[idx];
-        if (ch.type === 'remove' && ch.oldText && currTrimmedLineSet.has(ch.oldText)) {
-          continue;
-        }
+        if (ch.type === 'remove' && retainedLines.has(ch.oldText)) continue;
         adjustedChangedChars += ch.rawLen || 0;
-        finalChanges.push({ type: ch.type, oldText: ch.oldText, newText: ch.newText });
+        finalChanges.push({
+          type: ch.type,
+          oldText: ch.type === 'remove' ? safeSlice(ch.oldText, maxLineLen) : ch.oldText,
+          newText: ch.type === 'add' ? safeSlice(ch.newText, maxLineLen) : ch.newText,
+        });
       }
       changedChars = adjustedChangedChars;
     }
@@ -15032,11 +15303,12 @@
       totalChars,
       diffPct: Number(diffPct.toFixed(2)),
       changes: finalChanges.slice(0, 24),
+      suppressedSemanticChange: suppressedSemanticChange || !finalChanges.length,
       truncated,
     };
   }
 
-  function applySystemLeadingFreeze(struct, state, config, dynamicTailItems) {
+  function applySystemLeadingFreeze(struct, state, config, dynamicTailItems, cbs) {
     // 문자열 content이며 멀티모달·AC2 PDF 전송 마커가 아닌 선두 system + 자격 있는 대형 정적 pre user 블록만 안전하게 동결
     const customRules = Array.isArray(config?.customLtmRules) ? config.customLtmRules : [];
     const leadingSys = struct.items.filter(
@@ -15080,23 +15352,41 @@
     let totalChars = 0;
     let totalChangedChars = 0;
     const allChanges = [];
-    let anyDiff = false;
+    let anyDiff = Boolean(cbs?.coldWhitespaceRestored);
     let anyTruncated = false;
     let onlyLineEndingDiff = false;
+    // System patches apply to the entire leading prompt, including unchanged siblings.
+    let retainedLines = null;
 
     for (let k = 0; k < currSnap.length; k++) {
       const frozen = state.frozenSystemBlocks[k];
       const curr = currSnap[k];
       totalChars += Math.max(frozen.text.length, curr.text.length);
       if (frozen.text === curr.text) continue;
-      const delta = computeSystemDelta(frozen.text, curr.text);
+      // CBS owns semantic edits. M3 can still restore its byte-identical whitespace.
+      if (cbs?.cbsManagedOrigIndices?.has(curr.origIdx)) {
+        if (!equivalentSystemLines(frozen.text, curr.text)) {
+          state.frozenSystemBlocks = currSnap;
+          return { status: 'baselined', frozenDiffChars: 0, frozenDiffPct: 0 };
+        }
+        anyDiff = true;
+        continue;
+      }
+      if (!retainedLines) {
+        retainedLines = new Set(cbs?.activeLoreLines);
+        addRetainedContextLines(retainedLines, struct, dynamicTailItems);
+        for (const block of currSnap) {
+          for (const line of semanticSystemLines(block.text)) retainedLines.add(line);
+        }
+      }
+      const delta = computeSystemDelta(frozen.text, curr.text, { retainedLines });
       if (delta.identical) {
         onlyLineEndingDiff = true;
         continue;
       }
       anyDiff = true;
       totalChangedChars += delta.changedChars;
-      if (delta.truncated || allChanges.length + delta.changes.length > 24) {
+      if (delta.suppressedSemanticChange || delta.truncated || allChanges.length + delta.changes.length > 24) {
         anyTruncated = true;
       }
       for (const ch of delta.changes) {
@@ -16670,9 +16960,15 @@
       let hadPostSystemBaselineBeforeTurn = Boolean(nextState.postSystemBaselined);
       let prevObservedTurnId = nextState.lastObservedTurnId;
       const prevFirstChatIdBeforeWin = nextState.prevFirstChatId;
+      const prevLastChatIdBeforeWin = nextState.prevLastChatId;
       const prevChatCountBeforeWin = nextState.prevChatCount || 0;
       const prevChatIdsBeforeWin = Array.isArray(nextState.prevChatIds) ? [...nextState.prevChatIds] : [];
-      const struct = analyzePromptStructure(messages, ctx?.chatObj, { customRules: config.customLtmRules });
+      const previousDialogueIds = new Set([...prevChatIdsBeforeWin, prevLastChatIdBeforeWin].filter(
+        (id) => typeof id === 'string' && id.trim() && !id.startsWith('anon:')
+      ));
+      const struct = analyzePromptStructure(messages, ctx?.chatObj, {
+        customRules: config.customLtmRules, previousDialogueIds,
+      });
       const dynamicTailItems = [];
       const appliedModules = [];
       const charName = ctx?.charName || '';
@@ -16713,15 +17009,25 @@
           ? struct.chatIdToIndex.get(soleSurvivingChat.anchorId)
           : undefined;
       const isHostOrLtmFrontCut =
+        Boolean(soleSurvivingChat) &&
         struct.chatIdSet instanceof Set &&
         struct.chatIdSet.size > 0 &&
         (struct.chatIdSet.has(prevFirstChatIdBeforeWin) || (typeof soleSurvivingIdx === 'number' && soleSurvivingIdx > 0));
-      const looksFullReset =
-        survivingChatsAfterWin.length <= 1 &&
-        prevChatCountBeforeWin >= 4 &&
-        Boolean(prevFirstChatIdBeforeWin) &&
-        !survivingChatIdSet.has(prevFirstChatIdBeforeWin) &&
-        !isHostOrLtmFrontCut;
+      const missingFront = prevChatCountBeforeWin >= 4 && Boolean(prevFirstChatIdBeforeWin) &&
+        !survivingChatIdSet.has(prevFirstChatIdBeforeWin);
+      const knownSurvivor = missingFront && (survivingChatsAfterWin.some(({ anchorId }) => previousDialogueIds.has(anchorId)) ||
+        struct.items.some((it) => !it.removed && (it.role === 'user' || it.role === 'assistant') &&
+          (previousDialogueIds.has(it.memo) || previousDialogueIds.has(it.msg.chatId))));
+      const looksFullReset = missingFront && survivingChatsAfterWin.length <= 1 &&
+        !knownSurvivor && !isHostOrLtmFrontCut;
+      const lastSurvivorId = survivingChatsAfterWin[survivingChatsAfterWin.length - 1]?.anchorId;
+      const isTrueRewind = lastSurvivorId && prevChatIdsBeforeWin.slice(0, -1).includes(lastSurvivorId);
+      // A lone known ID without host dialogue markers is evidence of survival,
+      // but cannot establish a rewind or shorten the prior reset horizon.
+      const memoOnlySurvivor = soleSurvivingChat && soleSurvivingChat.msg.removable !== true &&
+        prevChatCountBeforeWin >= 4 && previousDialogueIds.has(soleSurvivingChat.anchorId);
+      const preserveCutHistory = memoOnlySurvivor || (missingFront && !looksFullReset && !isTrueRewind &&
+        survivingChatsAfterWin.length > 0 && survivingChatsAfterWin.length < prevChatCountBeforeWin);
 
       // 완전 리셋 감지 시 모든 모듈별 누적 기준선·트래커를 중앙 일괄 초기화해 이전 채팅 잔재의 1턴째 오탐/누수 차단
       if (looksFullReset) {
@@ -16831,10 +17137,11 @@
           {
             charName,
             userName,
-            chatKey,
+            chatKey: typeof ctx?.chatKey === 'string' ? chatKey : 'default',
             nowMs,
             evaluatedMap: evaluatedLoreMap,
             ramAlwaysLoreCache: ctx?.ramAlwaysLoreCache || null,
+            previousState: ctx?.chatState,
             prevObservedTurnId,
             customRules: config.customLtmRules,
           }
@@ -16983,7 +17290,7 @@
       }
       let sysRes = { status: '', frozenDiffChars: 0, frozenDiffPct: 0 };
       if (config.modules.systemFreeze) {
-        sysRes = applySystemLeadingFreeze(struct, nextState, config, dynamicTailItems);
+        sysRes = applySystemLeadingFreeze(struct, nextState, config, dynamicTailItems, alwaysLoreRes);
         if (
           sysRes.status === 'frozen_with_delta' ||
           sysRes.status === 'frozen_line_ending' ||
@@ -17139,6 +17446,10 @@
           nextState.prevFirstChatId = finalIds[0] || null;
           nextState.prevChatCount = finalIds.length;
           nextState.prevLastChatId = finalIds[finalIds.length - 1] || null;
+        }
+        if (preserveCutHistory) {
+          nextState.prevChatCount = Math.max(prevChatCountBeforeWin, survivingChatsAfterWin.length);
+          nextState.prevFirstChatId = prevFirstChatIdBeforeWin;
         }
       }
 
@@ -18169,6 +18480,7 @@
     clearObservedAlwaysLoreRamCache,
     // v0.8.2 RisuBard/BardWiki · 대형 pre user · 스토리지/스냅샷 Pure API
     cloneChatAssistState,
+    hasAssistStateChanged,
     looksLikeBardWikiBlock,
     classifyBardWikiSlotKind,
     splitLtmEntries,
@@ -18242,6 +18554,7 @@
     let assistStorageLoadFailed = false;
     let assistStorageError = '';
     let assistSaveChain = Promise.resolve();
+    let assistStorageDirty = false;
     let assistReplacerFn = null;
     let assistRegisterInFlight = null;
     let assistRegisterInFlightEpoch = -1;
@@ -18255,6 +18568,8 @@
     let prioritySettleTimers = [];
     let priorityPromoteInFlight = null;
     let assistReplacerActiveCount = 0;
+    // Output/input hooks and log scans may finish snapshot detection independently of Pass 2.
+    const yieldGuards = new Map();
     let pendingInFlightYield = null;
     let inFlightYieldArmed = false;
     const assistPriorityState = {
@@ -18796,6 +19111,130 @@
       return lastKnownChatObj && lastKnownChatObjKey === lastKnownChatKey ? lastKnownChatObj : null;
     }
 
+    // Request snapshots never inherit the dashboard's last-known room on IPC failure.
+    async function selectionPairMatches(ci, chi, expected, chatId) {
+      // A character switch can leave the chat index unchanged. Verify both IDs
+      // in the same read as the indices, including after indexed hydration.
+      const [ciFinal, chiFinal, chFinal] = await Promise.all([
+        Risu.getCurrentCharacterIndex(),
+        Risu.getCurrentChatIndex(),
+        typeof Risu.getCharacter === 'function' ? Risu.getCharacter() : undefined,
+      ]);
+      if (ciFinal !== ci || chiFinal !== chi) return false;
+      if (chFinal && expected?.chaId && chFinal.chaId !== expected.chaId) return false;
+      const listed = expected?.chats?.[chi]?.id;
+      const finalListedId = chFinal?.chats?.[chiFinal]?.id;
+      if (chatId && finalListedId && finalListedId !== chatId) return false;
+      return !listed || !finalListedId || listed === finalListedId;
+    }
+
+    async function readActiveSelection(room) {
+      const [chi, current, ci] = await Promise.all([
+        Risu.getCurrentChatIndex(),
+        typeof Risu.getCharacter === 'function' ? Risu.getCharacter() : null,
+        Risu.getCurrentCharacterIndex(),
+      ]);
+      // The concurrent reads may straddle a switch within a single character.
+      if (!Number.isInteger(ci) || ci < 0 || !Number.isInteger(chi) || chi < 0 ||
+          !(await selectionPairMatches(ci, chi, current, room?.chatId))) return null;
+      return { ci, chi, current };
+    }
+
+    function verifiedLoreArray(field, ...sources) {
+      let empty = null;
+      for (const source of sources) {
+        const entries = source?.[field];
+        if (!Array.isArray(entries)) continue;
+        if (entries.length) return entries;
+        if (!source._placeholder) empty = entries;
+      }
+      return empty;
+    }
+
+    async function snapshotRequestRoom(room) {
+      const active = await readActiveSelection(room);
+      if (!active || (room && !matchesSelection(room, active))) return null;
+      const { ci, chi, current } = active;
+      const indexed = typeof Risu.getCharacterFromIndex === 'function';
+      const byIndex = indexed ? await Risu.getCharacterFromIndex(ci) : null;
+      const ch = indexed ? byIndex : current;
+      if (current?.chaId && current.chaId !== ch?.chaId) return null;
+      const charId = ch?.chaId;
+      if (typeof charId !== 'string' || !charId.trim() || charId.includes(':')) return null;
+      const indexedChat = ch.chats?.[chi];
+      const currentChat = current?.chaId === charId ? current.chats?.[chi] : null;
+      if (indexedChat?.id && currentChat?.id && indexedChat.id !== currentChat.id) return null;
+      const listed = indexedChat?.id ? indexedChat : currentChat || indexedChat;
+      const listedId = listed?.id;
+      const fetched = typeof Risu.getChatFromIndex === 'function'
+        ? await Risu.getChatFromIndex(ci, chi)
+        : listed;
+      if (fetched == null && listed?._placeholder !== true) return null;
+      if (fetched?.chaId && fetched.chaId !== charId) return null;
+      const fetchedId = fetched?.id;
+      if (listedId && fetchedId && listedId !== fetchedId) return null;
+      const chatId = fetchedId || listedId;
+      if (typeof chatId !== 'string' || !chatId.trim() || (fetched && !fetchedId && fetched._placeholder !== true)) return null;
+      if (!(await selectionPairMatches(ci, chi, ch, chatId))) return null;
+      const globalLore = verifiedLoreArray('globalLore', current?.chaId === charId ? current : null, byIndex);
+      const localLore = verifiedLoreArray('localLore', fetched, currentChat, indexedChat);
+      return {
+        ci, chi, charId, chatId,
+        globalLore, localLore,
+        key: `${charId}:${chatId}`,
+        pair: `${ci}:${chi}`,
+        charName: String(ch.nickname || ch.name || '').trim(),
+        chatObj: fetched?._placeholder === true ? null : fetched || null,
+      };
+    }
+
+    function matchesSelection(room, active) {
+      if (!active) return false;
+      const { ci, chi, current } = active;
+      const listedId = current?.chats?.[chi]?.id;
+      return ci === room.ci && chi === room.chi &&
+        (!current?.chaId || current.chaId === room.charId) && (!listedId || listedId === room.chatId);
+    }
+
+    // A successful indexed read does not imply that the same room is still selected.
+    async function isRequestRoomCurrent(room, requireEnabled = true) {
+      try {
+        const active = await readActiveSelection(room);
+        if (!matchesSelection(room, active)) return false;
+        if (!active.current?.chaId || !active.current.chats?.[active.chi]?.id) {
+          const verified = await snapshotRequestRoom(room);
+          if (!verified || verified.key !== room.key || verified.pair !== room.pair) return false;
+          if (!matchesSelection(room, await readActiveSelection(room))) return false;
+        }
+        // The chat-index promise itself may have crossed a character switch.
+        if (await Risu.getCurrentCharacterIndex() !== room.ci) return false;
+        return !isUnloaded && (!requireEnabled || assistConfig.enabled);
+      } catch {
+        return false;
+      }
+    }
+
+    async function readRequestRoom(room) {
+      try {
+        const initial = await snapshotRequestRoom(room);
+        if (!initial) return null;
+        // Indices alone cannot distinguish deletion/replacement at the same position.
+        const verified = await snapshotRequestRoom(initial);
+        if (!verified || verified.pair !== initial.pair || verified.key !== initial.key) return null;
+        verified.globalLore ??= initial.globalLore;
+        verified.localLore ??= initial.localLore;
+        // Configuration saves also resolve the selected room when assist is disabled.
+        return await isRequestRoomCurrent(verified, false) ? verified : null;
+      } catch {
+        return null;
+      }
+    }
+    async function verifyRequestRoom(room) {
+      const current = await readRequestRoom(room);
+      return current && current.key === room.key && current.pair === room.pair && !isUnloaded && assistConfig.enabled;
+    }
+
+
     async function getCurrentChatKey(opts) {
       try {
         const ci = typeof Risu.getCurrentCharacterIndex === 'function' ? await Risu.getCurrentCharacterIndex() : -1;
@@ -18852,7 +19291,7 @@
           } catch {}
         }
         const nextKey = `${charStable}:${chatStable}`;
-        const hasStableKey = hasStableCharId && hasStableChatId;
+        const hasStableKey = hasStableCharId && hasStableChatId && isTrustedRamChatKey(nextKey);
         if (nextKey !== lastKnownChatKey) {
           lastKnownChatObj = null;
           lastKnownChatObjKey = '';
@@ -18871,8 +19310,12 @@
       }
     }
 
-    async function fetchLorebookEntriesSafe() {
+    async function fetchLorebookEntriesSafe(room) {
       try {
+        // Prefer the verified snapshot. The separate current-room API has no room parameter.
+        if (room?.globalLore || room?.localLore) {
+          return [...(room.globalLore || []), ...(room.localLore || [])];
+        }
         if (typeof Risu.getCurrentLorebookEntries === 'function') {
           const list = await Risu.getCurrentLorebookEntries();
           return Array.isArray(list) ? list : null;
@@ -18945,8 +19388,9 @@
                 lastKnownChatObj = null;
                 lastKnownChatObjKey = '';
               }
-              lastKnownChatKeyHasStableId = true;
-              ephemeralAssistChatKeys.delete(lastKnownChatKey);
+              lastKnownChatKeyHasStableId = isTrustedRamChatKey(lastKnownChatKey);
+              if (lastKnownChatKeyHasStableId) ephemeralAssistChatKeys.delete(lastKnownChatKey);
+              else addEphemeralAssistChatKey(lastKnownChatKey);
             } else {
               lastKnownChatKeyHasStableId = false;
               addEphemeralAssistChatKey(lastKnownChatKey);
@@ -18963,7 +19407,7 @@
       return getScopedChatObj();
     }
 
-    async function fetchRuntimeCbsHintsSafe() {
+    async function fetchRuntimeCbsHintsSafe(requestLocal = false) {
       const empty = { userName: '', modelHint: '', formatHint: '', maxContextHint: null };
       if (typeof Risu.parseRisuChat !== 'function') return empty;
       try {
@@ -18994,10 +19438,10 @@
           formatHint,
           maxContextHint,
         };
-        lastKnownRuntimeHints = hints;
+        if (!requestLocal) lastKnownRuntimeHints = hints;
         return hints;
       } catch {
-        return lastKnownRuntimeHints || empty;
+        return requestLocal ? empty : lastKnownRuntimeHints || empty;
       }
     }
 
@@ -19016,76 +19460,6 @@
       return false;
     }
 
-    function hasAssistStateChanged(prevState, nextState) {
-      if (!prevState) return true;
-      const stripTs = (s) => ({
-        loreLedger: s.loreLedger || [],
-        volatileLoreKeys: s.volatileLoreKeys || [],
-        loreKeyChangeCounts: s.loreKeyChangeCounts || {},
-        staticAnchorLedger: s.staticAnchorLedger || [],
-        volatileStaticAnchorKeys: s.volatileStaticAnchorKeys || [],
-        staticAnchorChangeCounts: s.staticAnchorChangeCounts || {},
-        staticTailCandidates: s.staticTailCandidates || {},
-        systemPromotionState: s.systemPromotionState || null,
-        baselinePreChatHashes: s.baselinePreChatHashes || null,
-        postChatSystemHashes: s.postChatSystemHashes || [],
-        postSystemBaselined: Boolean(s.postSystemBaselined),
-        frozenSystemBlocks: s.frozenSystemBlocks || null,
-        ltmFrozenSlots: Object.fromEntries(
-          Object.entries(s.ltmFrozenSlots || {}).map(([k, v]) => [
-            k,
-            {
-              baselineHash: fullHashWithLen(v?.baselineText || ''),
-              itemCount: v?.itemCount || 0,
-              turnsSinceBaseline: v?.turnsSinceBaseline || 0,
-            },
-          ])
-        ),
-        alwaysLoreTracker: Object.fromEntries(
-          Object.entries(s.alwaysLoreTracker || {}).map(([k, v]) => [
-            k,
-            {
-              state: v?.state || 'observed',
-              baselineHash: v?.baselineHash || '',
-              lastHash: v?.lastHash || '',
-              turnsSinceBaseline: v?.turnsSinceBaseline || 0,
-              estTokens: v?.estTokens || 0,
-            },
-          ])
-        ),
-        frozenAlwaysLore: Object.fromEntries(
-          Object.entries(s.frozenAlwaysLore || {}).map(([k, v]) => [
-            k,
-            {
-              baselineHash: v?.baselineHash || fullHashWithLen(v?.baselineText || ''),
-              turnsSinceBaseline: v?.turnsSinceBaseline || 0,
-            },
-          ])
-        ),
-        preSysSlotTracker: s.preSysSlotTracker || [],
-        sys0SuffixTracker: s.sys0SuffixTracker
-          ? {
-              prefixLen: s.sys0SuffixTracker.prefixLen || 0,
-              prefixHash: s.sys0SuffixTracker.prefixHash || '',
-              prevSuffixHash: s.sys0SuffixTracker.prevSuffixHash || '',
-              confirmCount: s.sys0SuffixTracker.confirmCount || 0,
-              tailBaseLen: s.sys0SuffixTracker.tailBaseLen || 0,
-              tailBaseHash: s.sys0SuffixTracker.tailBaseHash || '',
-              prevTextHash: s.sys0SuffixTracker.prevText ? fullHashWithLen(s.sys0SuffixTracker.prevText) : '',
-            }
-          : null,
-        lastObservedTurnId: s.lastObservedTurnId || null,
-        windowStartChatId: s.windowStartChatId || null,
-        windowStartChatIndex: s.windowStartChatIndex ?? null,
-        inferredCeilingTokens: s.inferredCeilingTokens ?? null,
-        prevTotalBeforeTokens: s.prevTotalBeforeTokens ?? null,
-        prevChatIds: s.prevChatIds || [],
-        prevFirstChatId: s.prevFirstChatId || null,
-        prevChatCount: s.prevChatCount || 0,
-        prevLastChatId: s.prevLastChatId || null,
-      });
-      return JSON.stringify(stripTs(prevState)) !== JSON.stringify(stripTs(nextState));
-    }
 
     async function withSafePermissionPrompt(fn) {
       const wasOpen = isDashboardOpen;
@@ -19176,7 +19550,8 @@
         assistConfig = normalizeAssistConfig(parsed.config || parsed);
         assistChatStates = new Map();
         const rawStates = parsed.chatStates && typeof parsed.chatStates === 'object' ? parsed.chatStates : {};
-        for (const [k, v] of Object.entries(rawStates)) {
+        // Stored priority is newest first. Map eviction removes the oldest key first.
+        for (const [k, v] of Object.entries(rawStates).reverse()) {
           if (k && v && typeof v === 'object') {
             setLru(assistChatStates, k, normalizeChatAssistState(v), MAX_ASSIST_CHATS);
           }
@@ -19201,6 +19576,12 @@
         try {
           const stg = await getAssistStorageBackend();
           if (!stg || typeof stg.setItem !== 'function') return false;
+          let candidate = opts?.activeChatKey;
+          if (!candidate) {
+            const active = await readRequestRoom();
+            candidate = isTrustedRamChatKey(active?.key) ? active.key : lastKnownChatKey;
+          }
+          const activeChatKey = isTrustedRamChatKey(candidate) && assistChatStates.has(candidate) ? candidate : undefined;
           const persistableStates = new Map();
           for (const [k, v] of assistChatStates.entries()) {
             if (!ephemeralAssistChatKeys.has(k)) {
@@ -19216,8 +19597,10 @@
             const payload = {
               schemaVersion: 1,
               config: normalizedCfg,
-              chatStates: trimAssistStateMapForStorage(persistableStates, Math.max(8192, capBytes - overheadBytes)),
+              chatStates: trimAssistStateMapForStorage(persistableStates, capBytes - overheadBytes + 2, activeChatKey),
             };
+            if (utf8ByteLength(JSON.stringify(payload)) > capBytes ||
+                (persistableStates.size && !Object.keys(payload.chatStates).length)) continue;
             try {
               const written = await stg.setItem(STORAGE_KEY_ASSIST, JSON.stringify(payload));
               if (written !== false) { ok = true; break; }
@@ -19233,7 +19616,12 @@
           return false;
         }
       };
-      assistSaveChain = assistSaveChain.then(run, run);
+      const saveAndTrack = async () => {
+        const saved = await run();
+        assistStorageDirty = !saved;
+        return saved;
+      };
+      assistSaveChain = assistSaveChain.then(saveAndTrack, saveAndTrack);
       return assistSaveChain;
     }
 
@@ -19374,6 +19762,7 @@
           assistConfig.enabled = false;
           clearPrioritySettleTimers();
           pendingInFlightYield = null;
+          yieldGuards.clear();
           inFlightYieldArmed = false;
           lastAssistEmitSnapByChat.clear();
           lastBeforeRequestHintByChat.clear();
@@ -19435,13 +19824,14 @@
           } else if (assistPriorityState.status !== 'yield_verified') {
             assistPriorityState.status = 'settled';
           }
-          return { ok: true, promotions: assistPriorityState.promotions };
+          return { ok: true, reRegistered: true, promotions: assistPriorityState.promotions };
         } catch (err) {
           const errDetail = safeSlice(
             redactSensitiveText(err && err.message ? String(err.message) : '우선순위 재배치 실패'),
             120
           );
           let recoveryDenied = false;
+          let reRegistered = false;
           // remove 이후 add 실패 시 좀비 상태(훅 증발) 차단: 1회 복구 시도(isRegDenied 포함) 후 실패하면 안전 중지!
           if (removedFromHost && !isAborted()) {
             try {
@@ -19455,6 +19845,7 @@
               }
               if (!recoveryDenied) {
                 removedFromHost = false;
+                reRegistered = true;
               }
             } catch {
               if (isAborted()) {
@@ -19470,7 +19861,7 @@
             return { ok: false, reason: recoveryDenied ? 'denied' : 'error' };
           }
           assistPriorityState.lastDetail = errDetail;
-          return { ok: false, reason: 'error' };
+          return { ok: false, reason: 'error', reRegistered };
         } finally {
           if (priorityPromoteInFlight === taskRef) {
             priorityPromoteInFlight = null;
@@ -19506,6 +19897,7 @@
     async function unregisterAssistReplacer() {
       clearPrioritySettleTimers();
       pendingInFlightYield = null;
+      yieldGuards.clear();
       inFlightYieldArmed = false;
       lastAssistEmitSnapByChat.clear();
       lastBeforeRequestHintByChat.clear();
@@ -19519,6 +19911,95 @@
       }
     }
 
+    function normalizeYieldText(text) {
+      return text.normalize('NFC').replace(/\s+([.,!?;:])/g, '$1').replace(/\s+/g, ' ').trim();
+    }
+
+    function yieldIdentity(messages) {
+      const strongMsgHashes = [];
+      const stableTexts = [];
+      const tailDialogueSigs = [];
+      const tailUserTexts = [];
+      const explicitDialogueIds = new Set();
+      let userIdx = -1;
+      const parts = messages.map((msg, idx) => {
+        const text = typeof msg?.content === 'string' ? msg.content : flattenContentValue(msg?.content).text;
+        const role = msg?.role || '';
+        const part = [role, msg?.memo || '', msg?.chatId || '', text];
+        const stableText = role === 'system'
+          ? stripEdgePairedLtm(text, assistConfig.customLtmRules).cleaned.trim() : text;
+        stableTexts.push(stableText);
+        strongMsgHashes.push(fullHashWithLen(JSON.stringify([role, part[1], part[2], normalizeYieldText(stableText)])));
+        if (role === 'user' || role === 'assistant') {
+          for (const id of [msg.memo, msg.chatId]) {
+            if (typeof id === 'string' && id.trim() && !id.startsWith('anon:')) explicitDialogueIds.add(id);
+          }
+        }
+        if ((role === 'user' || role === 'assistant') && text.trim()) {
+          const body = normalizeYieldText(text);
+          tailDialogueSigs.push({ role, body });
+          if (role === 'user') {
+            userIdx = idx;
+            tailUserTexts.push(body);
+          }
+        }
+        return part;
+      });
+      const users = tailUserTexts.slice(-2);
+      const lastUser = parts[userIdx];
+      const lastUserText = lastUser
+        ? normalizeYieldText(stripEdgePairedLtm(lastUser[3], assistConfig.customLtmRules).cleaned) : '';
+      if (lastUserText && !users.includes(lastUserText)) users.push(lastUserText);
+      const surroundingHashes = strongMsgHashes.filter((_, i) => i !== userIdx);
+      return { exactFp: JSON.stringify(parts), stableTexts, tailUserTexts: users,
+        lastUserText, explicitDialogueIds, surroundingHashes,
+        tailDialogueSigs: tailDialogueSigs.slice(-2), userIdx, parts };
+    }
+
+    function exactYieldMatch(guard, messages, incoming) {
+      if (guard.origMsgsRef === messages || guard.exactFp === incoming.exactFp) return true;
+      const idx = guard.userIdx;
+      if (idx < 0 || idx !== incoming.userIdx) return false;
+      const original = guard.parts[idx];
+      const current = incoming.parts[idx];
+      if ((!original[1] && !original[2]) || original[1] !== current[1] || original[2] !== current[2]) return false;
+      // Replacing the system prefix can leave the original dialogue object intact.
+      if (guard.origMsgsRef[idx] === messages[idx] && original[3] === current[3]) return true;
+      // For an append-only user plugin, compare the complete original envelope
+      // after clipping only the added lines. A detached prefix hit is insufficient.
+      if (guard.parts.length !== incoming.parts.length || !current[3].startsWith(original[3]) ||
+          !/^\r?\n/.test(current[3].slice(original[3].length))) return false;
+      const clipped = incoming.parts.slice();
+      clipped[idx] = original;
+      return guard.exactFp === JSON.stringify(clipped);
+    }
+
+    function sameYieldContinuation(guard, incoming) {
+      if (guard.userIdx !== incoming.userIdx || guard.parts.length !== incoming.parts.length ||
+          guard.explicitDialogueIds.size !== incoming.explicitDialogueIds.size) return false;
+      for (const id of guard.explicitDialogueIds) if (!incoming.explicitDialogueIds.has(id)) return false;
+      if (guard.surroundingHashes.some((hash, i) => hash !== incoming.surroundingHashes[i])) return false;
+      // Only paired LTM additions may differ. Verify the full remaining texts and IDs.
+      return guard.parts.every(([role, memo, chatId], i) => {
+        const other = incoming.parts[i];
+        if (role !== other[0] || memo !== other[1] || chatId !== other[2]) return false;
+        if (i !== guard.userIdx) return guard.stableTexts[i] === incoming.stableTexts[i];
+        const core = (text) => stripEdgePairedLtm(text, assistConfig.customLtmRules).cleaned.trim();
+        return core(guard.parts[i][3]) === core(other[3]);
+      });
+    }
+
+    function matchesYieldDialogue(guard, incoming) {
+      for (const id of guard.explicitDialogueIds) if (incoming.explicitDialogueIds.has(id)) return true;
+      if (guard.lastUserText && guard.lastUserText === incoming.lastUserText) return true;
+      return incoming.parts.some(([role, , , text]) => {
+        if (role !== 'user' && role !== 'assistant') return false;
+        const body = normalizeYieldText(text);
+        return (role === 'user' && guard.tailUserTexts.some((core) => body.includes(core))) ||
+          guard.tailDialogueSigs.some((sig) => sig.role === role && body.includes(sig.body));
+      });
+    }
+
     async function handleBeforeRequest(messages, type) {
       // 최상위 fail-safe passthrough: 어떤 예외·비활성 상태에서도 원본 messages 100% 그대로 반환!
       if (isUnloaded || !assistConfig.enabled || type !== 'model' || !Array.isArray(messages) || messages.length === 0) {
@@ -19530,40 +20011,36 @@
       let prevChatState = null;
       let stateCommitted = false;
       try {
+        const room = await readRequestRoom();
+        if (!room || !isTrustedRamChatKey(room.key) || isUnloaded || !assistConfig.enabled) return messages;
+        reqChatKey = room.key;
         // [선택 기능 · 실험적] 공식 RisuAI live Set 2-Pass 즉시 양보:
         // 다른 LTM 플러그인이 안쨩 뒤에 있으면 1회 remove->add로 맨 뒤로 양보해 같은 턴 Pass 2에서 후행 LTM 결과까지 처리!
         // 단, 백그라운드 보조 플러그인 등 passthrough 요청은 pendingInFlightYield를 소비·장전하지 않음!
         const earlyConflict = detectAssistConflict(messages, { type });
-        if (!earlyConflict.passthrough) {
+        if (yieldGuards.size || (!earlyConflict.passthrough && inFlightYieldArmed)) {
           const rawCharsNow = messages.reduce(
             (acc, m) => acc + (typeof m?.content === 'string' ? m.content.length : flattenContentValue(m?.content).text.length),
             0
           );
-          let curLastUserMemo = '';
-          let curLastUserText = '';
-          for (let i = messages.length - 1; i >= 0; i--) {
-            if (messages[i] && messages[i].role === 'user') {
-              curLastUserMemo = typeof messages[i].memo === 'string' ? messages[i].memo : '';
-              curLastUserText =
-                typeof messages[i].content === 'string'
-                  ? messages[i].content
-                  : flattenContentValue(messages[i].content).text;
-              break;
-            }
-          }
-          const curLastUserTail = curLastUserText.trim().slice(-80);
-          if (pendingInFlightYield) {
-            const prevYield = pendingInFlightYield;
-            pendingInFlightYield = null;
-            const elapsed = Date.now() - prevYield.ts;
-            const sameUserMemo = Boolean(prevYield.lastUserMemo && curLastUserMemo && prevYield.lastUserMemo === curLastUserMemo);
-            const sameUserTail = Boolean(prevYield.lastUserTail && curLastUserText.includes(prevYield.lastUserTail));
-            // 느린 LTM 플러그인(HypaPlus/JevArchive/LIBRA 임베딩·리랭킹 최대 40~60초)의 Pass 2를 허용하되,
-            // 새 턴은 sameUserMemo/Tail 불일치로, 빠른 리롤은 output/input 훅의 pendingInFlightYield 확정으로 즉시 스냅샷 판별!
-            const sameTurnPass2 = elapsed <= 60000 && (sameUserMemo || sameUserTail || (!prevYield.lastUserMemo && !prevYield.lastUserTail));
-            if (sameTurnPass2) {
+          const identity = yieldIdentity(messages);
+          const sameRoom = (entry) => entry.origKey === room.key && entry.origPair === room.pair;
+          const guards = Array.from(yieldGuards.values());
+          const strong = yieldGuards.get(messages) || guards.find((entry) =>
+            entry.exactFp === identity.exactFp ||
+            (!sameRoom(entry) && exactYieldMatch(entry, messages, identity)));
+          const foreign = guards.find((entry) => !sameRoom(entry) && matchesYieldDialogue(entry, identity));
+          if (foreign && (!strong || sameRoom(strong))) return messages;
+          const prevYield = strong || guards.find((entry) => sameRoom(entry) && sameYieldContinuation(entry, identity));
+          if (prevYield) {
+            const rejected = prevYield.invalid || !sameRoom(prevYield);
+            if (earlyConflict.passthrough) return messages;
+            yieldGuards.delete(prevYield.origMsgsRef);
+            if (pendingInFlightYield === prevYield) pendingInFlightYield = null;
+            if (rejected) return messages;
+            if (!assistPriorityState.hostSnapshotIteration) {
               // Pass 2 동일 턴 즉시 도착 -> live Set 2-Pass 동작 확인!
-              const changedBetweenPasses = messages.length !== prevYield.len || rawCharsNow !== prevYield.chars;
+              const changedBetweenPasses = messages.length !== prevYield.baseMessageCount || rawCharsNow !== prevYield.chars;
               if (changedBetweenPasses) {
                 assistPriorityState.overtookOtherPlugins = true;
                 assistPriorityState.lastDetail = `2-Pass 양보 성공 — 후행 LTM 플러그인(+${Math.max(0, rawCharsNow - prevYield.chars)}자) 실행 후 보정 완료`;
@@ -19571,13 +20048,9 @@
                 assistPriorityState.lastDetail = '2-Pass 양보 검증 완료 — 현재 맨 뒤 실행 순서 유지 중';
               }
               assistPriorityState.status = 'yield_verified';
-            } else {
-              // 직전 양보에서 같은 턴 Pass 2가 호출되지 않음(새 턴 진입 또는 15초 초과) -> 호스트가 스냅샷 복사 순회 방식임 -> 자동 비활성화!
-              assistPriorityState.hostSnapshotIteration = true;
-              assistPriorityState.lastDetail = '호스트 스냅샷 순회 감지 — 지연 재배치 모드로 자동 전환됨';
             }
           } else if (
-            assistConfig.inFlightTailYield &&
+            !earlyConflict.passthrough && assistConfig.inFlightTailYield &&
             inFlightYieldArmed &&
             !assistPriorityState.hostSnapshotIteration &&
             assistReplacerFn &&
@@ -19587,56 +20060,52 @@
           ) {
             inFlightYieldArmed = false;
             const yRes = await promoteAssistReplacerToTail('inflight_tail_yield', { force: true });
-            if (yRes.ok) {
+            if (isUnloaded || !assistConfig.enabled) return messages;
+            if (yRes.reRegistered) {
               lastAssistEmitSnapByChat.clear();
               const baselineMain = store.mainHistory.find((e) => e && e.isLikelyMain && e.laneKind !== 'plugin' && !e.isError);
-              pendingInFlightYield = {
+              const guard = {
+                ...identity, origMsgsRef: messages,
+                origKey: room.key,
+                origPair: room.pair,
                 ts: Date.now(),
-                len: messages.length,
+                baseMessageCount: messages.length,
                 chars: rawCharsNow,
-                lastUserMemo: curLastUserMemo,
-                lastUserTail: curLastUserTail,
+                invalid: true,
                 baselineMainId: baselineMain?.id || '',
               };
+              setLru(yieldGuards, messages, guard, 16);
+              pendingInFlightYield = guard;
+              const afterYield = await readRequestRoom(room);
+              guard.invalid = !afterYield || afterYield.key !== room.key || afterYield.pair !== room.pair;
               return messages;
             }
           }
         }
 
-        // 전송당 1회 forceRefresh로 동일 (ci, chi) 인덱스 내 캐릭터 삭제·재배치 시 charStable/lastKnownCharName 즉시 동기화
-        const refreshedKey = await getCurrentChatKey({ forceRefresh: true });
-        if (isUnloaded || !assistConfig.enabled) return messages;
-        reqChatKey = refreshedKey || lastKnownChatKey || 'default';
-        const reqChatIdxPair = cachedChatIdxPair;
-        const reqCharPrefix = reqChatKey.includes(':') ? reqChatKey.slice(0, reqChatKey.indexOf(':')) : '';
-        let reqCharName = lastKnownCharName;
-        let reqHasStableId = Boolean(lastKnownChatKeyHasStableId);
-        let chatObj = await fetchCurrentChatObjSafe();
-        if (isUnloaded || !assistConfig.enabled) return messages;
-        // 동일 캐릭터·채팅 인덱스 내 chat.id 갱신만 반영(다른 방 전환 재진입 오염 차단)
-        if (
-          reqChatIdxPair &&
-          cachedChatIdxPair === reqChatIdxPair &&
-          lastKnownChatKey &&
-          lastKnownChatKey !== 'default' &&
-          (!reqCharPrefix || lastKnownChatKey.startsWith(`${reqCharPrefix}:`))
-        ) {
-          reqChatKey = lastKnownChatKey;
-          reqCharName = lastKnownCharName;
-          reqHasStableId = Boolean(lastKnownChatKeyHasStableId);
-        } else if (reqChatIdxPair && cachedChatIdxPair !== reqChatIdxPair) {
-          chatObj = null;
-        }
-        const cbsHints = await fetchRuntimeCbsHintsSafe();
-        if (isUnloaded || !assistConfig.enabled) return messages;
+        const { chatObj, charName: reqCharName } = room;
+        const cbsHints = await fetchRuntimeCbsHintsSafe(true);
+        if (!(await isRequestRoomCurrent(room))) return messages;
         const luchanLeaseActive = await checkLuchanLeaseActiveSafe(chatObj);
-        if (isUnloaded || !assistConfig.enabled) return messages;
-        const modelCtx = resolveAssistModelContext(store, reqChatKey, chatObj, cbsHints);
+        if (!(await verifyRequestRoom(room))) return messages;
         const needLore = Boolean(assistConfig.modules.lorebookAnchor || assistConfig.modules.tailRelocation);
-        const lorebookEntries = needLore ? await fetchLorebookEntriesSafe() : null;
-        if (isUnloaded || !assistConfig.enabled) return messages;
-        const parseRisuChatBound =
-          typeof Risu.parseRisuChat === 'function' ? (t, o) => Risu.parseRisuChat(t, o) : null;
+        const lorebookEntries = needLore ? await fetchLorebookEntriesSafe(room) : null;
+        if (needLore && (!(await verifyRequestRoom(room)) ||
+            lorebookEntries?.some((lb) => lb?.chaId && lb.chaId !== room.charId))) return messages;
+        // Check every current-room IPC boundary and latch
+        // drift even when the evaluator catches an error and retries individual entries.
+        let drifted = false;
+        const parseRisuChatBound = typeof Risu.parseRisuChat !== 'function' ? null : async (t, o) => {
+          if (drifted || !(await isRequestRoomCurrent(room))) {
+            drifted = true;
+            return null;
+          }
+          try {
+            return await Risu.parseRisuChat(t, o);
+          } finally {
+            if (!(await isRequestRoomCurrent(room))) drifted = true;
+          }
+        };
         const cbsEvalStats =
           needLore && Array.isArray(lorebookEntries) && lorebookEntries.length > 0
             ? await evaluateCbsLorebooksSafe(lorebookEntries, parseRisuChatBound, {
@@ -19644,8 +20113,18 @@
                 userName: cbsHints.userName || '',
               })
             : null;
-        if (isUnloaded || !assistConfig.enabled) return messages;
+        if (drifted || isUnloaded || !assistConfig.enabled ||
+            (cbsEvalStats && !(await verifyRequestRoom(room)))) return messages;
 
+        cachedChatIdxPair = room.pair;
+        lastKnownChatKey = reqChatKey;
+        lastKnownChatKeyHasStableId = true;
+        lastKnownCharName = reqCharName;
+        lastKnownChatObj = chatObj;
+        lastKnownChatObjKey = reqChatKey;
+        lastKnownRuntimeHints = cbsHints;
+        ephemeralAssistChatKeys.delete(reqChatKey);
+        const modelCtx = resolveAssistModelContext(store, reqChatKey, chatObj, cbsHints);
         prevHadState = assistChatStates.has(reqChatKey);
         prevChatState = prevHadState ? assistChatStates.get(reqChatKey) : createEmptyChatAssistState();
         const res = applyImplicitCacheAssist(messages, {
@@ -19697,10 +20176,11 @@
           const stateChanged = !prevHadState || hasAssistStateChanged(prevChatState, res.nextChatState);
           setLru(assistChatStates, reqChatKey, res.nextChatState, MAX_ASSIST_CHATS);
           stateCommitted = true;
-          if (stateChanged && reqHasStableId) {
+          if (stateChanged || assistStorageDirty) {
             try {
-              await saveAssistStorage();
+              await saveAssistStorage({ activeChatKey: reqChatKey });
             } catch (saveErr) {
+              assistStorageDirty = true;
               console.warn(`[${PLUGIN_ID}] saveAssistStorage failed:`, saveErr);
             }
           }
@@ -23371,7 +23851,7 @@
           delete nextMap[ck];
         }
         assistConfig.roomOverrides = pruneAssistRoomOverrides(nextMap);
-        await saveAssistStorage();
+        await saveAssistStorage({ activeChatKey: ck });
         renderDashboard();
         showTempToast(
           mode === 'force_on'
