@@ -23724,7 +23724,7 @@ test('T291: v0.9.6 header, original argument literals, API contract, license and
   const { createHash } = require('node:crypto');
   const version = rawSource.match(/^\/\/@version (.+)$/m);
   const update = rawSource.match(/^\/\/@update-url (.+)$/m);
-  assert.equal(version[1], '0.9.6');
+  assert.match(version[1], /^\d+\.\d+\.\d+$/);
   assert.equal(core.PLUGIN_VERSION, version[1]);
   for (const m of [version, update]) assert.ok(Buffer.byteLength(rawSource.slice(0, m.index + m[0].length)) <= 500);
   const args = rawSource.match(/^\/\/@arg .+$/gm);
@@ -25937,6 +25937,386 @@ test('T370: N05 a known assistant after NewChat survives while a genuine greetin
         occurrences096(reset.messages, 'POLICY_370_OLD', 0);
         occurrences096(reset.messages, 'POLICY_370_NEW', 1);
       }
+    }
+  }
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v0.9.7
+const ts097 = 1764100000000;
+const room097 = 'char1:hotfix';
+const cfg097 = { showFloating: true, alertBubble: true, ttlMode: 'auto', ttlAlarmSec: 45, chibiTone: false };
+const url097 = 'https://api.anthropic.com/v1/messages';
+const body097 = {
+  model: 'claude-sonnet-4-6',
+  system: 'Shared policy. '.repeat(400),
+  messages: [
+    { role: 'user', content: 'Prior context. '.repeat(4300) },
+    { role: 'assistant', content: 'Understood.' },
+    { role: 'user', content: 'Continue.' },
+  ],
+};
+function ingest097(body, timestamp, split) {
+  const store = core.createSessionStore();
+  const usage = { input_tokens: 1000, cache_read_input_tokens: 16000, cache_creation_input_tokens: 3000, cache_creation: split };
+  core.ingestFetchLogs(store, [{
+    url: url097, status: 200, body: JSON.stringify(body), response: JSON.stringify({ usage }), timestamp,
+  }], room097);
+  assert.equal(store.mainHistory.length, 1);
+  return store.mainHistory[0];
+}
+
+async function dashboard097({ enabled = true, tail = true, promote = true, mode, rollback = false, cached = 1358 } = {}) {
+  const now = Date.now();
+  const part = (role, text) => ({ role, parts: [{ text }] });
+  const log = (turns, cachedContentTokenCount, age) => ({
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+    status: 200, timestamp: now - age,
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: 'System guideline text. '.repeat(240) }] },
+      contents: [
+        part('user', 'Immutable setting block text. '.repeat(2500)), part('model', 'Chapter 0.'),
+        ...Array.from({ length: turns }, (_, i) => [part('user', 'Turn ' + i), part('model', 'Reply ' + i)]).flat(),
+        part('user', '[An-chan Context Reference]\n\n' + 'Repeated static rule text line.\n'.repeat(340)),
+      ],
+    }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 24300 + turns * 600, cachedContentTokenCount, candidatesTokenCount: 16 } }),
+  });
+  const config = core.createDefaultAssistConfig();
+  config.enabled = enabled;
+  config.modules.tailRelocation = tail;
+  config.modules.promoteStaticToSystem = promote;
+  config.roomOverrides['char1:other'] = { mode: 'force_off', ts: now };
+  if (mode) config.roomOverrides[room097] = { mode, ts: now };
+  const state = { ...core.createEmptyChatAssistState(), updatedAt: now };
+  if (rollback) state.systemPromotionState = {
+    promotedHashes: ['h'], lastTurnId: 'u', mutCount: 2, autoRolledBack: true, rollbackReason: '<unsafe>',
+  };
+  const h = createMockRuntimeHarness({
+    chatObj: { id: 'hotfix', message: [{ role: 'char', chatId: 'a', data: 'hi', generationInfo: { model: 'gemini-4-carbon' } }] },
+    fetchLogs: [log(3, cached, 10000), log(2, 0, 60000)],
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({ schemaVersion: 2, config, chatStates: { [room097]: state } }),
+    },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks();
+    const html = h.mockDocument.body.innerHTML;
+    const banner = html.match(/<strong>Gemini 4 2,049 토큰 데드존 초과 [^<]+<\/strong>([\s\S]*?)<\/div>/);
+    assert.ok(banner, 'Expected a real deadzone banner on the logs tab');
+    await h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist').dispatch('click');
+    await h.flushMicrotasks();
+    const assist = h.mockDocument.body.innerHTML;
+    assert.match(assist, /2\. Depth 고정 주입 · 범용 장기기억\(LTM\) 꼬리 재배치 · 정적 앵커 & 스마트 분할/);
+    assert.doesNotMatch(assist + html, /<unsafe>|정적 앵커 억제\(M2\)/);
+    if (rollback) assert.match(assist, /&lt;unsafe&gt;/);
+    return banner[1];
+  } finally {
+    await h.triggerUnload();
+  }
+}
+
+await asyncTest('T371: deadzone setup guidance respects master, active room and module 2', async () => {
+  for (const options of [{ enabled: false }, { mode: 'force_off' }, { tail: false }]) {
+    const banner = await dashboard097(options);
+    assert.match(banner, /\[캐시 보정\].*2\. Depth·장기기억 꼬리 재배치\(정적 앵커 내장\).*켜면.*5\. 체크포인트 #1 안전망/);
+    assert.doesNotMatch(banner, /이미 켜져|모두 켜져/);
+  }
+});
+
+await asyncTest('T372: enabled relocation distinguishes optional checkpoint, rollback and both active', async () => {
+  const optional = await dashboard097({ promote: false });
+  const rolled = await dashboard097({ rollback: true });
+  const both = await dashboard097({ mode: 'force_on' });
+  for (const banner of [optional, rolled, both]) {
+    assert.match(banner, /2\. Depth·장기기억 꼬리 재배치.*5\. 체크포인트 #1 안전망.*꼬리 내역.*LTM 검색량·작가의 노트·동적 지시/);
+    assert.doesNotMatch(banner, /켜면 불변/);
+  }
+  assert.match(optional, /이미 켜져.*user #1.*선택.*켜거나/);
+  assert.doesNotMatch(optional, /롤백/);
+  assert.match(rolled, /이미 켜져.*자동 롤백.*재시도/);
+  assert.doesNotMatch(rolled, /모두 켜져/);
+  assert.match(both, /모두 켜져.*동적 꼬리 자체가 2,049 토큰을 초과합니다/);
+  assert.doesNotMatch(both, /켜거나|자동 롤백/);
+  assert.match(await dashboard097({ cached: 0 }), /모두 켜져.*초과할 수 있습니다/);
+});
+
+const gem097 = {
+  id: 'g097', chatKey: room097, ts: ts097, isLikelyMain: true, laneKind: 'main',
+  format: 'gemini', model: 'gemini-4-carbon', estTokens: 20000,
+};
+test('T373: manual 5m and 1h are reminders in both tones, including expiry', () => {
+  for (const [ttlMode, duration] of [['5m', 300000], ['1h', 3600000]]) {
+    for (const chibiTone of [true, false]) {
+      const alarm = core.evaluateTtlAlarmState(null, [gem097], { ...cfg097, ttlMode, chibiTone }, room097, ts097 + duration - 38000);
+      assert.equal(alarm.shouldShow, true);
+      assert.equal(alarm.ttlInfo.kind, 'manual');
+      assert.equal(alarm.remSec, 40);
+      assert.match(alarm.shortTitle, /참고 시간.*40초/);
+      assert.equal(alarm.shortTitle.startsWith('삐삐!'), chibiTone);
+      assert.match(alarm.bubbleText, /참고 시간.*제공사와 요청 내용.*20,000 tok/);
+      assert.match(alarm.ttlInfo.label, /수동 참고 시간 00:38/);
+      assert.match(alarm.ttlInfo.tooltip, /참고용.*제공사/);
+      assert.doesNotMatch(alarm.shortTitle + alarm.bubbleText + alarm.ttlInfo.label, /연장|갱신|캐시 만료|캐시 TTL/);
+    }
+    assert.equal(core.computeTtlInfo(gem097, ttlMode, ts097 + duration).label, '수동 참고 시간 종료');
+  }
+  assert.equal(core.computeTtlInfo(gem097, 'auto', ts097 + 260000).kind, 'elapsed');
+});
+
+test('T374: truncated raw latest blocks the alarm without falling back or consuming the latch', () => {
+  const good = ingest097({ ...body097, cache_control: { type: 'ephemeral' } }, ts097);
+  for (const ttlMode of ['auto', '5m']) {
+    const store = core.createSessionStore();
+    const check = (latest) => core.evaluateTtlAlarmState(store, [latest, good], { ...cfg097, ttlMode }, room097, ts097 + 260000);
+    const blocked = check({ ...good, id: 'raw', truncatedRawOnly: true });
+    assert.equal(blocked.reason, 'truncated_raw_only');
+    assert.equal(blocked.shouldShow, false);
+    assert.equal(blocked.entryId, 'raw');
+    assert.equal(store.ttlAlarmFiredEntryIds.size, 0);
+    assert.equal(check({ ...good, id: 'raw', bodyTruncated: 'repaired', truncatedRawOnly: false }).newlyFired, true);
+  }
+});
+
+test('T375: normalized hour aliases use the 1h write rate and timer, with 5m controls', () => {
+  const base = ingest097({ ...body097, cache_control: { type: 'ephemeral' } }, ts097);
+  for (const cacheControlTtl of ['1h', ' 1H ', '3600s', ' 3600S ', '5m', ' 5M ', '300s']) {
+    const hour = ['1h', ' 1H ', '3600s', ' 3600S '].includes(cacheControlTtl);
+    const entry = { ...base, cacheControlTtl };
+    const cost = core.estimateTurnCostMetrics(entry);
+    assert.equal(cost.inputCostUsd, (1000 * 3 + 16000 * 0.3 + 3000 * (hour ? 6 : 3.75)) / 1e6);
+    assert.equal(cost.writeExtraUsd, hour ? 0.009 : 0.00225);
+    assert.equal(core.computeTtlInfo(entry, 'auto', ts097 + 60000).ttlMs, hour ? 3600000 : 300000);
+  }
+});
+
+const parse097 = (overrides) => core.classifyAndExtractRequest(JSON.stringify({ ...body097, ...overrides }), url097);
+test('T376: both top-level spellings count once without changing segment text or prefix comparison', () => {
+  const plain = parse097({});
+  assert.equal(plain.cacheControlCount, 0);
+  assert.equal(plain.hasTopLevelCacheControl, false);
+  assert.equal(plain.cacheControlTtl, null);
+  for (const key of ['cache_control', 'cacheControl']) {
+    for (const ttl of [undefined, ' 3600S ']) {
+      const body = { ...body097, [key]: { type: 'ephemeral', ttl } };
+      const req = parse097(body);
+      const entry = ingest097(body, ts097);
+      for (const obj of [req, entry]) {
+        assert.equal(obj.hasTopLevelCacheControl, true);
+        assert.equal(obj.cacheControlCount, 1);
+        assert.equal(obj.cacheBreakpointCount, 1);
+        assert.equal(obj.cacheControlTtl, ttl ? '1h' : '5m');
+        assert.equal(obj.hasMixedCacheControlTtl, false);
+      }
+      assert.equal(core.evaluateGuardStatus([entry], cfg097, room097, { nowMs: ts097 + 1000 }).noCacheControlWarn, false);
+      assert.notEqual(req.bodyHash, plain.bodyHash);
+      assert.deepEqual(req.segments, plain.segments);
+      assert.equal(core.computePrefixDiff(plain.segments, req.segments).prefixMatchPct, 100);
+    }
+  }
+});
+
+test('T377: mixed TTL survives block order, nesting, message, tool and top-level controls', () => {
+  const long = { type: 'ephemeral', ttl: '1h' };
+  const short = { type: 'ephemeral' };
+  const a = { type: 'text', text: 'A', cache_control: long };
+  const b = { type: 'text', text: 'B', cacheControl: short };
+  for (const overrides of [
+    { system: [a], messages: [{ role: 'user', content: [b] }] },
+    { system: [b], messages: [{ role: 'user', content: [a] }] },
+    { system: [a, b] },
+    { messages: [{ role: 'user', content: [b, a] }] },
+    { messages: [{ role: 'user', cache_control: long, content: [b] }] },
+    { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [b], cache_control: long }] }] },
+    { cacheControl: short, tools: [{ name: 'example', cache_control: long }] },
+  ]) {
+    const req = parse097(overrides);
+    assert.equal(req.cacheControlCount, 2);
+    assert.equal(req.hasMixedCacheControlTtl, true);
+    assert.deepEqual(req.cacheControlTtls.sort(), ['1h', '5m']);
+    assert.equal(req.cacheControlTtl, '5m');
+    assert.equal(core.computeTtlInfo({ ...req, ts: ts097 }, 'auto', ts097 + 1000).ttlMs, 300000);
+    assert.ok(req.segments.every((s) => !s.text.includes('[cc:')));
+  }
+  assert.equal(core.flattenContentValue([b, a]).text, 'B\nA');
+  const same = parse097({ cache_control: { ttl: ' 3600S ' }, system: [a] });
+  assert.equal(same.hasMixedCacheControlTtl, false);
+  assert.deepEqual(same.cacheControlTtls, ['1h']);
+  assert.equal(same.cacheControlTtl, '1h');
+});
+
+test('T378: mixed TTL diagnostics identify the shortest timer and split or bounded write estimates', () => {
+  const body = { ...body097, cache_control: { type: 'ephemeral' }, system: [{ text: body097.system, cache_control: { ttl: '1h' } }] };
+  for (const [split, exact] of [
+    [{ ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 }, true],
+    [{ ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 500 }, false],
+    [undefined, false],
+  ]) {
+    const entry = ingest097(body, ts097, split);
+    assert.equal(entry.hasMixedCacheControlTtl, true);
+    assert.deepEqual(entry.cacheControlTtls.sort(), ['1h', '5m']);
+    const cost = core.estimateTurnCostMetrics(entry);
+    assert.equal(cost.mixedWritePricing, exact ? 'split' : 'upper_bound');
+    assert.equal(cost.inputCostUsd, exact ? 0.0213 : 0.0258);
+    assert.equal(cost.writeExtraUsd, exact ? 0.0045 : 0.009);
+    const reported = core.estimateTurnCostMetrics({ ...entry, usage: { ...entry.usage, reportedCostUsd: 0.015 } });
+    assert.equal(reported.totalCostUsd, 0.015);
+    assert.equal(reported.costSource, 'reported');
+    const alarm = core.evaluateTtlAlarmState(null, [entry], cfg097, room097, ts097 + 260000);
+    assert.equal(alarm.shouldShow, true);
+    assert.match(alarm.shortTitle, /혼합 TTL.*5분 구간/);
+    assert.match(alarm.ttlInfo.tooltip, /최단 TTL/);
+    const status = core.evaluateGuardStatus([entry], cfg097, room097, { nowMs: ts097 + 260000 });
+    const report = core.buildAiConsultExport([entry], status, cfg097, room097);
+    assert.match(report, /5m\/1h 혼합 · 최단 5m 기준/);
+    assert.match(report, exact ? /구간별 쓰기 단가 적용/ : /쓰기 1h 단가 상한 추정/);
+    assert.match(core.buildSafeDiagnosticReport([entry], status, cfg097), /5m\/1h 혼합/);
+  }
+});
+
+test('T379: untimestamped live logs downgrade strict timers and never latch auto or manual alarms', () => {
+  const entry = ingest097({ ...body097, cache_control: { type: 'ephemeral' } }, undefined);
+  assert.equal(entry.hasRealLogTs, false);
+  assert.ok(entry.ts > 0);
+  for (const ttlMode of ['auto', '5m', '1h']) {
+    const now = entry.ts + (ttlMode === '1h' ? 3600000 : 300000) - 40000;
+    const info = core.computeTtlInfo(entry, ttlMode, now);
+    assert.equal(info.timestampUncertain, true);
+    assert.equal(info.kind, ttlMode === 'auto' ? 'estimated' : 'manual');
+    assert.equal(info.expiringSoon, false);
+    assert.match(info.label, /시간 추정/);
+    assert.match(info.tooltip, /요청 시각 미상/);
+    const store = core.createSessionStore();
+    const alarm = core.evaluateTtlAlarmState(store, [entry], { ...cfg097, ttlMode }, room097, now);
+    assert.equal(alarm.reason, 'timestamp_uncertain');
+    assert.equal(alarm.entryId, entry.id);
+    assert.equal(alarm.shouldShow, false);
+    assert.equal(store.ttlAlarmFiredEntryIds.size, 0);
+  }
+  const elapsed = core.computeTtlInfo({ ...gem097, hasRealLogTs: false }, 'auto', ts097 + 60000);
+  assert.equal(elapsed.kind, 'elapsed');
+  assert.equal(elapsed.timestampUncertain, true);
+  assert.match(elapsed.label, /시간 추정/);
+  assert.equal(elapsed.remainingMs, null);
+});
+
+test('T380: real and legacy timestamps retain strict alarms, null backfill stays ineligible', () => {
+  const real = ingest097({ ...body097, cache_control: { type: 'ephemeral' } }, ts097);
+  assert.equal(real.hasRealLogTs, true);
+  const legacy = { ...real };
+  delete legacy.hasRealLogTs;
+  for (const entry of [real, legacy]) {
+    const alarm = core.evaluateTtlAlarmState(null, [entry], cfg097, room097, ts097 + 260000);
+    assert.equal(alarm.shouldShow, true);
+    assert.equal(alarm.ttlInfo.kind, 'strict');
+    assert.equal(alarm.ttlInfo.timestampUncertain, false);
+    assert.equal(alarm.ttlInfo.label, '캐시 TTL 00:40');
+    assert.match(alarm.bubbleText, /갱신됩니다/);
+  }
+  assert.equal(core.computeTtlInfo({ ...real, hasRealLogTs: false, ts: null }, 'auto', ts097), null);
+});
+
+console.log(`\nALL ${passed} TESTS PASSED!`);
+
+await asyncTest('T381: a disabled checkpoint ignores a stale rollback in the deadzone banner', async () => {
+  const banner = await dashboard097({ promote: false, rollback: true });
+  assert.match(banner, /이미 켜져.*user #1.*5\. 체크포인트 #1 안전망.*선택.*켜거나/);
+  assert.doesNotMatch(banner, /롤백|껐다 켜|재시도/);
+});
+
+const mixedBody097 = {
+  ...body097,
+  system: [{ type: 'text', text: body097.system, cache_control: { type: 'ephemeral', ttl: '1h' } }],
+  cache_control: { type: 'ephemeral' },
+};
+function mixedLog097(body, timestamp, split) {
+  const usage = { input_tokens: 1000, cache_read_input_tokens: 16000, cache_creation_input_tokens: 3000, cache_creation: split };
+  return { url: url097, status: 200, timestamp, body: JSON.stringify(body), response: JSON.stringify({ usage }) };
+}
+
+test('T382: automatic Anthropic cache covers user #1 and preempts the 5m alarm on mutation', () => {
+  const { cache_control, ...explicit } = mixedBody097;
+  for (const key of ['cache_control', 'cacheControl', null]) {
+    const body = key ? { ...explicit, [key]: cache_control } : explicit;
+    const next = { ...body, messages: [{ role: 'user', content: 'Changed ' + body.messages[0].content }, ...body.messages.slice(1)] };
+    const store = core.createSessionStore();
+    core.ingestFetchLogs(store, [mixedLog097(next, ts097), mixedLog097(body, ts097 - 60000)], room097);
+    assert.equal(store.mainHistory.length, 2);
+    const entry = store.mainHistory[0];
+    assert.equal(entry.diff.firstDiff.segIndex, 1);
+    assert.ok(entry.diff.prefixMatchPct < 70);
+    assert.equal(entry.lastBpIdx, key ? 3 : 0);
+    assert.equal(entry.diff.causeCode, key ? 'prefix_mutated' : 'after_breakpoint_ok');
+    assert.equal(entry.diff.afterBreakpoint, !key);
+    const nowMs = ts097 + (key ? 300000 : 3600000) - 40000;
+    const status = core.evaluateGuardStatus(store.mainHistory, cfg097, room097, { nowMs });
+    assert.equal(status.ttlInfo.remainingMs, 40000);
+    assert.equal(status.severity === 'warn', Boolean(key));
+    const alarm = core.evaluateTtlAlarmState(store, store.mainHistory, cfg097, room097, nowMs);
+    assert.equal(alarm.shouldShow, !key);
+    assert.equal(alarm.reason, key ? 'guard_warn_active' : 'fired');
+  }
+});
+
+test('T383: automatic boundary skips empty and thinking-only tails without inventing explicit pins', () => {
+  const messages = [
+    ...body097.messages,
+    { role: 'assistant', content: [{ type: 'text', text: 'Cacheable reply.' }, { type: 'thinking', thinking: 'note' }] },
+    { role: 'user', content: [{ type: 'text', text: '' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'note' }, { type: 'redacted_thinking', data: 'x' }] },
+  ];
+  const auto = parse097({ ...mixedBody097, messages });
+  const explicit = parse097({ ...mixedBody097, messages, cache_control: undefined });
+  assert.equal(auto.lastBpIdx, 4);
+  assert.equal(explicit.lastBpIdx, 0);
+  assert.equal(auto.cacheControlCount, 2);
+  assert.deepEqual(auto.segments, explicit.segments);
+  assert.equal(auto.segments[4].hasCachePoint, false);
+  assert.equal(auto.segments[0].hasCachePoint, true);
+  assert.ok(auto.segments.every((s) => !s.text.includes('[cc:')));
+});
+
+const split097 = { ephemeral_5m_input_tokens: 2000, ephemeral_1h_input_tokens: 1000 };
+test('T384: upper-bound writes qualify only the contributing session and room expenditure summaries', () => {
+  const bounded = ingest097(mixedBody097, ts097);
+  const split = ingest097(mixedBody097, ts097 + 1000, split097);
+  const other = { ...split, chatKey: 'char1:split' };
+  const history = [split, bounded, other];
+  for (const key of [room097, other.chatKey, 'char1:empty']) {
+    const status = core.evaluateGuardStatus(history, cfg097, key);
+    assert.equal(status.totalSpendIsUpperBound, true);
+    assert.equal(status.chatSpendIsUpperBound, key === room097);
+    const useBound = key !== other.chatKey;
+    const amount = core.formatUsd(status.chatMeasuredCount ? status.chatSpendUsd : status.totalSpendUsd);
+    const safe = core.buildSafeDiagnosticReport(history, status, cfg097, key).split('\n').find((line) => line.includes('연속 저적중:'));
+    const consult = core.buildAiConsultExport(history, status, cfg097, key).split('\n').find((line) => line.includes('누적 캐시 히트:'));
+    for (const line of [safe, consult]) {
+      assert.ok(line.includes((useBound ? '추정 요금 상한 ' : '실측 ') + amount + ' / 비캐시'), line);
+      assert.equal(line.includes('실측 ' + amount), !useBound);
+    }
+  }
+  const reported = { ...bounded, usage: { ...bounded.usage, reportedCostUsd: 0.018 } };
+  const clean = core.evaluateGuardStatus([reported, split, { ...bounded, usageSuspicious: true }], cfg097, room097);
+  assert.equal(clean.totalSpendIsUpperBound, false);
+  assert.equal(clean.chatSpendIsUpperBound, false);
+  assert.equal(clean.chatSpendUsd, 0.018 + core.estimateTurnCostMetrics(split).totalCostUsd);
+});
+
+await asyncTest('T385: dashboard expenditure card distinguishes upper bounds from split writes', async () => {
+  for (const split of [undefined, split097]) {
+    const h = createMockRuntimeHarness({ fetchLogs: [mixedLog097(mixedBody097, Date.now() - 10000, split)] });
+    try {
+      await h.bootSettle();
+      await h.openDashboard();
+      await h.flushMicrotasks();
+      const card = h.mockDocument.body.innerHTML.match(/<div class="ag-card-sub">([^<]*\/ 비캐시 [^<]*)<\/div>/);
+      assert.ok(card, 'Expected the aggregate expenditure card');
+      assert.equal(card[1], split ? '실측 $0.021 / 비캐시 $0.060' : '추정 요금 상한 $0.026 / 비캐시 $0.060');
+    } finally {
+      await h.triggerUnload();
     }
   }
 });

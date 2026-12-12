@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.9.6
+//@version 0.9.7
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.9.6';
+  const PLUGIN_VERSION = '0.9.7';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -629,7 +629,14 @@
       Math.max(0, Number(u.outputTokens) || 0) +
       (thoughtIncludedInOutput ? 0 : Math.max(0, Number(u.thoughtTokens) || 0));
 
-    const writeRate = entry.cacheControlTtl === '1h' ? p.write1h : p.write;
+    // 혼합 TTL의 쓰기 토큰 배분을 모르면 1h 단가로 상한을 추정한다.
+    const mixedWrites = entry.hasMixedCacheControlTtl && createTok > 0;
+    const split = mixedWrites && u.cacheCreationByTtl;
+    const hasSplit = split && split['5m'] + split['1h'] === createTok;
+    const writeRate = hasSplit
+      ? (split['5m'] * p.write + split['1h'] * p.write1h) / createTok
+      : (mixedWrites || normalizeCacheControlTtl(entry.cacheControlTtl) === '1h') ? p.write1h : p.write;
+    const writeMeta = mixedWrites ? { mixedWritePricing: hasSplit ? 'split' : 'upper_bound' } : {};
     let inputCostUsd = (uncachedTok * p.in + cachedTok * p.read + createTok * writeRate) / 1e6;
     let uncachedInputCostUsd = (promptTok * p.in) / 1e6;
     let outputCostUsd = (outTok * (p.out ?? p.in * 4)) / 1e6;
@@ -696,6 +703,7 @@
         netSavedUsd,
         writeExtraUsd,
         missedExtraUsd,
+        ...writeMeta,
         costSource: 'reported',
         reportedCostUsd: reported,
       };
@@ -710,6 +718,7 @@
       netSavedUsd,
       writeExtraUsd,
       missedExtraUsd,
+      ...writeMeta,
       costSource: 'estimated',
       reportedCostUsd: null,
     };
@@ -936,15 +945,31 @@
   // 2. 요청 본문 분류 & 세그먼트 정규화 (URL 도메인 비의존)
   // =========================================================================
 
-  function extractCacheControlMeta(obj) {
+  function normalizeCacheControlTtl(ttl) {
+    const value = String(ttl ?? '').trim().toLowerCase();
+    return value === '1h' || value === '3600s' ? '1h' : '5m';
+  }
+
+  function formatCacheControlTtl(entry, cost) {
+    if (!entry.hasMixedCacheControlTtl) return entry.cacheControlTtl || '';
+    const pricing = cost?.mixedWritePricing;
+    const note = pricing === 'upper_bound' ? ' · 쓰기 1h 단가 상한 추정' : pricing === 'split' ? ' · 구간별 쓰기 단가 적용' : '';
+    return '5m/1h 혼합 · 최단 5m 기준' + note;
+  }
+
+  function extractCacheControlMeta(obj, observed) {
     if (!obj || typeof obj !== 'object') return { has: false, ttl: null };
     const cc = obj.cache_control || obj.cacheControl;
     if (!cc) return { has: false, ttl: null };
-    const ttl = typeof cc === 'object' && cc.ttl ? String(cc.ttl) : '5m';
+    const ttl = normalizeCacheControlTtl(cc.ttl);
+    if (observed) {
+      observed.count++;
+      observed.ttls.add(ttl);
+    }
     return { has: true, ttl };
   }
 
-  function flattenContentValue(val) {
+  function flattenContentValue(val, observed) {
     if (val == null) return { text: '', hasCachePoint: false, cacheTtl: null };
     if (typeof val === 'string') return { text: val, hasCachePoint: false, cacheTtl: null };
     if (Array.isArray(val)) {
@@ -958,10 +983,10 @@
           continue;
         }
         if (typeof item === 'object') {
-          const cc = extractCacheControlMeta(item);
+          const cc = extractCacheControlMeta(item, observed);
           if (cc.has) {
             hasCachePoint = true;
-            cacheTtl = cc.ttl || cacheTtl;
+            if (cacheTtl !== '5m') cacheTtl = cc.ttl;
           }
           // Gemini thought 파트를 일반 text 분기보다 먼저 처리 (dead branch 해결)
           if (item.thought === true) {
@@ -973,10 +998,10 @@
           } else if (typeof item.content === 'string') {
             parts.push(item.content);
           } else if (Array.isArray(item.content)) {
-            const sub = flattenContentValue(item.content);
+            const sub = flattenContentValue(item.content, observed);
             if (sub.hasCachePoint) {
               hasCachePoint = true;
-              cacheTtl = sub.cacheTtl || cacheTtl;
+              if (cacheTtl !== '5m') cacheTtl = sub.cacheTtl;
             }
             parts.push(sub.text);
           } else if (item.inlineData || item.inline_data) {
@@ -1005,14 +1030,14 @@
       return { text: parts.join('\n'), hasCachePoint, cacheTtl };
     }
     if (typeof val === 'object') {
-      const cc = extractCacheControlMeta(val);
+      const cc = extractCacheControlMeta(val, observed);
       if (typeof val.text === 'string') return { text: val.text, hasCachePoint: cc.has, cacheTtl: cc.ttl };
       if (Array.isArray(val.parts)) {
-        const sub = flattenContentValue(val.parts);
+        const sub = flattenContentValue(val.parts, observed);
         return {
           text: sub.text,
           hasCachePoint: cc.has || sub.hasCachePoint,
-          cacheTtl: cc.ttl || sub.cacheTtl,
+          cacheTtl: sub.cacheTtl === '5m' ? '5m' : cc.ttl || sub.cacheTtl,
         };
       }
       return { text: JSON.stringify(val), hasCachePoint: cc.has, cacheTtl: cc.ttl };
@@ -1939,9 +1964,9 @@
     let format = 'unknown';
     const model = String(body.model || extractModelFromUrl(urlStr) || '').trim();
     const streamRequested = Boolean(body.stream) || /streamGenerateContent/i.test(urlStr);
-    let cacheControlCount = 0;
+    const observed = { count: 0, ttls: new Set() };
+    const hasTopLevelCacheControl = extractCacheControlMeta(body, observed).has;
     let hasExplicitCache = false;
-    let detectedTtl = null;
     const cacheRetention = normalizeCacheRetention(body.prompt_cache_retention ?? body.promptCacheRetention);
     let rawMeta = null;
 
@@ -1958,15 +1983,10 @@
           text: String(explicitCacheVal),
           hasCachePoint: true,
         });
-        cacheControlCount++;
       }
       const sysInst = body.systemInstruction || body.system_instruction;
       if (sysInst) {
-        const flat = flattenContentValue(sysInst.parts || sysInst);
-        if (flat.hasCachePoint) {
-          cacheControlCount++;
-          detectedTtl = flat.cacheTtl || detectedTtl;
-        }
+        const flat = flattenContentValue(sysInst.parts || sysInst, observed);
         if (flat.text) {
           segments.push({
             index: segments.length,
@@ -1990,11 +2010,7 @@
       for (let i = 0; i < contentsArr.length; i++) {
         const item = contentsArr[i] || {};
         const role = String(item.role || 'user');
-        const flat = flattenContentValue(item.parts ?? item.content ?? '');
-        if (flat.hasCachePoint) {
-          cacheControlCount++;
-          detectedTtl = flat.cacheTtl || detectedTtl;
-        }
+        const flat = flattenContentValue(item.parts ?? item.content ?? '', observed);
         segments.push({
           index: segments.length,
           role,
@@ -2065,11 +2081,7 @@
       format = looksAnthropic ? 'anthropic' : 'openai';
 
       if (body.system !== undefined) {
-        const flat = flattenContentValue(body.system);
-        if (flat.hasCachePoint) {
-          cacheControlCount++;
-          detectedTtl = flat.cacheTtl || detectedTtl;
-        }
+        const flat = flattenContentValue(body.system, observed);
         if (flat.text) {
           segments.push({
             index: segments.length,
@@ -2082,16 +2094,10 @@
       }
       if (Array.isArray(body.tools) && body.tools.length > 0) {
         const toolStr = JSON.stringify(body.tools);
-        let toolCpCount = 0;
+        let hasCp = false;
         for (const tool of body.tools) {
-          const cc = extractCacheControlMeta(tool);
-          if (cc.has) {
-            toolCpCount++;
-            detectedTtl = cc.ttl || detectedTtl;
-          }
+          if (extractCacheControlMeta(tool, observed).has) hasCp = true;
         }
-        const hasCp = toolCpCount > 0;
-        if (hasCp) cacheControlCount += toolCpCount;
         segments.push({
           index: segments.length,
           role: 'tools',
@@ -2103,7 +2109,7 @@
       for (let i = 0; i < body.messages.length; i++) {
         const msg = body.messages[i] || {};
         const role = String(msg.role || 'user');
-        const flat = flattenContentValue(msg.content);
+        const flat = flattenContentValue(msg.content, observed);
         const extras = [];
         if (msg.name) extras.push(`[name:${msg.name}]`);
         if (msg.tool_call_id) extras.push(`[tool_call_id:${msg.tool_call_id}]`);
@@ -2112,12 +2118,7 @@
           extras.push(`[tool_calls:${JSON.stringify(msg.tool_calls)}]`);
         }
         const combinedText = extras.length > 0 ? (flat.text ? `${flat.text}\n${extras.join('\n')}` : extras.join('\n')) : flat.text;
-        const msgCc = extractCacheControlMeta(msg);
-        const hasCp = msgCc.has || flat.hasCachePoint;
-        if (hasCp) {
-          cacheControlCount++;
-          detectedTtl = msgCc.ttl || flat.cacheTtl || detectedTtl;
-        }
+        const hasCp = extractCacheControlMeta(msg, observed).has || flat.hasCachePoint;
         segments.push({
           index: segments.length,
           role,
@@ -2147,11 +2148,7 @@
       }
       const sysBlock = body.instructions ?? body.system_instruction;
       if (sysBlock) {
-        const flatSys = flattenContentValue(sysBlock);
-        if (flatSys.hasCachePoint) {
-          cacheControlCount++;
-          detectedTtl = flatSys.cacheTtl || detectedTtl;
-        }
+        const flatSys = flattenContentValue(sysBlock, observed);
         if (flatSys.text) {
           segments.push({
             index: segments.length,
@@ -2175,11 +2172,7 @@
       for (let i = 0; i < items.length; i++) {
         const item = items[i] || {};
         const role = String(item.role || item.type || 'user');
-        const flat = flattenContentValue(item.content ?? item.text ?? item);
-        if (flat.hasCachePoint) {
-          cacheControlCount++;
-          detectedTtl = flat.cacheTtl || detectedTtl;
-        }
+        const flat = flattenContentValue(item.content ?? item.text ?? item, observed);
         segments.push({
           index: segments.length,
           role,
@@ -2199,12 +2192,24 @@
     const sysText = segments[0]?.text || '';
     const systemHash = `${sysText.length}:${fnv1aHex(sysText.slice(0, 1500))}${fnv1aHex(sysText.slice(-1500))}`;
     const bodyHash = fnv1aHex(
-      `${format}|${model}|${totalChars}|${segments.length}|${segments.map((s) => `${s.role}:${s.hasCachePoint ? 1 : 0}:${fnv1aHex(s.text)}`).join(',')}`
+      `${format}|${model}|${totalChars}|${segments.length}|${hasTopLevelCacheControl ? 'top|' : ''}${segments.map((s) => `${s.role}:${s.hasCachePoint ? 1 : 0}:${fnv1aHex(s.text)}`).join(',')}`
     );
 
     const lastBpIdx = (() => {
+      // 자동 핀은 마지막 캐시 가능 블록까지 보호한다. 명시적 핀과 본문은 그대로 둔다.
+      const automatic = format === 'anthropic' && hasTopLevelCacheControl;
+      const firstMessageIdx = automatic ? segments.length - body.messages.length : -1;
       for (let i = segments.length - 1; i >= 0; i--) {
         if (segments[i].hasCachePoint) return i;
+        if (!automatic || !segments[i].text.trim()) continue;
+        if (i < firstMessageIdx) return i;
+        const content = body.messages[i - firstMessageIdx]?.content;
+        const blocks = Array.isArray(content) ? content : [content];
+        if (blocks.some((block) => {
+          if (typeof block === 'string') return block.trim().length > 0;
+          if (!block || typeof block !== 'object' || block.type === 'thinking' || block.type === 'redacted_thinking') return false;
+          return block.type !== 'text' || (typeof block.text === 'string' && block.text.trim().length > 0);
+        })) return i;
       }
       return -1;
     })();
@@ -2218,7 +2223,8 @@
     const pluginSig = extractPluginSignature({ format, model: modelName, segments, segmentCount: segments.length }, body);
     const explicitCheck = detectExplicitPluginPrompt(segments, totalChars, assistantTurns, pluginSig.instText);
 
-    const cacheBreakpointCount = Math.max(0, cacheControlCount - (hasExplicitCache ? 1 : 0));
+    const cacheBreakpointCount = observed.count;
+    const cacheControlCount = cacheBreakpointCount + (hasExplicitCache ? 1 : 0);
 
     const baseReq = {
       format,
@@ -2228,7 +2234,10 @@
       cacheBreakpointCount,
       hasExplicitCache,
       cacheRetention,
-      cacheControlTtl: detectedTtl,
+      hasTopLevelCacheControl,
+      cacheControlTtl: observed.ttls.has('5m') ? '5m' : observed.ttls.has('1h') ? '1h' : null,
+      hasMixedCacheControlTtl: observed.ttls.size > 1,
+      cacheControlTtls: [...observed.ttls],
       lastBpIdx,
       segments,
       segmentCount: segments.length,
@@ -2400,6 +2409,11 @@
             acc.baseInputTokens = bi;
             acc.cachedTokens = cr;
             acc.cacheCreationTokens = cc;
+            const shortWrites = safeNum(u.cache_creation?.ephemeral_5m_input_tokens, null);
+            const longWrites = safeNum(u.cache_creation?.ephemeral_1h_input_tokens, null);
+            if (shortWrites != null && longWrites != null && shortWrites >= 0 && longWrites >= 0 && shortWrites + longWrites === cc) {
+              acc.cacheCreationByTtl = { '5m': shortWrites, '1h': longWrites };
+            }
             acc.promptTokens = bi + cr + cc;
           }
           if (out != null && out > 0) acc.outputTokens = out;
@@ -4147,11 +4161,9 @@
       if (hasExplicitCache) return null;
       if (latestMain.format === 'anthropic' || bpCount > 0) {
         if (validUsage ? !hasMeasuredCacheActivity : bpCount === 0) return null;
-        ttlMs =
-          latestMain.cacheControlTtl === '1h' || latestMain.cacheControlTtl === '3600s'
-            ? 60 * 60 * 1000
-            : 5 * 60 * 1000;
-        kind = 'strict';
+        ttlMs = normalizeCacheControlTtl(latestMain.cacheControlTtl) === '1h' && !latestMain.hasMixedCacheControlTtl
+          ? 60 * 60 * 1000
+          : 5 * 60 * 1000;
       } else if (latestMain.format === 'gemini' || latestMain.format === 'gemini_interactions') {
         if (effTokens < minCacheTokens && !hasMeasuredCacheActivity) return null;
         isImplicitElapsed = true;
@@ -4173,6 +4185,9 @@
 
     const effNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
     const elapsed = Math.max(0, effNow - latestMain.ts);
+    const timestampUncertain = latestMain.hasRealLogTs === false;
+    const timeHint = timestampUncertain ? ' (요청 시각 미상 · 로그 감지 시간 기준 추정)' : '';
+    if (timestampUncertain && kind === 'strict') kind = 'estimated';
     if (isImplicitElapsed) {
       return {
         ttlMs: null,
@@ -4182,9 +4197,10 @@
         expiringSoon: false,
         kind: 'elapsed',
         countdown: '',
-        label: `경과 ${formatElapsedCompact(elapsed)}`,
+        timestampUncertain,
+        label: `경과 ${formatElapsedCompact(elapsed)}${timestampUncertain ? ' (시간 추정)' : ''}`,
         chipText: formatElapsedChipText(elapsed),
-        tooltip: '마지막 메인 요청 이후 경과 시간 (암시적 캐시는 서버 부하·라우팅에 따라 유지 시간이 변동됩니다)',
+        tooltip: '마지막 메인 요청 이후 경과 시간 (암시적 캐시는 서버 부하·라우팅에 따라 유지 시간이 변동됩니다)' + timeHint,
         effTokens,
       };
     }
@@ -4197,20 +4213,24 @@
           ? Math.max(0, alarmLeadSec)
           : 45;
     const leadMs = leadSec * 1000;
-    const expiringSoon = leadMs > 0 && remainingMs > 0 && remainingMs <= leadMs;
+    const expiringSoon = !timestampUncertain && leadMs > 0 && remainingMs > 0 && remainingMs <= leadMs;
     const countdown = formatCountdown(remainingMs);
-    const label = expired
-      ? kind === 'estimated'
-        ? '캐시 만료 (추정)'
-        : '캐시 TTL 만료됨'
-      : kind === 'estimated'
-        ? `캐시 ~${countdown} (추정)`
-        : `캐시 TTL ${countdown}`;
     const chipText = formatTtlChipText(remainingMs, kind);
-    const tooltip =
-      kind === 'estimated'
-        ? '암시적 캐시 유지 시간 추정치 (서버 부하에 따라 변동 가능)'
-        : '캐시 TTL 카운트다운';
+    const mixedTtl = kind !== 'manual' && Boolean(latestMain.hasMixedCacheControlTtl);
+    let label, tooltip;
+    if (kind === 'manual') {
+      label = expired ? '수동 참고 시간 종료' : `수동 참고 시간 ${countdown}`;
+      tooltip = '직접 설정한 참고용 타이머입니다. 실제 캐시 유지 여부는 제공사와 요청 내용에 따라 달라집니다.';
+    } else if (mixedTtl) {
+      label = expired ? '혼합 TTL · 최단 시간 종료' : `혼합 TTL · 최단 ${countdown}`;
+      tooltip = '5m/1h 혼합 요청의 최단 TTL(5m) 기준입니다. 1h 구간은 더 오래 유지될 수 있습니다.';
+    } else if (kind === 'estimated') {
+      label = (expired ? '캐시 만료' : `캐시 ~${countdown}`) + (timestampUncertain ? '' : ' (추정)');
+      tooltip = timestampUncertain ? '캐시 유지 시간 추정치' : '암시적 캐시 유지 시간 추정치 (서버 부하에 따라 변동 가능)';
+    } else {
+      label = expired ? '캐시 TTL 만료됨' : `캐시 TTL ${countdown}`;
+      tooltip = '캐시 TTL 카운트다운';
+    }
 
     return {
       ttlMs,
@@ -4219,9 +4239,11 @@
       expiringSoon,
       kind,
       countdown,
-      label,
+      timestampUncertain,
+      mixedTtl,
+      label: timestampUncertain ? label + ' (시간 추정)' : label,
       chipText,
-      tooltip,
+      tooltip: tooltip + timeHint,
       effTokens,
     };
   }
@@ -4230,6 +4252,22 @@
     const remMs = Math.max(0, Number(ttlInfo?.remainingMs) || 0);
     const remSec = Math.max(5, Math.ceil(remMs / 5000) * 5);
     const tokStr = formatNumber(effTokens);
+    if (ttlInfo?.kind === 'manual') {
+      return {
+        remSec,
+        shortTitle: chibiTone ? `삐삐! 참고 시간 ${remSec}초 남았슴니다!` : `수동 참고 시간 종료 ${remSec}초 전`,
+        bubbleText: chibiTone
+          ? `설정한 참고 시간이 곧 끝남니다! 실제 캐시 유지 여부는 제공사와 요청 내용에 따라 달라짐니다. (~${tokStr} tok)`
+          : `설정한 참고 시간이 곧 끝납니다. 실제 캐시 유지 여부는 제공사와 요청 내용에 따라 달라집니다. (~${tokStr} tok)`,
+      };
+    }
+    if (ttlInfo?.mixedTtl) {
+      return {
+        remSec,
+        shortTitle: `혼합 TTL · 5분 구간 만료 ${remSec}초 전`,
+        bubbleText: `1시간 구간은 더 오래 유지될 수 있습니다. (~${tokStr} tok)`,
+      };
+    }
     const isEst = ttlInfo?.kind === 'estimated';
     if (isEst) {
       if (chibiTone) {
@@ -4288,6 +4326,8 @@
     if (!latest || typeof latest.ts !== 'number' || !Number.isFinite(latest.ts) || latest.ts <= 0) {
       return empty('no_eligible_turn');
     }
+    if (latest.truncatedRawOnly === true) return empty('truncated_raw_only', { entryId: latest.id });
+    if (latest.hasRealLogTs === false) return empty('timestamp_uncertain', { entryId: latest.id });
 
     const evalNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
 
@@ -4406,6 +4446,11 @@
     return kind;
   }
 
+  function aggregateSpendLabel(status, useChatScope) {
+    const upperBound = useChatScope ? status.chatSpendIsUpperBound : status.totalSpendIsUpperBound;
+    return upperBound ? '추정 요금 상한' : '실측';
+  }
+
   function evaluateGuardStatus(history, config, activeChatKey, opts) {
     const scope = opts?.scope || 'main';
     const isPluginScope = scope === 'plugin';
@@ -4425,6 +4470,7 @@
     let totalNetSavedUsd = 0;
     let totalWriteExtraUsd = 0;
     let totalSpendUsd = 0;
+    let totalSpendIsUpperBound = false;
     let totalUncachedSpendUsd = 0;
     for (const t of validMeasuredMain) {
       const cm = estimateTurnCostMetrics(t);
@@ -4432,6 +4478,7 @@
       totalNetSavedUsd += cm.netSavedUsd;
       totalWriteExtraUsd += cm.writeExtraUsd;
       totalSpendUsd += cm.totalCostUsd;
+      if (cm.costSource !== 'reported' && cm.mixedWritePricing === 'upper_bound') totalSpendIsUpperBound = true;
       const uncachedTurn =
         cm.costSource === 'reported' && cm.uncachedInputCostUsd === 0 && cm.outputCostUsd === 0 && cm.totalCostUsd > 0
           ? cm.totalCostUsd
@@ -4446,6 +4493,7 @@
     let chatNetSavedUsd = 0;
     let chatWriteExtraUsd = 0;
     let chatSpendUsd = 0;
+    let chatSpendIsUpperBound = false;
     let chatUncachedSpendUsd = 0;
     for (const t of validMeasuredChat) {
       const cm = estimateTurnCostMetrics(t);
@@ -4453,6 +4501,7 @@
       chatNetSavedUsd += cm.netSavedUsd;
       chatWriteExtraUsd += cm.writeExtraUsd;
       chatSpendUsd += cm.totalCostUsd;
+      if (cm.costSource !== 'reported' && cm.mixedWritePricing === 'upper_bound') chatSpendIsUpperBound = true;
       const uncachedTurn =
         cm.costSource === 'reported' && cm.uncachedInputCostUsd === 0 && cm.outputCostUsd === 0 && cm.totalCostUsd > 0
           ? cm.totalCostUsd
@@ -4466,6 +4515,7 @@
       totalNetSavedUsd,
       totalWriteExtraUsd,
       totalSpendUsd,
+      totalSpendIsUpperBound,
       totalUncachedSpendUsd,
       chatMeasuredCount,
       chatSavedTokens,
@@ -4473,6 +4523,7 @@
       chatNetSavedUsd,
       chatWriteExtraUsd,
       chatSpendUsd,
+      chatSpendIsUpperBound,
       chatUncachedSpendUsd,
     };
 
@@ -7717,6 +7768,9 @@
         hasExplicitCache: Boolean(req.hasExplicitCache),
         cacheRetention: req.cacheRetention || null,
         cacheControlTtl: req.cacheControlTtl,
+        hasTopLevelCacheControl: Boolean(req.hasTopLevelCacheControl),
+        hasMixedCacheControlTtl: Boolean(req.hasMixedCacheControlTtl),
+        cacheControlTtls: req.cacheControlTtls || [],
         lastBpIdx: req.lastBpIdx,
         segmentCount: req.segmentCount,
         totalChars: req.totalChars,
@@ -8008,7 +8062,7 @@
       `- 상태: ${redactSensitiveText(status.shortTitle)}`,
       `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : '미측정(스트리밍)'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
-      `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${formatUsd(effSavedUsd)}${effWriteExtraUsd > 0.0001 ? ` (순절감 ${formatUsd(effNetSavedUsd)})` : ''}${effUncachedUsd > 0.00001 ? ` · 실측 ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
+      `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${formatUsd(effSavedUsd)}${effWriteExtraUsd > 0.0001 ? ` (순절감 ${formatUsd(effNetSavedUsd)})` : ''}${effUncachedUsd > 0.00001 ? ` · ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
     ];
     lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: false, includeHook: true, includeExtras: true }));
     if (!isPluginLaneScope && opts?.assistSummary) {
@@ -8054,7 +8108,8 @@
           : t.diff?.comparable
             ? `프리픽스 ${formatPct(t.diff.prefixMatchPct)} (문자${pTokPart})`
             : '기준 턴';
-      const bpTxt = t.format === 'anthropic' ? `, cache_control=${t.cacheControlCount}` : '';
+      const bpTxt = (t.format === 'anthropic' ? `, cache_control=${t.cacheControlCount}` : '') +
+        (t.hasMixedCacheControlTtl ? ` (TTL ${formatCacheControlTtl(t)})` : '');
       const reasonTag = formatAuxReasonTag(t.auxReason);
       const reasonTxt = reasonTag ? ` | 분류: ${reasonTag}` : '';
       const diffLoc = t.diff?.firstDiff
@@ -8290,7 +8345,7 @@
       `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : '미측정 (스트리밍 응답 미기록 또는 기준 턴)'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
       `- 연속 저적중 경보: ${status.lowStreak} / ${config.cacheWarnStreak}턴 (기준 ${config.cacheWarnPct}% 미만)`,
-      `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${formatNumber(effSavedTokens)} tok · 추정 절감액: ${formatUsd(effSavedUsd)}${effUncachedUsd > 0.00001 ? ` · 지출: 실측 ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}` : ''}${effWriteExtraUsd > 0.0001 ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
+      `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${formatNumber(effSavedTokens)} tok · 추정 절감액: ${formatUsd(effSavedUsd)}${effUncachedUsd > 0.00001 ? ` · 지출: ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}` : ''}${effWriteExtraUsd > 0.0001 ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
     ];
 
     if (status.noCacheControlWarn) {
@@ -8385,7 +8440,7 @@
           costText = `실청구 ${formatUsd(cost.totalCostUsd)} (OpenRouter 실측 · 단가표 미등록 모델)`;
         } else {
           const uncachedTotalUsd = cost.uncachedInputCostUsd + cost.outputCostUsd;
-          const totalLabel = cost.costSource === 'reported' ? '실청구 총요금' : '실측 총요금';
+          const totalLabel = cost.costSource === 'reported' ? '실청구 총요금' : cost.mixedWritePricing === 'upper_bound' ? '추정 총요금 상한' : '실측 총요금';
           const costParts = [
             `${totalLabel} ${formatUsd(cost.totalCostUsd)}`,
             `비캐시 가정 ${formatUsd(uncachedTotalUsd)}`,
@@ -8423,7 +8478,7 @@
         '',
         `### 턴 ${i + 1} (${timeStr}${gapStr ? ` · 직전 턴 경과: ${gapStr}` : ''}) — ${formatMdInlineCode(redactSensitiveText(t.model))} (${t.format})`,
         `- 엔드포인트: ${formatMdInlineCode(maskHostForShare(t.urlHost))} · HTTP ${t.status ?? '?'} · 스트리밍 요청=${t.streamRequested ? 'Y' : 'N'} · 리롤=${t.isReroll ? 'Y' : 'N'} · 멀티모달=${t.hasMultimodal ? 'Y' : 'N'}${turnTruncTag}${turnReasonTag ? ` · 분류=${formatMdInlineCode(turnReasonTag)}` : ''} · 세그먼트=${t.segmentCount}개 (~${formatNumber(t.estTokens)} tok, ${formatNumber(t.totalChars)}자)`,
-        `- 캐시 핀(cache_control): ${t.cacheControlCount}개${t.cacheControlTtl ? ` (TTL ${t.cacheControlTtl})` : ''}`,
+        `- 캐시 핀(cache_control): ${t.cacheControlCount}개${t.cacheControlTtl ? ` (TTL ${formatCacheControlTtl(t, cost)})` : ''}`,
         ...(switchNotes.length > 0 ? [`- 전환 감지: ${switchNotes.join(' / ')}`] : []),
         `- 서버 Usage: ${usageLine}`,
         `- 프리픽스 일치: ${prefixLine} · 비용 추정: ${costText}`,
@@ -21874,7 +21929,7 @@
       }, 3200);
     }
 
-    function buildDashboardBannersHtml(ctx) {
+    function buildDashboardBannersHtml(ctx, assistActive) {
       const { activePluginLane, isPluginSummaryView, isPluginSubLaneView, st, isPrefixWatchMode, buildScopeExportOpts } = ctx;
       let bannersHtml = '';
       if (showConsultExport) {
@@ -21995,11 +22050,28 @@
         const dz = st.deadzoneDiag;
         const cls = dz.level === 'confirmed' ? 'ag-banner-danger' : 'ag-banner-warn';
         const dzDetail = String(dz.summary || '').replace(/^(?:Gemini 4 2,049 토큰 데드존 (?:초과|근접) (?:확정|위험|의심)\s*—\s*)/, '');
+        const curChatState = assistChatStates.get(lastKnownChatKey);
+        const rolledBack = Boolean(assistConfig.modules.promoteStaticToSystem && curChatState?.systemPromotionState?.autoRolledBack);
+        const relocation = '<b>2. Depth·장기기억 꼬리 재배치(정적 앵커 내장)</b>';
+        const safetyNet = '<b>5. 체크포인트 #1 안전망</b>';
+        const trimTail = '<b>꼬리 내역</b>에서 가장 큰 외부 주입 항목(LTM 검색량·작가의 노트·동적 지시)의 토큰 예산을 줄여 주세요.';
+        let guidance;
+        if (!assistActive || !assistConfig.modules.tailRelocation) {
+          guidance = `<b>[캐시 보정]</b> 탭의 ${relocation}를 켜면 불변 규칙 카드를 앞단에 1회 고정해 꼬리를 2,049 미만으로 유지하며, 대형 <code>user #1</code> 블록이 있다면 ${safetyNet}(선택)도 함께 사용할 수 있습니다.`;
+        } else if (!assistConfig.modules.promoteStaticToSystem || rolledBack) {
+          const advice = rolledBack
+            ? `${safetyNet}은 자동 롤백되었습니다. 대형 <code>user #1</code> 정적 블록이 있다면 5번을 껐다 켜서 재시도하거나`
+            : `대형 <code>user #1</code> 정적 블록이 있다면 ${safetyNet}(선택)을 켜거나`;
+          guidance = `${relocation}는 이미 켜져 있습니다. ${advice} ${trimTail}`;
+        } else {
+          const tailStatus = dz.level === 'confirmed' ? '초과합니다' : '초과할 수 있습니다';
+          guidance = `${relocation}와 ${safetyNet}이 모두 켜져 있습니다. 매 턴 바뀌는 동적 꼬리 자체가 2,049 토큰을 ${tailStatus}. ${trimTail}`;
+        }
         bannersHtml += `
           <div class="ag-banner ${cls}">
             <strong>Gemini 4 2,049 토큰 데드존 초과 ${dz.level === 'confirmed' ? '확정' : '위험'}:</strong>
             ${escapeHtml(dzDetail)}.
-            <b>[캐시 보정]</b> 탭의 정적 앵커 억제(M2)를 켜면 불변 규칙 카드를 앞단에 1회 고정해 꼬리를 2,049 미만으로 유지하며, 대형 <code>user #1</code> 블록이 있다면 체크포인트 #1 승격(선택)도 함께 사용할 수 있습니다.
+            ${guidance}
           </div>`;
       } else if (activeLaneId === 'main' && st.deadzoneDiag?.transitionSuppressed) {
         bannersHtml += `
@@ -22267,7 +22339,7 @@
               <div class="ag-card">
                 <div class="ag-card-label">${useChatScope ? '이번 챗 캐시 절감' : '추정 캐시 절감액'}</div>
                 <div class="ag-card-val" style="color:#86efac;">${formatUsd(headlineUsd)}${savePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${savePct}%)</span>` : ''}</div>
-                <div class="ag-card-sub">${cardUncachedUsd > 0.00001 ? `실측 ${formatUsd(cardSpendUsd)} / 비캐시 ${formatUsd(cardUncachedUsd)}` : '주요 모델 단가 기준'}</div>
+                <div class="ag-card-sub">${cardUncachedUsd > 0.00001 ? `${aggregateSpendLabel(st, useChatScope)} ${formatUsd(cardSpendUsd)} / 비캐시 ${formatUsd(cardUncachedUsd)}` : '주요 모델 단가 기준'}</div>
                 ${hasWriteExtra ? `<div class="ag-card-sub">${showNetHeadline ? `총할인 ${formatUsd(cardSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}` : `순절감 ${formatUsd(cardNetSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}`}</div>` : ''}
               </div>
             </div>`;
@@ -22485,7 +22557,7 @@
                           <span><b>모델:</b> ${escapeHtml(item.model)}</span>
                           <span><b>호스트:</b> ${escapeHtml(item.urlHost)}</span>
                           <span><b>세그먼트:</b> ${item.segmentCount}개 (~${formatNumber(item.estTokens)} tok)</span>
-                          <span><b>cache_control:</b> ${item.cacheControlCount}개${item.cacheControlTtl ? ` (${escapeHtml(item.cacheControlTtl)})` : ''}</span>
+                          <span><b>cache_control:</b> ${item.cacheControlCount}개${item.cacheControlTtl ? ` (${escapeHtml(formatCacheControlTtl(item, costM))})` : ''}</span>
                           ${
                             u.found
                               ? (() => {
@@ -22494,7 +22566,7 @@
                                     isReported && getPricingForModel(item.model, item.format, item.ts).isFallback;
                                   const costPart = isFallbackReported
                                     ? `<b>실청구:</b> ${formatUsd(costM.totalCostUsd)}`
-                                    : `<b>${isReported ? '실청구 요금' : '실측 요금'}:</b> ${isReported ? '' : '~'}${formatUsd(costM.totalCostUsd)} (출력·추론 ${isReported ? '' : '~'}${formatUsd(costM.outputCostUsd)}) · <b>절감:</b> ${formatUsd(costM.savedUsd)}${costM.writeExtraUsd > 0.0001 ? ` (순 ${formatUsd(costM.netSavedUsd)})` : ''}${costM.missedExtraUsd > 0.001 ? ` · <span style="color:#fca5a5;">파손 손실 ~${formatUsd(costM.missedExtraUsd)}</span>` : ''}`;
+                                    : `<b>${isReported ? '실청구 요금' : costM.mixedWritePricing === 'upper_bound' ? '추정 요금 상한' : '실측 요금'}:</b> ${isReported ? '' : '~'}${formatUsd(costM.totalCostUsd)} (출력·추론 ${isReported ? '' : '~'}${formatUsd(costM.outputCostUsd)}) · <b>절감:</b> ${formatUsd(costM.savedUsd)}${costM.writeExtraUsd > 0.0001 ? ` (순 ${formatUsd(costM.netSavedUsd)})` : ''}${costM.missedExtraUsd > 0.001 ? ` · <span style="color:#fca5a5;">파손 손실 ~${formatUsd(costM.missedExtraUsd)}</span>` : ''}`;
                                   return `<span><b>생성:</b> ${formatNumber(u.cacheCreationTokens)} · <b>출력:</b> ${formatNumber(u.outputTokens)}${u.thoughtTokens ? ` (추론 ${formatNumber(u.thoughtTokens)})` : ''} · ${costPart}</span>`;
                                 })()
                               : ''
@@ -22888,7 +22960,7 @@
             <div class="ag-assist-row">
               <div style="flex:1;min-width:0;">
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;">
-                  <span>2. Depth 고정 주입 · 범용 장기기억(LTM) 꼬리 재배치 & 스마트 분할</span>
+                  <span>2. Depth 고정 주입 · 범용 장기기억(LTM) 꼬리 재배치 · 정적 앵커 & 스마트 분할</span>
                   <span class="ag-badge ag-badge-info">depth_shifted</span>
                   <span class="ag-badge ag-badge-info">dynamic_memory</span>
                 </div>
@@ -24092,7 +24164,12 @@
             <button class="ag-btn ag-btn-sm" id="ag-device-reset-corrupt-storage" style="flex-shrink:0;">장치 설정 저장소 초기화</button>
           </div>`
         : '';
-      const bannersHtml = activeTab === 'logs' ? buildDashboardBannersHtml(ctx) : '';
+      const assistTabElig = evaluateAssistEligibility(
+        assistConfig,
+        lastKnownChatKey,
+        resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints)
+      );
+      const bannersHtml = activeTab === 'logs' ? buildDashboardBannersHtml(ctx, assistTabElig.active) : '';
 
       const ttlBadgeHtml = st.ttlInfo
         ? `<span id="ag-ttl-live" class="ag-badge ${st.ttlInfo.expired ? 'ag-badge-dim' : st.ttlInfo.expiringSoon ? 'ag-badge-amber' : 'ag-badge-info'}" title="${escapeHtml(st.ttlInfo.tooltip || '')}">${escapeHtml(st.ttlInfo.label)}</span>`
@@ -24116,11 +24193,6 @@
             ? buildDashboardAssistTabHtml()
             : buildDashboardSettingsTabHtml();
 
-      const assistTabElig = evaluateAssistEligibility(
-        assistConfig,
-        lastKnownChatKey,
-        resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints)
-      );
       const assistTabPill = assistTabElig.active
         ? '<span class="ag-tab-pill ag-tab-pill-on">ON</span>'
         : assistConfig.enabled
