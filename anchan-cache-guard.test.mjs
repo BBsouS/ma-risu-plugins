@@ -26322,3 +26322,4344 @@ await asyncTest('T385: dashboard expenditure card distinguishes upper bounds fro
 });
 
 console.log(`\nALL ${passed} TESTS PASSED!`);
+
+// v1.0.0 · Turn 1. Fixtures are synthetic and use public wire formats only.
+const epoch100 = 1765600000000;
+const room100 = 'c1:roomB';
+const gemUrl100 = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+const guard100 = { ...cfg097, cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 };
+const a100 = [
+  '우리는 안드로메다 정거장 도킹 게이트에 도착해 산소 압력을 점검했다.',
+  '관제실 모니터에 녹색 신호가 점등되며 에어록이 서서히 열렸다.',
+  '엔진실로 내려가 반물질 코어 냉각 밸브를 직접 확인하자.',
+];
+const b100 = [
+  '시계탑 지하 서고의 청동 자물쇠를 열자 낡은 양피지 지도가 드러났다.',
+  '그녀는 촛불을 가까이 대며 지도에 적힌 라틴어 암호를 천천히 읽어 내려갔다.',
+  '지도에 남아 있는 푸른 먹물 자국을 확대경으로 자세히 살펴보자.',
+];
+const sys100 = '# Setting RoomB\nYou are the medieval detective narrator in Room B.';
+function chat100(lines = b100, id = 'roomB') {
+  return { id, message: lines.map((data, i) => ({ role: i % 2 ? 'char' : 'user', chatId: 'm' + i, data })) };
+}
+function gemLog100(lines = b100, time = epoch100, sys = sys100, extra = {}) {
+  const body = {
+    systemInstruction: { parts: [{ text: sys }] },
+    contents: lines.map((text, i) => ({ role: i % 2 ? 'model' : 'user', parts: [{ text }] })),
+  };
+  return {
+    url: gemUrl100, timestamp: time, status: 200, body: JSON.stringify(body),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: 20000, candidatesTokenCount: 250 } }),
+    ...extra,
+  };
+}
+function scan100(store, logs, options = {}, key = room100) {
+  return core.ingestFetchLogs(store, logs, key, {
+    nowMs: epoch100 + 10000, sharedWindow: true, chatObj: chat100(), ...options,
+  });
+}
+function emit100(lines, sys = sys100, ts = epoch100) {
+  const messages = [{ role: 'system', content: sys },
+    ...lines.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content }))];
+  return { ts, consumedSlotId: '', modelHint: 'gemini-4-carbon', emitSig: core.buildBeforeRequestMainFingerprint(messages) };
+}
+function guardFor100(store, key = room100) {
+  return core.evaluateGuardStatus(store.mainHistory, guard100, key, { nowMs: epoch100 + 10000 });
+}
+
+test('T386: T157 mixed backfill preserves three session rows, exactly one room spend and one room baseline', () => {
+  const store = core.createSessionStore();
+  const sysA = '# Setting RoomA\nYou are the sci-fi captain narrator in Room A space station.';
+  scan100(store, [
+    gemLog100(b100.slice(0, 2), epoch100 + 300000),
+    gemLog100(a100, epoch100 + 60000, sysA),
+    gemLog100(a100.slice(0, 2), epoch100, sysA),
+  ], { chatObj: chat100(b100.slice(0, 2)), nowMs: epoch100 + 305000 });
+  const st = guardFor100(store);
+  assert.equal(store.pluginLanes.size, 0);
+  assert.equal(store.mainHistory.length, 3);
+  assert.equal(st.totalMeasuredCount, 3);
+  assert.equal(st.totalSavedTokens, 60000);
+  assert.equal(st.chatMeasuredCount, 1);
+  assert.equal(st.chatSavedTokens, 20000);
+  assert.ok(Math.abs(st.chatSpendUsd - 0.0125) < 1e-10, String(st.chatSpendUsd));
+  assert.equal(store.lastMainByChat.get(room100).length, 1);
+  assert.equal(store.mainHistory[0].diff.comparable, false);
+  assert.ok(store.mainHistory.slice(1).every((x) => x.chatKey === null && x.roomConfidence === 'conflicting'));
+
+  // Reopening B after a second visit to A must not convert that visit into a B plugin call.
+  const interleaved = core.createSessionStore();
+  scan100(interleaved, [
+    gemLog100(a100, epoch100 + 300000, sysA),
+    gemLog100(b100, epoch100 + 60000),
+    gemLog100(a100.slice(0, 2), epoch100, sysA),
+  ], { nowMs: epoch100 + 305000 });
+  assert.equal(interleaved.pluginLanes.size, 0);
+  assert.deepEqual(interleaved.mainHistory.map((e) => e.chatKey), [null, room100, null]);
+  assert.equal(guardFor100(interleaved).totalMeasuredCount, 3);
+  assert.equal(guardFor100(interleaved).chatMeasuredCount, 1);
+});
+
+test('T387: one shared dialogue anchor remains session-only even when main classification succeeds', () => {
+  const lines = [b100[0], a100[1]];
+  const sig = core.buildChatObjDialogueFingerprint(chat100(b100.slice(0, 2)));
+  const req = core.classifyAndExtractRequest(gemLog100(lines).body, gemUrl100);
+  const match = core.matchFetchReqAgainstChatObjSig(req, sig);
+  assert.equal(match.matchedCount, 1);
+  const store = core.createSessionStore();
+  scan100(store, [gemLog100(lines)], { chatDialogueSig: sig });
+  const entry = store.mainHistory[0];
+  assert.ok(entry.isLikelyMain);
+  assert.equal(entry.roomConfidence, 'unresolved');
+  assert.equal(entry.chatKey, null);
+  assert.equal(entry.mutationEligible, false);
+  assert.equal(guardFor100(store).chatSpendUsd, 0);
+  assert.equal(store.lastMainByChat.size, 0);
+});
+
+test('T388: duplicate and boilerplate dialogue buckets do not establish independent ownership', () => {
+  const repeated = 'A familiar line repeated in every conversation every single day.';
+  for (const lines of [[repeated, repeated], [repeated + '\nFirst.', repeated + '\nSecond.']]) {
+    const store = core.createSessionStore();
+    scan100(store, [gemLog100([repeated, repeated])], { chatObj: chat100(lines) });
+    assert.equal(guardFor100(store).chatMeasuredCount, 0);
+    assert.equal(guardFor100(store).totalMeasuredCount, 1);
+  }
+});
+
+test('T389: two independent lines permit room accounting but no wire mutation authority', () => {
+  const store = core.createSessionStore();
+  scan100(store, [gemLog100(b100.slice(0, 2))]);
+  assert.equal(store.mainHistory[0].roomConfidence, 'matched');
+  assert.equal(store.mainHistory[0].chatKey, room100);
+  assert.equal(store.mainHistory[0].mutationEligible, false);
+  assert.equal(guardFor100(store).chatMeasuredCount, 1);
+});
+
+test('T390: empty, placeholder and short snapshots never inherit the active key or model', () => {
+  for (const chatObj of [null, { _placeholder: true, id: 'roomB' }, chat100([]), chat100(['Hi', 'Hello'])]) {
+    const store = core.createSessionStore();
+    scan100(store, [gemLog100()], { chatObj });
+    const st = guardFor100(store);
+    assert.equal(st.chatUsageCount, 0);
+    assert.equal(st.chatSpendUsd, 0);
+    assert.equal(st.totalMeasuredCount, 1);
+    assert.equal(st.measuredHitPct, null);
+    assert.equal(core.resolveAssistModelContext(store, room100, chatObj, {}).confidence, 'unknown');
+    assert.equal(store.mainHistory[0].genericPre, undefined);
+  }
+});
+
+test('T391: unique live emit pairs a short request without two chat lines, never a conflicting room ID', () => {
+  for (const id of ['roomB', 'roomA']) {
+    const store = core.createSessionStore();
+    const lines = ['A short request.'];
+    const rec = emit100(lines);
+    scan100(store, [gemLog100(lines)], { chatObj: chat100(lines, id), observedModelHintRec: rec, assistReplacerActive: true });
+    assert.equal(store.mainHistory[0].roomConfidence, id === 'roomB' ? 'matched' : 'conflicting');
+    assert.equal(guardFor100(store).chatMeasuredCount, id === 'roomB' ? 1 : 0);
+  }
+});
+
+test('T392: competing emit records and stale model hints cannot claim a shared window', () => {
+  const lines = ['Investigate.'];
+  for (const conflict of [false, true]) {
+    const store = core.createSessionStore();
+    const rec = emit100(lines, sys100, epoch100 - (conflict ? 0 : 601000));
+    const hints = new Map([[room100, rec]]);
+    if (conflict) hints.set('c1:roomC', emit100(lines));
+    scan100(store, [gemLog100(lines)], { chatObj: null, observedModelHintRec: rec, observedModelHintRecMap: hints });
+    assert.equal(guardFor100(store).chatMeasuredCount, 0);
+    assert.equal(rec.consumedSlotId, '');
+  }
+});
+
+test('T393: two qualifying rerolls in one live batch are ambiguous for a single emit', () => {
+  const store = core.createSessionStore();
+  const lines = ['Investigate.'];
+  scan100(store, [], { nowMs: epoch100 - 500 });
+  scan100(store, [gemLog100(lines, epoch100 + 1000), gemLog100(lines)], {
+    observedModelHintRec: emit100(lines), chatObj: null,
+  });
+  assert.equal(guardFor100(store).chatMeasuredCount, 0);
+  assert.equal(guardFor100(store).totalMeasuredCount, 2);
+});
+
+test('T394: seconds, milliseconds and ISO timestamps normalize before duplicate detection', () => {
+  for (const value of [epoch100, epoch100 / 1000, String(epoch100), new Date(epoch100).toISOString()]) {
+    assert.equal(core.parseLogTimestampMs(value), epoch100);
+  }
+  for (const value of [0, -1, 10, 'invalid', '99999999999999', null, Infinity]) {
+    assert.equal(core.parseLogTimestampMs(value), null);
+  }
+  const rows = core.collapseAdjacentDuplicateLogs([gemLog100(), gemLog100(b100, epoch100 / 1000, sys100,
+    { response: 'Streamed Fetch', status: undefined })]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].rawTs, epoch100);
+});
+
+test('T395: same body and adjacent stream markers at distinct request timestamps never merge', () => {
+  const logs = [gemLog100(b100, epoch100 + 300000),
+    gemLog100(b100, epoch100, sys100, { status: undefined, response: 'Streamed Fetch' })];
+  const store = core.createSessionStore();
+  scan100(store, logs, { nowMs: epoch100 + 305000 });
+  assert.deepEqual(store.mainHistory.map((x) => x.rawTs), [epoch100 + 300000, epoch100]);
+  assert.equal(new Set(store.mainHistory.map((x) => x.id)).size, 2);
+  assert.equal(store.mainHistory[0].isReroll, true);
+  assert.equal(scan100(store, logs, { nowMs: epoch100 + 306000 }).added, 0);
+});
+
+test('T396: equal-timestamp completed requests retain distinct deterministic ordinals', () => {
+  const logs = [gemLog100(), gemLog100()];
+  const store = core.createSessionStore();
+  const first = core.collapseAdjacentDuplicateLogs(logs);
+  assert.deepEqual(first.map((r) => r.ordinal), [1, 2]);
+  scan100(store, logs);
+  const ids = store.mainHistory.map((x) => x.id);
+  assert.equal(new Set(ids).size, 2);
+  scan100(store, logs);
+  assert.deepEqual(store.mainHistory.map((x) => x.id), ids);
+});
+
+test('T397: one incomplete and one complete stream at the same time upgrade without a second spend', () => {
+  const store = core.createSessionStore();
+  const stub = gemLog100(b100, epoch100, sys100, { status: undefined, response: 'Streamed Fetch' });
+  scan100(store, [stub], { nowMs: epoch100 + 100 });
+  const before = { ...store.mainHistory[0] };
+  const upgrade = scan100(store, [gemLog100(), stub]);
+  assert.equal(upgrade.added, 0);
+  assert.equal(upgrade.updated, 1);
+  const final = store.mainHistory[0];
+  assert.equal(final.id, before.id);
+  assert.equal(final.firstSeenBodyTs, before.firstSeenBodyTs);
+  assert.equal(final.ts, before.ts);
+  assert.equal(guardFor100(store).chatMeasuredCount, 1);
+  assert.equal(scan100(store, [gemLog100(), stub]).updated, 0);
+});
+
+test('T398: identical timestamped body is accepted after leaving the twenty-row window', () => {
+  const store = core.createSessionStore();
+  scan100(store, [gemLog100()]);
+  const first = store.mainHistory[0].id;
+  const later = Array.from({ length: 20 }, (_, i) => gemLog100(b100, epoch100 + (20 - i) * 1000));
+  scan100(store, later, { nowMs: epoch100 + 21000 });
+  const rolled = [gemLog100(b100, epoch100 + 22000), ...later.slice(0, 19)];
+  const res = scan100(store, rolled, { nowMs: epoch100 + 22500 });
+  assert.equal(res.added, 1);
+  assert.notEqual(store.mainHistory[0].id, first);
+  assert.equal(store.mainHistory[0].isReroll, true);
+  assert.equal(scan100(store, rolled, { nowMs: epoch100 + 23000 }).added, 0);
+});
+
+test('T399: Clear blocks a late completion while a new timestamp with identical bytes survives', () => {
+  const store = core.createSessionStore();
+  const old = gemLog100(b100, epoch100, sys100, { response: 'Streaming' });
+  scan100(store, [old]);
+  core.markClearWatermark(store, [old]);
+  assert.equal(scan100(store, [gemLog100()]).added, 0);
+  assert.equal(scan100(store, [gemLog100(b100, epoch100 + 5000), gemLog100()]).added, 1);
+  assert.equal(store.mainHistory[0].rawTs, epoch100 + 5000);
+  assert.equal(guardFor100(store).chatMeasuredCount, 1);
+});
+
+test('T400: timestamp-free adjacent host markers still coalesce once and preserve a later reroll', () => {
+  const stub = gemLog100(b100, null, sys100, { status: undefined, response: 'Streamed Fetch' });
+  const done = gemLog100(b100, null);
+  const store = core.createSessionStore();
+  scan100(store, [done, stub, done, stub]);
+  assert.equal(store.mainHistory.length, 2);
+  assert.equal(guardFor100(store).totalMeasuredCount, 2);
+  assert.equal(scan100(store, [done, stub, done, stub]).added, 0);
+});
+
+function usage100(fields) {
+  return core.parseResponseUsage({ usage: fields });
+}
+function counterSeries100(values) {
+  const store = core.createSessionStore();
+  const logs = values.map((count, i) => gemLog100(b100, epoch100 + i * 1000, sys100, {
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: count } }),
+  }));
+  scan100(store, logs.reverse());
+  return store;
+}
+
+test('T401: missing prompt-cache reads in OpenAI-compatible logs are unknown, not zero', () => {
+  const u = usage100({ prompt_tokens: 500, completion_tokens: 12 });
+  assert.deepEqual(u.cacheEvidence, { input: 'reported', read: 'missing', write: 'missing', ratioEligible: false });
+  assert.equal(u.hitPct, null);
+  assert.equal(u.outputTokens, 12);
+  assert.equal(core.hasMeasuredCacheRatio(u), false);
+});
+
+test('T402: reported zero survives each supported wire shape', () => {
+  for (const u of [
+    usage100({ prompt_tokens: 500, prompt_tokens_details: { cached_tokens: 0 } }),
+    usage100({ input_tokens: 500, input_tokens_details: { cached_tokens: 0 } }),
+    usage100({ input_tokens: 500, cache_read_input_tokens: 0 }),
+    usage100({ total_input_tokens: 500, total_cached_tokens: 0 }),
+    core.parseResponseUsage({ usageMetadata: { promptTokenCount: 500, cachedContentTokenCount: 0 } }),
+    core.parseResponseUsage({ usage_metadata: { prompt_token_count: 500, cached_content_token_count: 0 } }),
+  ]) {
+    assert.equal(u.cacheEvidence.read, 'reported');
+    assert.equal(u.hitPct, 0);
+    assert.equal(core.hasMeasuredCacheRatio(u), true);
+  }
+});
+
+test('T403: DeepSeek hit and miss alone establish an exact derived denominator', () => {
+  const u = usage100({ prompt_cache_hit_tokens: 100, prompt_cache_miss_tokens: 400 });
+  assert.equal(u.cacheEvidence.input, 'derived');
+  assert.equal(u.promptTokens, 500);
+  assert.equal(u.hitPct, 20);
+  assert.equal(usage100({ prompt_cache_hit_tokens: 100 }).hitPct, null);
+});
+
+test('T404: contradicting totals, negative, fractional and invalid cache counters never claim savings', () => {
+  for (const fields of [
+    { prompt_cache_hit_tokens: 100, prompt_cache_miss_tokens: 20 },
+    { cached_tokens: 500, cache_creation_input_tokens: 10 },
+    ...[null, false, -1, 5.2, 501, 'unknown'].map((cached_tokens) => ({ cached_tokens })),
+  ]) {
+    const usage = usage100({ prompt_tokens: 500, ...fields });
+    assert.equal(usage.cacheEvidence.ratioEligible, false);
+    assert.equal(usage.hitPct, null);
+    const metrics = core.estimateTurnCostMetrics({ usage, model: 'gpt-4o', format: 'openai' });
+    assert.equal(metrics.savedUsd, 0);
+  }
+});
+
+test('T405: cost-only bill contributes to room spend without a fabricated read percentage', () => {
+  const store = core.createSessionStore();
+  scan100(store, [gemLog100(b100, epoch100, sys100, { response: '{"usage":{"cost":0.009}}' })]);
+  const st = guardFor100(store);
+  assert.equal(st.chatUsageCount, 1);
+  assert.equal(st.chatMeasuredCount, 0);
+  assert.equal(st.chatSpendUsd, 0.009);
+  assert.equal(st.measuredHitPct, null);
+  assert.equal(st.chatSavedUsd, 0);
+});
+
+test('T406: Responses input details and Anthropic base plus reads and writes use distinct denominators', () => {
+  const u = core.parseResponseUsage({ response: { usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 20 } } } });
+  assert.equal(u.hitPct, 2);
+  assert.equal(u.cacheEvidence.input, 'reported');
+  const a = usage100({ input_tokens: 50, cache_read_input_tokens: 400, cache_creation_input_tokens: 50 });
+  assert.equal(a.hitPct, 80);
+  assert.deepEqual(a.cacheEvidence, { input: 'derived', read: 'reported', write: 'reported', ratioEligible: true });
+  assert.equal(usage100({ cache_read_input_tokens: 400 }).hitPct, null);
+  assert.equal(usage100({ input_tokens: 50, cache_creation_input_tokens: 50 }).hitPct, null);
+});
+
+test('T407: incomplete and opaque transport states share an explicit missing-counter contract', () => {
+  for (const raw of [null, '', 'Streaming', 'Streamed Fetch', 'data: [DONE]', { error: { message: 'Retry' } }]) {
+    const u = core.parseResponseUsage(raw);
+    assert.equal(u.found, false);
+    assert.equal(u.hitPct, null);
+    assert.deepEqual(u.cacheEvidence, { input: 'missing', read: 'missing', write: 'missing', ratioEligible: false });
+  }
+});
+
+test('T408: later SSE output-only chunks preserve reads from message_start and usageMetadata', () => {
+  for (const chunks of [
+    [{ message: { usage: { input_tokens: 100, cache_read_input_tokens: 900 } } }, { usage: { output_tokens: 88 } }],
+    [{ usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 900 } }, { usageMetadata: { candidatesTokenCount: 88 } }],
+    [{ usage: { prompt_tokens: 1000, cached_tokens: 900 } }, { usage: { prompt_tokens: 1000, completion_tokens: 88 } }],
+  ]) {
+    const u = core.parseResponseUsage(chunks.map((chunk) => 'data: ' + JSON.stringify(chunk)).join('\r\n') + '\r\ndata: [DONE]');
+    assert.equal(u.hitPct, 90);
+    assert.equal(u.outputTokens, 88);
+    assert.equal(u.cacheEvidence.read, 'reported');
+  }
+});
+
+test('T409: one response revision adds cache evidence, a later omission preserves it only for that slot', () => {
+  const store = core.createSessionStore();
+  const row = (time, hit, out) => gemLog100(b100, time, sys100, {
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: hit, candidatesTokenCount: out } }),
+  });
+  scan100(store, [row(epoch100, undefined, 0)]);
+  assert.equal(guardFor100(store).measuredHitPct, null);
+  assert.equal(scan100(store, [row(epoch100, 12000, 4)]).updated, 1);
+  scan100(store, [row(epoch100, undefined, 40)]);
+  assert.equal(store.mainHistory.length, 1);
+  assert.equal(store.mainHistory[0].usage.outputTokens, 40);
+  assert.equal(guardFor100(store).measuredHitPct, 50);
+  scan100(store, [row(epoch100 + 2000, undefined, 20)]);
+  const st = guardFor100(store);
+  assert.equal(st.chatMeasuredCount, 1);
+  assert.equal(st.measuredHitPct, null);
+  assert.equal(st.chatSavedTokens, 12000);
+
+  for (const reverse of [false, true]) {
+    const partial = core.createSessionStore();
+    const zero = gemLog100(b100, epoch100, sys100, {
+      response: 'data: ' + JSON.stringify({ usageMetadata: { cachedContentTokenCount: 0 } }),
+    });
+    const updates = [row(epoch100, undefined, 1), zero];
+    if (reverse) updates.reverse();
+    for (const update of updates) scan100(partial, [update]);
+    assert.equal(partial.mainHistory.length, 1);
+    assert.equal(guardFor100(partial).measuredHitPct, 0);
+    scan100(partial, [{ ...updates[1], status: 429 }]);
+    assert.equal(partial.mainHistory[0].isError, true);
+    assert.equal(guardFor100(partial).chatMeasuredCount, 0);
+  }
+});
+
+test('T410: four missing counters cause no low-hit streak, no server miss alarm and no deadzone diagnosis', () => {
+  const store = counterSeries100(Array(4).fill(undefined));
+  const st = guardFor100(store);
+  assert.equal(st.measuredHitPct, null);
+  assert.equal(st.lowStreak, 0);
+  assert.equal(st.chatMeasuredCount, 0);
+  assert.equal(st.alertId, null);
+  assert.notEqual(st.severity, 'warn');
+  const entry = { ...store.mainHistory[0], diff: { comparable: true, samePrefixEstTokens: 22000, prevTailEstTokens: 2800 } };
+  assert.equal(core.computeGemini4DeadzoneDiag(entry, 24800), null);
+});
+
+test('T411: four explicit zeroes keep baseline exclusion and the genuine three-turn alarm', () => {
+  const st = guardFor100(counterSeries100([0, 0, 0, 0]));
+  assert.equal(st.chatMeasuredCount, 4);
+  assert.equal(st.measuredHitPct, 0);
+  assert.equal(st.lowStreak, 3);
+  assert.equal(st.severity, 'warn');
+  assert.match(st.alertId, /^kv_drop:/);
+});
+
+test('T412: an unknown observation breaks the warning chain without borrowing a previous ratio', () => {
+  const st = guardFor100(counterSeries100([24000, 0, 0, undefined, 0]));
+  assert.equal(st.lowStreak, 1);
+  assert.notEqual(st.severity, 'warn');
+  assert.equal(st.totalMeasuredCount, 4);
+  const newest = guardFor100(counterSeries100([12000, undefined]));
+  assert.equal(newest.measuredHitPct, null);
+  assert.equal(newest.chatSavedTokens, 12000);
+});
+
+test('T413: plugin weighted ratios exclude unreported denominators and latest remains unknown', () => {
+  const store = counterSeries100([12000, undefined]);
+  store.pluginLanes.set('side', { history: store.mainHistory, laneId: 'side', displayName: 'side' });
+  const sum = core.computePluginSummaryMetrics(store);
+  assert.equal(sum.totalPromptTokens, 48000);
+  assert.equal(sum.totalMeasuredPrompt, 24000);
+  assert.equal(sum.weightedHitPct, 50);
+  assert.equal(sum.rows[0].weightedHitPct, 50);
+  assert.equal(sum.rows[0].latestHitPct, null);
+});
+
+await asyncTest('T414: reports and dashboard distinguish counter absence from a zero-rate measurement', async () => {
+  const store = counterSeries100([undefined]);
+  const status = guardFor100(store);
+  for (const fn of [core.buildSafeDiagnosticReport, core.buildAiConsultExport]) {
+    const report = fn(store.mainHistory, status, guard100, room100);
+    assert.ok(report.includes('캐시 적중률 미측정'));
+    assert.ok(report.includes('캐시 내역 미확인 추정 요금'));
+    assert.doesNotMatch(report, /실측 0\.0%|누적 캐시 히트: 0 tok|절감 추정: \$0\.00/);
+  }
+  const h = createMockRuntimeHarness({ chatObj: chat100(), fetchLogs: [
+    gemLog100(b100, Date.now() - 5000, sys100, { response: '{"usage":{"prompt_tokens":24000}}' }),
+    gemLog100(b100, Date.now() - 7000, sys100, { response: '{"usage":{"prompt_tokens":24000}}' }),
+  ] });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks();
+    assert.ok(h.mockDocument.body.innerHTML.includes('캐시 적중률 미측정'));
+    assert.ok(h.mockDocument.body.innerHTML.includes('미측정 · 비교 기준 없음'));
+    assert.ok(!h.mockDocument.body.innerHTML.includes('실측 0.0%'));
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+const manual100 = { ...guard100, ttlMode: '5m' };
+const observedHint100 = '관측 시각 기준 · 실제 만료 시각과 차이 가능';
+function observeUntimed100(opts = {}, delay = 10000, log = gemLog100(b100, null)) {
+  const store = core.createSessionStore();
+  scan100(store, [], { nowMs: epoch100 });
+  scan100(store, [log], { nowMs: epoch100 + delay, ...opts });
+  return store;
+}
+
+test('T415: an authorized empty baseline followed by a matched body uses the earlier input anchor', () => {
+  const store = observeUntimed100({ inputAnchor: { chatKey: room100, ts: epoch100 + 2000 } });
+  const entry = store.mainHistory[0];
+  assert.equal(entry.hasRealLogTs, false);
+  assert.equal(entry.timeSource, 'live_observed');
+  assert.equal(entry.ts, epoch100 + 2000);
+  assert.equal(entry.firstSeenBodyTs, epoch100 + 10000);
+  assert.equal(entry.observationLeadMs, 0);
+  const now = entry.ts + 260000;
+  const info = core.computeTtlInfo(entry, '5m', now, 45);
+  assert.equal(info.remainingMs, 40000);
+  assert.equal(info.expiringSoon, true);
+  assert.ok(info.label.includes(observedHint100));
+  const alarm = core.evaluateTtlAlarmState(store, [entry], manual100, room100, now);
+  assert.ok(alarm.shouldShow && alarm.newlyFired);
+  assert.ok(alarm.bubbleText.includes(observedHint100));
+  assert.equal(core.evaluateTtlAlarmState(store, [entry], manual100, room100, now).newlyFired, false);
+});
+
+test('T416: unanchored rerolls use the polling interval as extra lead, retaining live provenance', () => {
+  const store = observeUntimed100();
+  const entry = store.mainHistory[0];
+  assert.equal(entry.timeSource, 'live_observed');
+  assert.equal(entry.ts, entry.firstSeenBodyTs);
+  assert.equal(entry.observationLeadMs, 10000);
+  const ttl = (remaining) => core.evaluateTtlAlarmState(null, [entry], manual100, room100, entry.ts + 300000 - remaining);
+  assert.equal(ttl(55001).shouldShow, false);
+  assert.equal(ttl(55000).shouldShow, true);
+  assert.equal(ttl(55000).ttlInfo.alarmLeadMs, 55000);
+  assert.equal(core.computeTtlInfo(entry, 'auto', entry.ts + 1000).timeSource, 'live_observed');
+});
+
+test('T417: same-room anchor requires a nonnegative gap no greater than 900 seconds', () => {
+  const seen = epoch100 + 10000;
+  for (const inputAnchor of [
+    { chatKey: 'else:where', ts: epoch100 },
+    { chatKey: room100, ts: seen + 1 },
+    { chatKey: room100, ts: seen - 900001 },
+  ]) {
+    const entry = observeUntimed100({ inputAnchor }).mainHistory[0];
+    assert.equal(entry.ts, seen);
+    assert.equal(entry.observationLeadMs, 10000);
+  }
+  const e = observeUntimed100({ inputAnchor: { chatKey: room100, ts: seen - 900000 } }).mainHistory[0];
+  assert.equal(e.ts, seen - 900000);
+  assert.equal(core.computeTtlInfo(e, '5m', seen).expired, true);
+});
+
+test('T418: both scan interval ceilings are inclusive and initial untimed backfill remains uncertain', () => {
+  for (const [lead, gap, source] of [
+    [45, 15000, 'live_observed'], [45, 15001, 'uncertain'],
+    [20, 10000, 'live_observed'], [20, 10001, 'uncertain'],
+  ]) {
+    assert.equal(observeUntimed100({ alarmLeadSec: lead }, gap).mainHistory[0].timeSource, source);
+  }
+  for (const count of [1, 2]) {
+    const store = core.createSessionStore();
+    scan100(store, Array.from({ length: count }, () => gemLog100(b100, null)));
+    assert.ok(store.mainHistory.every((e) => e.timeSource === 'uncertain'));
+    assert.ok(!core.evaluateTtlAlarmState(store, store.mainHistory, manual100, room100, epoch100 + 270000).shouldShow);
+  }
+});
+
+test('T419: a hidden first observation, unresolved room or unanchored first minute after wake cannot promote', () => {
+  const seen = epoch100 + 10000;
+  for (const opts of [{ hidden: true }, { chatObj: null }, { visibleSince: seen - 59999 }]) {
+    assert.equal(observeUntimed100(opts).mainHistory[0].timeSource, 'uncertain');
+  }
+  assert.equal(observeUntimed100({ visibleSince: seen - 60000 }).mainHistory[0].timeSource, 'live_observed');
+  const anchored = observeUntimed100({ visibleSince: epoch100, inputAnchor: { chatKey: room100, ts: epoch100 + 1000 } });
+  assert.equal(anchored.mainHistory[0].timeSource, 'live_observed');
+});
+
+test('T420: scan failure, denied permission and a clock discontinuity invalidate previous live evidence', () => {
+  for (const failure of [{ scanFailed: true }, { authorized: false }, { clockJump: true }, { hidden: true }]) {
+    const store = observeUntimed100();
+    scan100(store, [], { nowMs: epoch100 + 11000, ...failure });
+    assert.equal(store.mainHistory[0].timeSource, 'uncertain');
+    assert.equal(store.observation, null);
+    assert.equal(core.evaluateTtlAlarmState(store, store.mainHistory, manual100, room100, epoch100 + 270000).shouldShow, false);
+  }
+  const store = core.createSessionStore();
+  scan100(store, [], { nowMs: epoch100, monotonicMs: 10 });
+  scan100(store, [gemLog100()], { nowMs: epoch100 + 9000, monotonicMs: 110 });
+  assert.equal(store.diagnostics.observationInterrupted, 'clock_jump');
+  assert.equal(store.mainHistory[0].timeSource, 'uncertain');
+});
+
+test('T421: raw 20-of-20 saturation precedes media filtering and repeat scans do not manufacture new events', () => {
+  const store = observeUntimed100();
+  const media = Array.from({ length: 20 }, (_, i) => ({ url: 'https://example.invalid/image/' + i,
+    body: JSON.stringify({ image: 'frame' + i }), response: '', timestamp: epoch100 + 11000 + i }));
+  scan100(store, media, { nowMs: epoch100 + 12000 });
+  assert.equal(store.diagnostics.saturated, true);
+  assert.equal(store.diagnostics.possibleMissingLogs, true);
+  assert.equal(store.hostCaps.logs.continuous, false);
+  assert.equal(store.mainHistory[0].timeSource, 'uncertain');
+  scan100(store, media, { nowMs: epoch100 + 13000 });
+  assert.equal(store.diagnostics.saturated, false);
+  assert.equal(store.diagnostics.possibleMissingLogs, true);
+  core.markClearWatermark(store, media);
+  assert.equal(store.diagnostics.possibleMissingLogs, false);
+});
+
+test('T422: streaming completion preserves first-seen time, anchored start and original deadline', () => {
+  const stub = gemLog100(b100, null, sys100, { status: undefined, response: 'Streamed Fetch' });
+  const store = observeUntimed100({ inputAnchor: { chatKey: room100, ts: epoch100 + 500 } }, 2000, stub);
+  const original = { ...store.mainHistory[0] };
+  scan100(store, [gemLog100(b100, null), stub], { nowMs: epoch100 + 12000 });
+  const e = store.mainHistory[0];
+  assert.equal(e.id, original.id);
+  assert.equal(e.ts, epoch100 + 500);
+  assert.equal(e.timeSource, 'live_observed');
+  assert.equal(e.firstSeenBodyTs, epoch100 + 2000);
+  assert.equal(e.usage.hitPct, 83.3);
+  assert.equal(core.computeTtlInfo(e, '5m', epoch100 + 260500).remainingMs, 40000);
+});
+
+test('T423: PocketRisu fresh clock offset accepts both endpoints and excludes skewed clocks', () => {
+  for (const delta of [-5001, -5000, 120000, 120001]) {
+    const store = observeUntimed100({}, 10000, gemLog100(b100, epoch100 + 10000 - delta));
+    const skew = delta < -5000 || delta > 120000;
+    assert.equal(store.diagnostics.clockOffsetMs, delta);
+    assert.equal(store.hostCaps.logs.clockSkew, skew);
+    assert.equal(store.mainHistory[0].timeSource, skew ? 'uncertain' : 'host');
+    assert.equal(store.mainHistory[0].hasRealLogTs, true);
+  }
+});
+
+test('T424: capability derivation uses passive evidence only, independent of host names', () => {
+  let calls = 0;
+  const storage = { getItem() { calls++; }, setItem() { calls++; } };
+  const evidence = {
+    logs: [{ body: 'prefix\n\n...[20 bytes omitted]...\n\nsuffix' }],
+    pluginStorage: storage, failMode: 'returnsFalse', permissionState: { fetchLogs: 'granted' },
+    pipeOrphansPossible: true, denialSticky: true, hostContextCut: true,
+  };
+  const caps = core.deriveHostCaps(evidence);
+  assert.deepEqual(core.deriveHostCaps({ ...evidence, userAgent: 'arbitrary', forkName: 'arbitrary' }), caps);
+  assert.equal(calls, 0);
+  assert.equal(caps.logs.ts, 'none');
+  assert.equal(caps.logs.truncation, true);
+  assert.equal(caps.logs.pipeOrphansPossible, true);
+  assert.equal(caps.logs.capacity, 20);
+  assert.equal(caps.perm.fetchLogs, 'granted');
+  assert.equal(caps.perm.denialSticky, true);
+  assert.equal(caps.storage.failMode, 'returnsFalse');
+  assert.ok(caps.storage.available && caps.prompt.hostContextCut);
+  assert.equal(core.deriveHostCaps({ logs: [gemLog100()] }).logs.ts, 'epoch');
+  assert.equal(core.deriveHostCaps({ hasFetchLogs: false }).perm.fetchLogs, 'unavailable');
+  assert.equal(core.deriveHostCaps({ failMode: 'throws' }).storage.failMode, 'throws');
+  assert.equal(core.deriveHostCaps().logs.available, false);
+  const prompt = core.deriveHostCaps({ messages: [{ role: 'user' }, { role: 'system' }] }).prompt;
+  const scan = core.deriveHostCaps({ logs: [gemLog100()], observedPrompt: prompt });
+  assert.deepEqual(scan.prompt, prompt);
+  assert.equal(scan.perm.replacer, 'observed');
+  assert.equal(core.deriveHostCaps({ permissionState: { fetchLogs: 'unavailable' } }).logs.available, false);
+});
+
+await asyncTest('T425: one wake scan runs with the widget disabled, none on hidden ticks or after unload', async () => {
+  const h = createMockRuntimeHarness({ initialArgs: { show_floating: 'off' }, trackPermCalls: true });
+  const calls = () => h.containerEvents.filter((s) => s === 'getFetchLogs').length;
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(120);
+    const before = calls();
+    assert.equal(before, 1);
+    await h.dispatchVisibilityChange(true);
+    await h.advanceTime(65000);
+    assert.equal(calls(), before);
+    await h.dispatchVisibilityChange(false);
+    await h.dispatchVisibilityChange(false);
+    await h.flushMicrotasks(50);
+    assert.equal(calls(), before + 1);
+    await h.triggerUnload();
+    await h.dispatchVisibilityChange(true);
+    await h.dispatchVisibilityChange(false);
+    assert.equal(calls(), before + 1);
+    assert.equal(h.getVisibilityListenerCount(), 0);
+  } finally {
+    if (h.getVisibilityListenerCount()) await h.triggerUnload();
+  }
+});
+
+await asyncTest('T426: input hook returns unchanged content and the next live request exposes an estimated countdown', async () => {
+  const h = createMockRuntimeHarness({ chatObj: chat100(), startNow: epoch100,
+    initialArgs: { ttl_mode: '5m', show_floating: 'off' } });
+  const register = h.sandbox.Risuai.addRisuScriptHandler;
+  let inputHook;
+  h.sandbox.Risuai.addRisuScriptHandler = async (kind, fn) => {
+    if (kind === 'input') inputHook = fn;
+    return register(kind, fn);
+  };
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(120);
+    const text = '  타임스탬프 확인 🌧\r\n';
+    assert.equal(inputHook(text), text);
+    await h.advanceTime(100);
+    await h.flushMicrotasks(60);
+    h.setFetchLogs([gemLog100(b100, null)]);
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(100);
+    assert.ok(h.mockDocument.body.innerHTML.includes(observedHint100));
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T427: malformed host URLs invalidate timing without crashing the dashboard or requesting a new permission', async () => {
+  const h = createMockRuntimeHarness({ chatObj: chat100(), initialArgs: { show_floating: 'off' } });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(120);
+    const permissions = [...h.permRequests];
+    h.setFetchLogsError(new Error('Invalid URL'));
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(40);
+    assert.ok(h.mockDocument.body.innerHTML.includes('getFetchLogs URL 버그 감지'));
+    h.setFetchLogsError(null);
+    h.setFetchLogs([gemLog100(b100, null)]);
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(60);
+    assert.ok(!h.mockDocument.body.innerHTML.includes(observedHint100));
+    assert.deepEqual(h.permRequests, permissions);
+  } finally {
+    await h.triggerUnload();
+  }
+  const live = createMockRuntimeHarness({
+    chatObj: chat100(), startNow: epoch100, initialArgs: { ttl_mode: '5m' },
+  });
+  try {
+    await live.bootSettle();
+    await live.triggerScanViaOutputHook();
+    live.setFetchLogs([gemLog100(b100, null)]);
+    await live.triggerScanViaOutputHook();
+    await live.flushMicrotasks(80);
+    await live.advanceTime(260000);
+    await live.flushMicrotasks(120);
+    const bubble = live.getNode(['x-anchan-bubble', '1']);
+    assert.equal(bubble.styles.display, 'block');
+    live.setFetchLogsError(new Error('Invalid URL'));
+    await live.triggerScanViaOutputHook();
+    await live.flushMicrotasks(120);
+    assert.equal(bubble.styles.display, 'none');
+  } finally {
+    await live.triggerUnload();
+  }
+});
+
+test('T428: a median on fresh events ignores idle rescans and preserves real host expiry', () => {
+  const store = core.createSessionStore();
+  scan100(store, [], { nowMs: epoch100 });
+  const logs = [0, 1000, 200000].map((offset) => gemLog100(b100, epoch100 + 10000 - offset));
+  scan100(store, logs);
+  assert.equal(store.diagnostics.clockOffsetMs, 1000);
+  assert.equal(store.mainHistory[0].timeSource, 'host');
+  scan100(store, logs, { nowMs: epoch100 + 270000 });
+  assert.equal(store.diagnostics.clockOffsetMs, 1000);
+  const entry = store.mainHistory[0];
+  const alarm = core.evaluateTtlAlarmState(store, store.mainHistory, manual100, room100, entry.ts + 260000);
+  assert.equal(alarm.shouldShow, true);
+  assert.equal(alarm.ttlInfo.timeSource, 'host');
+  assert.equal(alarm.ttlInfo.remainingMs, 40000);
+});
+
+const gemCtx100 = { model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini', isGemini: true };
+const stable100 = 'A quiet library is lined with shelves and tall windows. '.repeat(8);
+function config100(modules = {}) {
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true;
+  Object.assign(cfg.modules, { lorebookAnchor: false, tailRelocation: false, quantizedWindow: false }, modules);
+  return cfg;
+}
+function original100(turn, system, cfg, key = 'char1:generic') {
+  const history = [];
+  const messages = [{ role: 'system', memo: 'main', content: system }];
+  for (let n = 1; n <= turn; n++) {
+    if (n > 1) {
+      const text = 'A map with the number ' + n + ' appears on the desk.';
+      history.push({ role: 'char', chatId: 'a' + n, data: text });
+      messages.push({ role: 'assistant', memo: 'a' + n, removable: true, content: text });
+    }
+    const text = 'I open notebook number ' + n + ' and start reading.';
+    history.push({ role: 'user', chatId: 'u' + n, data: text });
+    messages.push({ role: 'user', memo: 'u' + n, removable: true, content: text });
+  }
+  const ctx = {
+    chatKey: key, roomVerified: true, type: 'model', modelCtx: gemCtx100, assistConfig: cfg,
+    chatObj: { id: key.split(':')[1], message: history }, nowMs: epoch100 + turn * 1000,
+  };
+  return { messages, ctx };
+}
+function sequence100(sources, cfg, opts = {}) {
+  if (!opts.retain) core.clearObservedAlwaysLoreRamCache();
+  let state = opts.state || core.createEmptyChatAssistState();
+  return sources.map((system, idx) => {
+    const turn = opts.turns?.[idx] ?? idx + 1;
+    const { messages, ctx } = original100(turn, system, cfg, opts.key);
+    ctx.chatState = state;
+    if (opts.prepare) opts.prepare(messages, ctx, idx);
+    const before = JSON.stringify(messages);
+    const res = core.applyImplicitCacheAssist(messages, ctx);
+    assert.equal(JSON.stringify(messages), before, 'input mutated on turn ' + turn);
+    assert.notEqual(res.telemetry.status, 'error', res.telemetry.error);
+    if (!res.modified) assert.equal(res.messages, messages, 'must return the original reference');
+    state = res.nextChatState;
+    return { ...res, original: messages };
+  });
+}
+const status100 = (n) => '<status>HP=' + n + ', location=Forest</status>';
+const source100 = (n) => stable100 + '\r\n' + status100(n) + '\r\nZ';
+const strip100 = () => config100({ genericTailStrip: true });
+const split100 = () => config100({ genericSmartSplit: true });
+const autoSuffix100 = (n) => stable100 + '\r\n\r\n★ Field notes ' + n + '\r\nThe west wing shelves are marked with a blue ribbon.';
+
+test('T429: Korean card headings use Unicode-aware boundaries, including bracketed and compact variants', () => {
+  for (const header of ['# 캐릭터 프로필', '# 캐릭터설정', '## 세계관', '### [유저 페르소나]', '시나리오:', '[페르소나]', '캐릭터 설명', '항상 조용히 대답한다.']) {
+    assert.equal(core.isLikelyStaticCardBlock(header + '\nA fixed description.'), true, header);
+  }
+  assert.equal(core.isLikelyStaticCardBlock('세계관찰 기록'), false);
+  assert.equal(core.isLikelyStaticCardBlock('페르소나이즈'), false);
+});
+
+test('T430: changing English and Korean card suffixes are never learned by unknown memory detection', () => {
+  for (const header of ['# Character Profile', '# 캐릭터 프로필', '# 세계관', '항상 다음 지침을 따른다.']) {
+    const sources = [1, 2, 3, 4].map((n) => stable100 + '\n\n' + header + '\n' + n + ' ' + 'Some static card details. '.repeat(4));
+    const results = sequence100(sources, config100({ tailRelocation: true }));
+    assert.ok(results.every((r) => r.telemetry.autoDetectedLtmCount === 0 && !r.modified));
+    assert.equal(results.at(-1).nextChatState.sys0SuffixTracker.confirmCount, 0);
+  }
+});
+
+test('T431: confirmed suffix immediately re-seeds when replaced by a Korean static card', () => {
+  const source = stable100 + '\r\n\r\n# 캐릭터 프로필\n장서 관리인과 도서관에 대한 오래된 기록을 보존한다.';
+  const turns = sequence100([...[1, 2, 3].map(autoSuffix100), source], config100({ tailRelocation: true }));
+  assert.equal(turns[2].telemetry.autoDetectedLtmCount, 1);
+  assert.equal(turns[3].nextChatState.sys0SuffixTracker.confirmCount, 0);
+  assert.equal(turns[3].messages, turns[3].original);
+  assert.equal(turns[3].messages[0].content, source);
+});
+
+test('T432: a confirmed suffix cannot absorb an English card or a Korean directive', () => {
+  for (const suffix of ['# Character Profile', '# World Setting', '# 세계관', '절대 지침을 변경하지 않는다.']) {
+    const source = stable100 + '\r\n\r\n' + suffix + '\n' + 'Dozens of pages remain sealed.'.repeat(3);
+    const turns = sequence100([...[1, 2, 3].map(autoSuffix100), source], config100({ tailRelocation: true }));
+    assert.equal(turns[2].nextChatState.sys0SuffixTracker.confirmCount, 2);
+    assert.equal(turns[3].nextChatState.sys0SuffixTracker.confirmCount, 0);
+    assert.equal(turns[3].modified, false);
+  }
+});
+
+const seg100 = (role, text) => ({ role, text, label: role });
+test('T433: role and text changing together at offset zero do not earn the common 3000 characters', () => {
+  const common = 'x'.repeat(3000);
+  const diff = core.computePrefixDiff([seg100('system', common + 'a')], [seg100('user', common + 'b')]);
+  assert.equal(diff.samePrefixChars, 0);
+  assert.equal(diff.prefixMatchPct, 0);
+  assert.equal(diff.samePrefixEstTokens, 0);
+  assert.equal(diff.firstDiff.charOffset, 0);
+});
+
+test('T434: a later role change preserves only the complete prior segment, including Unicode', () => {
+  const s = seg100('system', '프리셋 🗺️\n');
+  const diff = core.computePrefixDiff([s, seg100('user', '공통 대사 하나')], [s, seg100('assistant', '공통 대사 둘')]);
+  assert.equal(diff.samePrefixChars, s.text.length);
+  assert.equal(diff.firstDiff.segIndex, 1);
+  assert.equal(diff.firstDiff.charOffset, 0);
+});
+
+test('T435: same-role edits retain their real prefix and a role-only edit stays identifiable', () => {
+  const user = seg100('user', 'base🌕');
+  const changed = core.computePrefixDiff([user], [seg100('user', 'base🌑')]);
+  assert.equal(changed.samePrefixChars, 4);
+  const roleOnly = core.computePrefixDiff([user], [seg100('assistant', user.text)]);
+  assert.equal(roleOnly.causeCode, 'role_changed');
+  assert.equal(roleOnly.samePrefixChars, 0);
+});
+
+await asyncTest('T436: secondary touch movement, up and cancel cannot affect an active drag', async () => {
+  const h = createMockRuntimeHarness();
+  try {
+    await h.bootSettle();
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    await avatar.trigger('pointerdown', { clientX: 200, clientY: 200, pointerId: 7, pointerType: 'touch' });
+    assert.equal(h.getRootListenerCount(), 3);
+    await avatar.trigger('pointerdown', { clientX: 40, clientY: 30, pointerId: 8, pointerType: 'touch' });
+    await h.triggerRootEvent('pointermove', { clientX: 20, clientY: 30, pointerId: 8, pointerType: 'touch' });
+    await h.triggerRootEvent('pointerup', { pointerId: 8 });
+    await h.triggerRootEvent('pointercancel', { pointerId: 8 });
+    assert.equal(h.getRootListenerCount(), 3);
+    assert.equal(h.containerEvents.includes('show:fullscreen'), false);
+    await h.triggerRootEvent('pointerup', { pointerId: 7 });
+    await h.flushMicrotasks(80);
+    assert.equal(h.getRootListenerCount(), 0);
+    assert.equal(h.containerEvents.includes('show:fullscreen'), true, 'the owning pointer still tapped');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T437: pointer zero is a valid owner and an unrelated mouse release cannot finish it', async () => {
+  const h = createMockRuntimeHarness();
+  try {
+    await h.bootSettle();
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    await avatar.trigger('pointerdown', { clientX: 160, clientY: 210, pointerId: 0 });
+    await h.triggerRootEvent('pointermove', { pointerType: 'mouse', pointerId: 1, buttons: 0 });
+    assert.equal(h.getRootListenerCount(), 3);
+    await h.triggerRootEvent('pointermove', { clientX: 115, clientY: 100, pointerId: 0, pointerType: 'touch' });
+    await h.triggerRootEvent('pointercancel', { pointerId: 0 });
+    assert.equal(h.getRootListenerCount(), 0);
+    assert.ok(h.localMap.has('anchan_cache_guard_device_v3'));
+    assert.equal(h.containerEvents.includes('show:fullscreen'), false);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T438: hosts omitting pointer IDs retain release and idle watchdog cleanup', async () => {
+  const h = createMockRuntimeHarness();
+  try {
+    await h.bootSettle();
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    await avatar.trigger('pointerdown', { clientX: 250, clientY: 250 });
+    await h.triggerRootEvent('pointercancel', {});
+    assert.equal(h.getRootListenerCount(), 0);
+    await avatar.trigger('pointerdown', { clientX: 250, clientY: 250 });
+    await h.advanceTime(60010);
+    assert.equal(h.getRootListenerCount(), 0);
+    assert.ok(!h.containerEvents.includes('show:fullscreen'));
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+test('T439: #416 detection depends on dialogue before the first system, never on a user-tail wrapper', () => {
+  const roles = (list) => list.map((role) => ({ role, content: 'plain' }));
+  const suspect = core.deriveHostCaps({ messages: roles(['user', 'assistant', 'system', 'user']) }).prompt;
+  assert.deepEqual(suspect, { hostContextCut: false, firstSystemIndex: 2, hasDialogueBeforeFirstSystem: true, firstSystemHoisted: true });
+  for (const list of [['system', 'user', 'assistant', 'system', 'user'], ['user', 'assistant', 'user']]) {
+    assert.equal(core.deriveHostCaps({ messages: roles(list) }).prompt.firstSystemHoisted, false);
+  }
+});
+
+test('T440: #416 hazardous layouts and independently observed hoisting both invalidate original correction', () => {
+  for (const observed of [false, true]) {
+    const turns = sequence100([1, 2, 3, 4].map(source100), strip100(), {
+      prepare(messages, ctx, i) {
+        if (i !== 2) return;
+        if (observed) ctx.hostCaps = { prompt: { firstSystemHoisted: true } };
+        else messages.splice(2, 0, messages.shift());
+      },
+    });
+    assert.equal(turns[2].telemetry.genericPre.reason, 'first_system_hoisted');
+    assert.equal(turns[3].telemetry.genericPre.reason, 'seed');
+    assert.ok(turns.every((r) => !r.modified));
+  }
+});
+
+function reconstruct100(text) {
+  const sections = core.splitGenericPreSections(text);
+  assert.ok(sections.length);
+  assert.equal(sections.map(({ start, end }) => text.slice(start, end)).join(''), text);
+  assert.equal(sections[0].start, 0);
+  assert.equal(sections.at(-1).end, text.length);
+  sections.forEach((s, i) => {
+    if (i) assert.equal(s.start, sections[i - 1].end);
+    assert.ok(s.end > s.start);
+    assert.ok(!/[\uD800-\uDBFF]$/.test(text.slice(s.start, s.end)));
+  });
+  return sections;
+}
+test('T441: mixed CRLF, LF, leading spaces, emoji, Hangul and final tabs reconstruct exactly', () => {
+  const text = '  \r\n# 별과 도서관 🪐\r\n한글\n\n  <status>HP=2</status>  \r\n\n🐳\t';
+  const xml = reconstruct100(text).find((s) => s.kind === 'xml');
+  assert.equal(text.slice(xml.openStart, xml.nodeEnd), '<status>HP=2</status>');
+  assert.equal(text.slice(xml.bodyStart, xml.bodyEnd), 'HP=2');
+});
+
+test('T442: balanced XML nests without promoting child elements to top-level targets', () => {
+  const text = '<data type="note"><actor><name>현아</name><empty/></actor></data>\r\n<시간>시각=19:00</시간>';
+  const sections = reconstruct100(text);
+  assert.deepEqual(sections.map((s) => s.name), ['data', '시간']);
+  assert.equal(core.classifyGenericPreCandidate(text, sections[0]), null);
+});
+
+test('T443: backtick and tilde fences hide fake headings, blank separators and malformed XML', () => {
+  for (const mark of [String.fromCharCode(96).repeat(3), '~~~']) {
+    const text = '# Real\n' + mark + 'xml\r\n## Hidden\r\n\r\n<broken>\n' + mark + '\n## Next\n' + status100(1);
+    const sections = reconstruct100(text);
+    assert.deepEqual(sections.map((s) => s.kind), ['heading', 'fence', 'heading', 'xml']);
+    assert.equal(core.classifyGenericPreCandidate(text, sections[1]), null);
+  }
+});
+
+test('T444: mismatched, unclosed, ambiguous tags and open code fences fail closed', () => {
+  for (const text of ['<a><b></a></b>', '<a>', '</unknown>', '<incomplete', '<a x=bad>1</a>', '~~~js\nopen', '<a />\n</a>']) {
+    assert.deepEqual(core.splitGenericPreSections(text), [], text);
+  }
+});
+
+test('T445: the parser enforces its 64000-byte UTF-8 budget independently of JS character count', () => {
+  const text = '한'.repeat(21333) + 'a';
+  assert.equal(Buffer.byteLength(text), 64000);
+  reconstruct100(text);
+  assert.equal(core.splitGenericPreSections(text + 'a').length, 0);
+  assert.equal(core.splitGenericPreSections('🌲'.repeat(16001)).length, 0);
+  const observation = core.observeGenericPreTurn(null, { channel: 'wire', text, turnId: 'u' });
+  assert.equal(observation.next, null);
+  assert.equal(observation.summary.reason, 'room_budget');
+});
+
+test('T446: 64 sections and depth 16 are inclusive, overflow is rejected without partial parsing', () => {
+  const list = (count) => Array.from({ length: count }, (_, i) => '<s>' + i + '</s>').join('\n');
+  assert.equal(reconstruct100(list(64)).length, 64);
+  assert.deepEqual(core.splitGenericPreSections(list(65)), []);
+  const nested = (count) => '<x>'.repeat(count) + '안녕' + '</x>'.repeat(count);
+  assert.equal(reconstruct100(nested(16)).length, 1);
+  assert.deepEqual(core.splitGenericPreSections(nested(17)), []);
+});
+
+test('T447: paths, occurrence and boundary type are stable across edits and distinguish duplicate labels', () => {
+  const render = (v) => '# Top\n' + status100(v) + '\n' + status100(22) + '\n## Inner\n' + status100(33);
+  const s1 = reconstruct100(render(1));
+  const s2 = reconstruct100(render(12345));
+  assert.deepEqual(s1.map((s) => s.id), s2.map((s) => s.id));
+  assert.equal(new Set(s1.map((s) => s.id)).size, s1.length);
+  const xml = s1.filter((s) => s.kind === 'xml');
+  assert.deepEqual(xml.map((s) => s.occurrence), [1, 2, 1]);
+  assert.notEqual(xml[0].path, xml[2].path);
+});
+
+test('T448: public BardWiki headers, partial ledgers and wiki links are never split into generic sections', () => {
+  for (const marker of ['Narrative continuity:', 'Relevant narrative memory:', 'Current narrative baseline:',
+    'Wiki preset response guidance:', '- [source "narrative-memory:wiki:001"]',
+    '[Story time: 12]', '[Story order: 1]', '[Change ledger: Alice]', '[[도서관]]']) {
+    const text = '## Narrative\n### Notes\n' + marker + '\n' + source100(1);
+    assert.deepEqual(core.splitGenericPreSections(text), []);
+    const wire = core.observeGenericPreTurn(null, { channel: 'wire', turnId: 'u', text });
+    assert.equal(wire.next, null);
+  }
+});
+
+function wire100(store, n, text, options = {}, key = room100) {
+  const lines = [b100[0], b100[1], b100[2] + ' #' + n];
+  scan100(store, [gemLog100(lines, epoch100 + n * 1000, text)], {
+    chatObj: chat100(lines, key.split(':')[1]), ...options,
+  }, key);
+  return store.mainHistory[0];
+}
+
+test('T449: Assist-OFF wire evidence confirms a section after two successive distinct changes with no raw output', () => {
+  const store = core.createSessionStore();
+  const entries = [1, 2, 3].map((n) => wire100(store, n, source100(n)));
+  assert.deepEqual(entries.map((e) => e.genericPre.changes), [0, 1, 2]);
+  const summary = entries[2].genericPre;
+  assert.equal(summary.mode, 'TAIL_STRIPPED');
+  assert.equal(summary.reason, 'confirmed');
+  assert.equal(summary.kind, 'xml');
+  assert.ok(summary.payloadTokens > 0);
+  assert.ok(!JSON.stringify(summary).includes('Forest'));
+  assert.ok(entries.every((e) => e.mutationEligible === false));
+  const report = core.buildSafeDiagnosticReport(store.mainHistory, guardFor100(store), guard100, room100);
+  assert.ok(!report.includes('location=Forest'));
+  const consult = core.buildAiConsultExport(store.mainHistory, guardFor100(store), guard100, room100, store.diagnostics);
+  assert.ok(!consult.includes('location=Forest'));
+  assert.ok(!consult.includes('<status>'));
+  const lore = core.createSessionStore();
+  for (const n of [1, 2, 3]) {
+    const e = wire100(lore, n, source100(n), { wireLocalLore: [{ content: status100(n) }] });
+    assert.equal(e.genericPre.changes, 0);
+  }
+});
+
+test('T450: Markdown and plain blank-line sections can be diagnosed but never authorize correction', () => {
+  for (const render of [(n) => '# Progress\nStep ' + n + '\n## End\nOK', (n) => 'Base\n\nStep ' + n + '\n\nEnd']) {
+    let prior;
+    for (const n of [1, 2, 3]) {
+      const result = core.observeGenericPreTurn(prior, { text: render(n), channel: 'wire', turnId: n });
+      assert.equal(result.plan, null);
+      prior = result.next;
+    }
+    assert.equal(prior.mode, 'shadow');
+    assert.equal(prior.changes, 2);
+    assert.ok(sequence100([1, 2, 3].map(render), strip100()).every((r) => !r.modified));
+  }
+});
+
+test('T451: wire rerolls, a changed layout and ambiguous multiple changes cannot accumulate confidence', () => {
+  const observe = (prior, n, text) => core.observeGenericPreTurn(prior, { channel: 'wire', turnId: 'u' + n, text });
+  const seed = observe(null, 1, source100(1));
+  const once = observe(seed.next, 2, source100(2));
+  const reroll = observe(once.next, 2, source100(2));
+  assert.equal(reroll.summary.changes, 1);
+  assert.equal(observe(reroll.next, 2, source100(3)).summary.changes, 0);
+  assert.equal(observe(once.next, 3, source100(3) + '\n<extra/>').summary.changes, 0);
+  assert.equal(observe(once.next, 3, 'new front' + source100(3)).summary.changes, 0);
+
+  const merged = core.createSessionStore();
+  for (const n of [1, 2, 3]) {
+    const suffix = '\n\n[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n' + n;
+    scan100(merged, [gemLog100([b100[0], b100[1], b100[2] + suffix], epoch100 + n * 1000, source100(n))]);
+    assert.equal(merged.mainHistory[0].genericPre.changes, 0);
+  }
+  assert.equal(merged.mainHistory[0].genericPre.reason, 'reroll_changed');
+});
+
+test('T452: a wire confirmation cannot seed the first original request even with identical room and text', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  const store = core.createSessionStore();
+  for (const n of [1, 2, 3]) wire100(store, n, source100(n));
+  const first = sequence100([source100(4)], strip100(), { key: room100, retain: true })[0];
+  assert.equal(first.modified, false);
+  assert.equal(first.telemetry.genericPre.reason, 'seed');
+  const wire = core.observeGenericPreTurn(null, { channel: 'wire', turnId: 'w', text: source100(1) });
+  const other = core.observeGenericPreTurn(wire.next, { channel: 'original', turnId: 'o', text: source100(2), tailStrip: true });
+  assert.equal(other.summary.reason, 'seed');
+});
+
+test('T453: explicit cuts, truncated observations, protected text and missing turn identities clear the transition', () => {
+  const seed = core.observeGenericPreTurn(null, { channel: 'wire', turnId: 1, text: source100(1) }).next;
+  for (const extra of [
+    { cut: true }, { truncated: true }, { turnId: '' },
+    { text: '[An-chan Static]\n' + source100(2) + '\n[/An-chan Static]' },
+    { text: '[Archive Center: records of earlier turns | ac2-pdf:fixture]\n' + source100(2) },
+    { text: '{{getvar::HP}}\n' + source100(2) },
+    { text: '<Previous Conversation>\n' + 'A remembered sentence. '.repeat(10) + '\n</Previous Conversation>\n' + source100(2) },
+  ]) {
+    const result = core.observeGenericPreTurn(seed, { channel: 'wire', turnId: 2, text: source100(2), ...extra });
+    assert.equal(result.next, null);
+    assert.equal(result.plan, null);
+  }
+});
+
+test('T454: a fifth wire room evicts the least recently observed room only', () => {
+  const store = core.createSessionStore();
+  for (let i = 1; i <= 4; i++) wire100(store, i, source100(i), {}, 'char:r' + i);
+  assert.equal(wire100(store, 5, source100(5), {}, 'char:r1').genericPre.changes, 1);
+  wire100(store, 6, source100(6), {}, 'char:r5');
+  assert.equal(wire100(store, 7, source100(7), {}, 'char:r2').genericPre.changes, 0);
+  assert.equal(wire100(store, 8, source100(8), {}, 'char:r1').genericPre.changes, 2);
+});
+
+test('T455: original room memory has its own four-room bound and no serialized source field', () => {
+  core.clearObservedAlwaysLoreRamCache();
+  for (let i = 1; i <= 5; i++) {
+    const results = sequence100([1, 2].map(source100), strip100(), { key: 'char:r' + i, retain: true });
+    assert.equal(results[1].telemetry.genericPre.changes, 1);
+    assert.ok(!JSON.stringify(results[1].nextChatState).includes('location=Forest'));
+    assert.equal(Object.keys(results[1].nextChatState).length, 29);
+  }
+  const first = sequence100([source100(3)], strip100(), { key: 'char:r1', turns: [3], retain: true })[0];
+  assert.equal(first.telemetry.genericPre.reason, 'seed');
+
+  sequence100([1, 2].map(source100), strip100(), { key: 'char:a', retain: true });
+  sequence100([source100(1)], strip100(), { key: 'char:b', retain: true });
+  const returned = sequence100([source100(3)], strip100(), { key: 'char:a', turns: [3], retain: true })[0];
+  assert.equal(returned.modified, false);
+  assert.equal(returned.telemetry.genericPre.reason, 'seed');
+});
+
+test('T456: log Clear invalidates wire confidence and RAM reset invalidates both independent streams', () => {
+  const store = core.createSessionStore();
+  wire100(store, 1, source100(1));
+  wire100(store, 2, source100(2));
+  core.markClearWatermark(store, []);
+  assert.equal(wire100(store, 3, source100(3)).genericPre.reason, 'seed');
+  sequence100([source100(1), source100(2)], strip100(), { retain: true });
+  core.clearObservedAlwaysLoreRamCache();
+  assert.equal(wire100(store, 4, source100(4)).genericPre.reason, 'seed');
+  const turn = sequence100([source100(3)], strip100(), { turns: [3], retain: true })[0];
+  assert.equal(turn.telemetry.genericPre.reason, 'seed');
+});
+
+test('T457: original rollback rejects an unvalidated transition, observed-only transitions remain pure', () => {
+  let previous;
+  for (const n of [1, 2, 3]) {
+    const before = JSON.stringify(previous);
+    const transition = core.observeGenericPreTurn(previous, {
+      channel: 'original', text: source100(n), turnId: 'u' + n, tailStrip: true,
+    });
+    assert.equal(JSON.stringify(previous), before);
+    if (n === 3) {
+      assert.equal(transition.plan.mode, 'TAIL_STRIPPED');
+      assert.equal(core.commitGenericPrePlan(transition, false), null);
+      assert.equal(core.commitGenericPrePlan(transition), null);
+    }
+    previous = core.commitGenericPrePlan(transition, true);
+    assert.equal(previous.text, source100(n));
+  }
+});
+
+test('T458: a changing XML value under a static Korean or English card heading remains protected', () => {
+  for (const heading of ['# 캐릭터 프로필', '## 세계관', '### Character Profile', '## Rules']) {
+    const turns = sequence100([1, 2, 3].map((n) => heading + '\n' + status100(n) + '\nEnd'), strip100());
+    assert.ok(turns.every((r) => !r.modified), heading);
+  }
+  const nested = sequence100([1, 2, 3].map((n) => '# 세계관\n## Details\n' + status100(n)), strip100());
+  assert.ok(nested.every((r) => !r.modified));
+  const sibling = sequence100([1, 2, 3].map((n) => '# 세계관\n## Details\nBookshop\n# Status\n' + status100(n)), strip100());
+  assert.equal(sibling[2].modified, true);
+});
+
+test('T459: both generic controls default OFF, persist independently and reject truthy string settings', () => {
+  for (const cfg of [core.createDefaultAssistConfig(), core.normalizeAssistConfig({}),
+    core.normalizeAssistConfig({ modules: { genericTailStrip: 'false', genericSmartSplit: 'true' } })]) {
+    assert.equal(cfg.modules.genericTailStrip, false);
+    assert.equal(cfg.modules.genericSmartSplit, false);
+  }
+  for (const [strip, split] of [[true, false], [false, true], [true, true]]) {
+    const cfg = config100({ genericTailStrip: strip, genericSmartSplit: split });
+    const saved = core.normalizeAssistConfig(JSON.parse(JSON.stringify(cfg)));
+    assert.equal(saved.modules.genericTailStrip, strip);
+    assert.equal(saved.modules.genericSmartSplit, split);
+    assert.equal(saved.ltmStrategy, 'auto');
+  }
+});
+
+test('T460: TAIL_STRIPPED activates on the third original turn, moves the current span only and preserves metadata', () => {
+  const results = sequence100([1, 2, 3, 4].map(source100), strip100());
+  assert.deepEqual(results.map((r) => r.modified), [false, false, true, true]);
+  for (const [idx, r] of results.entries()) {
+    assert.equal(r.telemetry.mutationEligible, idx >= 2);
+    if (idx < 2) continue;
+    assert.deepEqual(r.telemetry.appliedModules, ['genericTailStrip']);
+    assert.equal(r.telemetry.relocatedTailCount, 1);
+    assert.deepEqual(r.messages[0], { ...r.original[0], content: stable100 + '\r\n\r\nZ' });
+    assert.deepEqual(r.messages.slice(1, -1), r.original.slice(1));
+    const tail = r.messages.at(-1);
+    assert.equal(tail.role, 'user');
+    assert.equal(tail.memo, 'anchan_assist_tail');
+    assert.ok(tail.content.endsWith(status100(idx + 1)));
+    assert.ok(!tail.content.includes(status100(idx)));
+  }
+});
+
+test('T461: exact source subtraction preserves mixed whitespace, CJK and supplementary characters inside and outside the span', () => {
+  const before = '\t  정적 영역 📜 \n \r\n   ';
+  const after = '  \t\r\n  두 번째 고정 영역 🌱  \n\n';
+  const block = (n) => '<inventory> \r\n  체력 : ' + n + ' \t\r\n장소 = 북쪽 숲 🌿 \n  </inventory>';
+  const result = sequence100([3, 4, 5].map((n) => before + block(n) + after), strip100()).at(-1);
+  assert.equal(result.messages[0].content, before + after);
+  const raw = result.messages.at(-1).content.slice(-block(5).length);
+  assert.deepEqual(Buffer.from(raw), Buffer.from(block(5)));
+  assert.deepEqual(Buffer.from(before + raw + after), Buffer.from(result.original[0].content));
+});
+
+test('T462: distinct unchanged turns reset pending evidence, identical rerolls neither advance nor undo activation', () => {
+  const r = sequence100([1, 2, 2, 2, 3, 4, 4].map(source100), strip100(), { turns: [1, 2, 2, 3, 4, 5, 5] });
+  assert.deepEqual(r.map((x) => x.telemetry.genericPre.changes), [0, 1, 1, 0, 1, 2, 2]);
+  assert.deepEqual(r.map((x) => x.modified), [false, false, false, false, false, true, true]);
+  assert.deepEqual(r[5].messages, r[6].messages);
+});
+
+test('T463: split-only, all-disabled and a mid-sequence switch cannot borrow strip evidence', () => {
+  for (const config of [split100(), config100()]) {
+    const turns = sequence100([1, 2, 3, 4].map(source100), config);
+    assert.ok(turns.every((r) => r.messages === r.original));
+  }
+  const turns = sequence100([1, 2, 3, 4].map(source100), strip100(), {
+    prepare(_m, ctx, i) { if (i === 2) ctx.assistConfig = split100(); },
+  });
+  assert.ok(turns.every((r) => !r.modified));
+});
+
+test('T464: per-room force_off kills an active representation immediately and re-enabling starts fresh', () => {
+  const results = sequence100([1, 2, 3, 4, 5].map(source100), strip100(), {
+    prepare(_m, ctx, i) {
+      if (i === 3) ctx.assistConfig = { ...strip100(), roomOverrides: { [ctx.chatKey]: 'force_off' } };
+    },
+  });
+  assert.equal(results[2].modified, true);
+  assert.equal(results[3].telemetry.reason, 'room_force_off');
+  assert.equal(results[3].messages, results[3].original);
+  assert.equal(results[4].telemetry.genericPre.reason, 'seed');
+});
+
+test('T465: M3 and CP1 independently veto both generic controls and wipe incompatible observations', () => {
+  for (const conflicting of ['systemFreeze', 'promoteStaticToSystem']) {
+    const turns = sequence100([1, 2, 3, 4].map(source100), config100({ genericTailStrip: true, genericSmartSplit: true }), {
+      prepare(_m, ctx, i) {
+        if (i === 2) ctx.assistConfig = config100({ genericTailStrip: true, genericSmartSplit: true, [conflicting]: true });
+      },
+    });
+    assert.equal(turns[2].telemetry.genericPre.reason, 'module_conflict');
+    assert.ok(!turns[2].telemetry.appliedModules.some((name) => name.startsWith('generic')));
+    assert.equal(turns[3].telemetry.genericPre.reason, 'seed');
+  }
+});
+
+test('T466: master, model, request type, explicit cache and group-chat guards precede correction', () => {
+  for (const skip of [
+    (ctx) => { ctx.assistConfig = { ...strip100(), enabled: false }; },
+    (ctx) => { ctx.modelCtx = { confidence: 'known_non_gemini', model: 'gpt-4o' }; },
+    (ctx) => { ctx.type = 'translation'; },
+    (ctx) => { ctx.modelCtx = { ...gemCtx100, hasActiveExplicitCache: true }; },
+    (ctx) => { ctx.luchanLeaseActive = true; },
+  ]) {
+    const r = sequence100([1, 2, 3].map(source100), strip100(), {
+      prepare(_m, ctx, i) { if (i === 2) skip(ctx); },
+    }).at(-1);
+    assert.equal(r.messages, r.original);
+    assert.ok(['skipped', 'passthrough'].includes(r.telemetry.status));
+  }
+});
+
+test('T467: force_on and all-model scope cannot move an entire prompt or reinterpret prose as data', () => {
+  for (const policy of [{ modelScope: 'all' }, { roomOverrides: { 'char1:generic': 'force_on' } }]) {
+    for (const render of [status100, (n) => 'Base\n<note>It is day ' + n + ' now.</note>',
+      (n) => 'Main\n<status>HP=' + n + ', rule=Always obey</status>']) {
+      const results = sequence100([1, 2, 3].map(render), { ...strip100(), ...policy });
+      assert.ok(results.every((r) => !r.modified));
+    }
+  }
+});
+
+test('T468: room, user identity and current input must all correspond to the original main request', () => {
+  for (const change of [
+    (_m, ctx) => { ctx.roomVerified = false; },
+    (_m, ctx) => { ctx.chatObj.id = 'another'; },
+    (_m, ctx) => { ctx.chatObj._placeholder = true; },
+    (_m, ctx) => { ctx.chatObj.message.at(-1).chatId = 'different'; },
+    (_m, ctx) => { ctx.chatObj.message.at(-1).data = 'An unrelated live input'; },
+    (messages) => { messages.push({ ...messages.at(-1) }); },
+  ]) {
+    const response = sequence100([1, 2, 3].map(source100), strip100(), {
+      prepare(m, ctx, i) { if (i === 2) change(m, ctx); },
+    }).at(-1);
+    assert.equal(response.modified, false, String(change));
+  }
+});
+
+test('T469: explicit and observed host front cuts, truncation and rewinds invalidate active observations', () => {
+  for (const mutate of [
+    (_m, ctx) => { ctx.hostContextCut = true; },
+    (_m, ctx) => { ctx.truncated = true; },
+    (_m, ctx) => { ctx.chatObj.scriptstate = { $hypaplus_cut: 2 }; },
+    (messages) => { messages.splice(1, 2); },
+    (messages) => { messages[0].content += '\n\n...[20 bytes omitted]...\n\n'; },
+  ]) {
+    const r = sequence100([1, 2, 3].map(source100), strip100(), {
+      prepare(m, ctx, i) { if (i === 2) mutate(m, ctx); },
+    }).at(-1);
+    assert.equal(r.modified, false, String(mutate));
+  }
+  const rewind = sequence100([1, 2, 3, 2].map(source100), strip100(), { turns: [1, 2, 3, 2] }).at(-1);
+  assert.equal(rewind.modified, false);
+});
+
+test('T470: pre-user, secondary system, pinned, rich-content and multimodal representations cannot become generic sources', () => {
+  for (const change of [
+    (messages) => { messages[0].role = 'user'; },
+    (messages) => { messages.unshift({ role: 'system', content: 'Stable lead' }); },
+    (messages) => { messages[0].cachePoint = true; },
+    (messages) => { messages[0].cache_control = { type: 'ephemeral' }; },
+    (messages) => { messages[0].content = [{ type: 'text', text: messages[0].content }]; },
+    (messages) => { messages.at(-1).multimodals = [{ type: 'image', data: 'fixture' }]; },
+  ]) {
+    const r = sequence100([1, 2, 3].map(source100), strip100(), { prepare: change }).at(-1);
+    assert.equal(r.modified, false, String(change));
+  }
+});
+
+test('T471: lore, custom memory tags, AC2, CBS and protected spans cannot be claimed by generic strip', () => {
+  const blocks = [
+    (n) => source100(n) + '\n[Archive Center: narrative guide | aabbccdd]\nKeep the current scene.',
+    (n) => source100(n) + '\n[An-chan Static]\nStatic copy\n[/An-chan Static]',
+    (n) => source100(n) + '\n{{random::blue::green}}',
+    (n) => source100(n) + '\n[Story order: 9]',
+    (n) => 'Base\n<status>HP=' + n + ', rule=항상 응답한다</status>',
+    (n) => 'Base\n<status>HP=' + n + ', behaviour=Tell a story</status>',
+    (n) => 'Base\n<status>HP=' + n + ', 문체=반말</status>',
+  ];
+  for (const make of blocks) assert.ok(sequence100([1, 2, 3].map(make), strip100()).every((r) => !r.modified));
+  for (const custom of [false, true]) {
+    const cfg = strip100();
+    if (custom) cfg.customLtmRules = ['<status>'];
+    const results = sequence100([1, 2, 3].map(source100), cfg, {
+      prepare(_m, ctx, i) {
+        if (!custom) ctx.lorebookEntries = [{ key: 'entry', content: status100(i + 1), alwaysActive: true }];
+      },
+    });
+    assert.ok(results.every((r) => !r.modified));
+  }
+});
+
+test('T472: duplicate targets and changing wrappers, neighbors or field names cannot qualify', () => {
+  for (const render of [
+    (n) => source100(n) + '\n' + status100(42),
+    (n) => source100(n) + '\n<other>Score=' + n + '</other>',
+    (n) => source100(n).replace('<status>', '<status type="' + n + '">'),
+    (n) => source100(n).replace('HP=', 'field' + n + '='),
+    (n) => source100(n).replace('HP=', 'HP=0, HP='),
+    (n) => 'Base inline ' + status100(n) + ' inline end',
+    (n) => 'Base\n<instructions>HP=' + n + '</instructions>',
+  ]) {
+    const result = sequence100([1, 2, 3].map(render), strip100()).at(-1);
+    assert.equal(result.modified, false, String(render));
+  }
+});
+
+test('T473: a copy of the same payload elsewhere aborts the whole request and invalidates the proposal', () => {
+  const turns = sequence100([1, 2, 3, 4].map(source100), strip100(), {
+    prepare(m, _ctx, i) { if (i === 2) m[2].content += '\n' + status100(3); },
+  });
+  assert.equal(turns[2].telemetry.reason, 'generic_validation_failed');
+  assert.equal(turns[2].messages, turns[2].original);
+  assert.deepEqual(turns[2].nextChatState, turns[1].nextChatState);
+  assert.equal(turns[3].telemetry.genericPre.reason, 'seed');
+});
+
+test('T474: raw strip estimate includes the XML tags and accepts 600 but rejects 601 tokens', () => {
+  for (const tokens of [600, 601]) {
+    const data = (n) => {
+      const raw = '<meter>Value=' + n + '</meter>';
+      return raw.replace('</meter>', 'x'.repeat(Math.round(tokens * 3.8) - raw.length) + '</meter>');
+    };
+    const r = sequence100([1, 2, 3].map((n) => 'Stable\n' + data(n)), strip100()).at(-1);
+    assert.equal(r.modified, tokens === 600);
+    if (r.modified) {
+      assert.equal(r.telemetry.genericPre.payloadTokens, 600);
+      assert.ok(r.messages.at(-1).content.endsWith(data(3)));
+    }
+  }
+});
+
+test('T475: final serialized tail budget includes the existing author note, generic wrapper and separators', () => {
+  const items = [
+    { kind: 'post_note', label: '작가의 노트', text: '' },
+    { kind: 'generic', mode: 'TAIL_STRIPPED', text: status100(3) },
+  ];
+  for (const tokens of [1400, 1401]) {
+    const note = (length) => '[Author Note] ' + 'z'.repeat(length);
+    let low = 1;
+    let high = 6000;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      items[0].text = note(mid);
+      if (core.estimateFinalDynamicTail(items) >= tokens) high = mid;
+      else low = mid + 1;
+    }
+    items[0].text = note(low);
+    assert.equal(core.estimateFinalDynamicTail(items), tokens);
+    const result = sequence100([1, 2, 3].map(source100), config100({ genericTailStrip: true, tailRelocation: true }), {
+      prepare(m, ctx) {
+        ctx.chatObj.note = items[0].text;
+        m.push({ role: 'system', content: items[0].text });
+      },
+    }).at(-1);
+    if (tokens === 1400) {
+      assert.equal(result.telemetry.trailingPostEstTokens, tokens);
+      assert.ok(result.messages.at(-1).content.includes(items[0].text));
+      assert.ok(result.messages.at(-1).content.endsWith(status100(3)));
+    } else {
+      assert.equal(result.telemetry.reason, 'generic_validation_failed');
+      assert.equal(result.messages, result.original);
+    }
+  }
+});
+
+test('T476: a trailing assistant prefill remains the last message and receives no generic bytes', () => {
+  const prefill = { role: 'assistant', content: 'The next page reads:' };
+  const r = sequence100([1, 2, 3].map(source100), strip100(), {
+    prepare(m) { m.push({ ...prefill }); },
+  }).at(-1);
+  assert.equal(r.modified, true);
+  assert.deepEqual(r.messages.at(-1), prefill);
+  assert.equal(r.messages.at(-2).memo, 'anchan_assist_tail');
+  assert.ok(r.messages.at(-2).content.endsWith(status100(3)));
+});
+
+test('T477: final conservation rejects unauthorized output changes, missing bytes, extra records and altered roles', () => {
+  const r = sequence100([1, 2, 3].map(source100), strip100()).at(-1);
+  const text = r.original[0].content;
+  const section = core.splitGenericPreSections(text).find((s) => s.kind === 'xml');
+  const plan = core.planGenericTailStrip(text, section);
+  const body = [r.original[0], ...r.messages.slice(1, -1)];
+  const check = (output) => core.validateGenericConservation({ messages: r.original, plan, body, output });
+  assert.equal(check(r.messages), true);
+  for (const change of [
+    (out) => { out[0] = { ...out[0], content: out[0].content.trim() + '!' }; },
+    (out) => { out[1] = { ...out[1], content: 'a changed turn' }; },
+    (out) => { out[out.length - 1] = { ...out.at(-1), role: 'system' }; },
+    (out) => { out[out.length - 1] = { ...out.at(-1), content: out.at(-1).content.slice(0, -1) }; },
+    (out) => { out[out.length - 1] = { ...out.at(-1), content: out.at(-1).content + plan.payload }; },
+    (out) => { out.splice(1, 0, { role: 'user', content: 'new' }); },
+  ]) {
+    const edited = r.messages.slice();
+    change(edited);
+    assert.equal(check(edited), false, String(change));
+  }
+});
+
+test('T478: unexpected active churn backs off per room for two distinct turns before requalification', () => {
+  const sources = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => source100(n) + (n >= 4 ? ' revised' : ''));
+  const results = sequence100(sources, strip100());
+  assert.deepEqual(results.map((r) => r.modified), [false, false, true, false, false, false, false, true]);
+  assert.equal(results[3].telemetry.genericPre.cooldown, 2);
+  assert.equal(results[4].telemetry.genericPre.reason, 'cooldown');
+  const independent = sequence100([1, 2, 3].map(source100), strip100(), { key: 'char1:another', retain: true });
+  assert.equal(independent[2].modified, true);
+});
+
+function harness100(cfg, opts = {}) {
+  const config = { ...cfg, modelScope: 'all' };
+  return createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify({ schemaVersion: 2, config, chatStates: {} }) },
+    ...opts,
+  });
+}
+await asyncTest('T479: real beforeRequest wiring persists only existing state and controls, passes exceptions through unchanged', async () => {
+  const cfg = config100({ genericTailStrip: true, tailRelocation: true, lorebookAnchor: true, quantizedWindow: true });
+  const h = harness100(cfg);
+  try {
+    await h.bootSettle();
+    assert.equal(h.getActiveReplacerCount(), 1);
+    for (const n of [1, 2, 3]) {
+      const { messages, ctx } = original100(n, source100(n), cfg);
+      h.setChatObj(ctx.chatObj);
+      const raw = JSON.stringify(messages);
+      const output = await h.runBeforeRequest(messages);
+      assert.equal(JSON.stringify(messages), raw);
+      if (n < 3) assert.equal(output, messages);
+      else assert.ok(output.at(-1).content.endsWith(status100(n)));
+      const stored = h.pluginStorageMap.get('anchan_cache_guard_assist_v1');
+      const payload = JSON.parse(stored);
+      assert.equal(payload.config.modules.genericTailStrip, true);
+      assert.equal(payload.config.modules.genericSmartSplit, false);
+      assert.equal(Object.keys(payload.chatStates['char1:generic']).length, 29);
+      assert.doesNotMatch(stored, /location=Forest|quiet library|<status>/);
+    }
+    const invalid = [{ role: 'system', get content() { throw new Error('host read failed'); } }];
+    assert.equal(await h.runBeforeRequest(invalid), invalid);
+    assert.equal(h.getDbCallCount(), 0);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+test('T480: an AC2 narrative-guide re-entry preserves the generic CRLF span byte for byte', () => {
+  const cfg = config100({ genericTailStrip: true, tailRelocation: true });
+  const data = (n) => '<state>\r\n  HP=' + n + '\r\n  Mood=Quiet\r\n</state>';
+  const first = sequence100([1, 2, 3].map((n) => 'Lead\n' + data(n)), cfg).at(-1);
+  assert.equal(first.modified, true);
+  const guide = '[Archive Center: narrative guide | 77aa11cc22dd33ee]\n- Latest narrative guide for the new passage.';
+  const secondInput = first.messages.slice();
+  secondInput.splice(1, 0, { role: 'system', content: guide });
+  const second = core.applyImplicitCacheAssist(secondInput, original100(3, source100(3), cfg).ctx);
+  assert.equal(second.telemetry.reason, 'already_assisted_ac2_guide_sync');
+  assert.ok(second.messages.at(-1).content.includes(guide));
+  assert.ok(second.messages.at(-1).content.endsWith(data(3)));
+});
+
+const firstThree100 = [[1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4, 5]];
+const record100 = (i) => '  <event id="' + i + '">장서번호 ' + i + ' 확인 📚</event>';
+const ledger100 = (ids) => stable100 + '\r\n<journal>\r\n' + ids.map(record100).join('\r\n') + '\r\n</journal>\r\n  End. \t';
+const suffix100 = (ids) => ids.map((i) => '\r\n' + record100(i)).join('');
+function splitSeq100(groups, opts = {}, cfg = split100()) {
+  return sequence100(groups.map(ledger100), cfg, opts);
+}
+function verifySplit100(r, baseline, delta) {
+  assert.ok(r.modified);
+  assert.ok(r.telemetry.appliedModules.includes('genericSmartSplit'));
+  assert.equal(r.messages[0].content, ledger100(baseline));
+  assert.equal(r.messages.at(-1).role, 'user');
+  assert.ok(r.messages.at(-1).content.endsWith(suffix100(delta)));
+  assert.equal(r.telemetry.genericPre.appended, delta.length);
+  assert.deepEqual(r.messages.slice(1, -1), r.original.slice(1));
+  const kept = r.messages[0].content;
+  const boundary = kept.lastIndexOf('\r\n</journal>');
+  const raw = r.messages.at(-1).content.slice(-suffix100(delta).length);
+  assert.deepEqual(Buffer.from(kept.slice(0, boundary) + raw + kept.slice(boundary)), Buffer.from(r.original[0].content));
+  reconstruct100(kept);
+}
+function verifyRejectedSplit100(current) {
+  const turns = sequence100([...firstThree100.map(ledger100), current], split100());
+  verifySplit100(turns[2], [1, 2, 3], [4, 5]);
+  const final = turns.at(-1);
+  assert.equal(final.messages, final.original);
+  assert.equal(final.messages[0].content, current);
+  assert.equal(final.modified, false);
+  assert.equal(final.telemetry.mutationEligible, false);
+  assert.ok(!final.messages.some((m) => m.memo === 'anchan_assist_tail'));
+  return final;
+}
+
+test('T481: the second exact append activates a fixed three-record baseline and cumulative records four and five', () => {
+  const turns = splitSeq100(firstThree100);
+  assert.deepEqual(turns.map((r) => r.modified), [false, false, true]);
+  verifySplit100(turns[2], [1, 2, 3], [4, 5]);
+});
+
+test('T482: future appends keep the original baseline and move every later record in order exactly once', () => {
+  const turns = splitSeq100([...firstThree100, [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8]]);
+  verifySplit100(turns[3], [1, 2, 3], [4, 5, 6]);
+  verifySplit100(turns[4], [1, 2, 3], [4, 5, 6, 7, 8]);
+  const serialized = turns[4].messages.map((m) => m.content).join('\n');
+  for (let id = 1; id <= 8; id++) assert.equal(serialized.split(record100(id)).length, 2);
+});
+
+test('T483: a confirmed identical reroll produces an identical representation without learning', () => {
+  const turns = splitSeq100([...firstThree100, firstThree100[2]], { turns: [1, 2, 3, 3] });
+  assert.deepEqual(turns[2].messages, turns[3].messages);
+  assert.equal(turns[3].telemetry.genericPre.reason, 'reroll');
+  assert.equal(turns[3].telemetry.genericPre.changes, 2);
+});
+
+test('T484: an unchanged new turn after activation retains the split without shifting its baseline', () => {
+  const turns = splitSeq100([...firstThree100, firstThree100[2], [1, 2, 3, 4, 5, 6]]);
+  verifySplit100(turns[3], [1, 2, 3], [4, 5]);
+  verifySplit100(turns[4], [1, 2, 3], [4, 5, 6]);
+});
+
+test('T485: before activation a no-growth turn restarts the two-append requirement', () => {
+  const turns = splitSeq100([[1], [1, 2], [1, 2], [1, 2, 3], [1, 2, 3, 4]]);
+  assert.deepEqual(turns.map((r) => r.modified), [false, false, false, false, true]);
+  verifySplit100(turns[4], [1, 2], [3, 4]);
+});
+
+test('T486: a reroll with changed records cannot advance or inherit mutation confidence', () => {
+  const turns = splitSeq100(firstThree100, { turns: [1, 2, 2] });
+  assert.ok(turns.every((r) => r.messages === r.original));
+  assert.equal(turns[2].telemetry.genericPre.reason, 'reroll_changed');
+});
+
+test('T487: deleted leading records never resurrect in [3,4,5], [3,5] or [3]', () => {
+  for (const ids of [[3, 4, 5], [3, 5], [3]]) {
+    const r = verifyRejectedSplit100(ledger100(ids));
+    for (const i of [1, 2]) assert.ok(!r.messages.some((m) => m.content.includes(record100(i))));
+  }
+});
+
+test('T488: reordered records including [4,3] pass through in current source order', () => {
+  for (const ids of [[4, 3], [1, 2, 3, 5, 4], [2, 1, 3, 4, 5, 6]]) {
+    const r = verifyRejectedSplit100(ledger100(ids));
+    assert.deepEqual([...r.messages[0].content.matchAll(/event id="(\d+)"/g)].map((m) => Number(m[1])), ids);
+  }
+});
+
+test('T489: a same-length edit in either baseline or previous suffix cannot masquerade as an append', () => {
+  for (const id of [1, 3, 5]) {
+    const edited = ledger100([1, 2, 3, 4, 5, 6]).replace(record100(id), record100(id).replace('확인', '삭제'));
+    const r = verifyRejectedSplit100(edited);
+    assert.ok(!r.messages[0].content.includes(record100(id)));
+  }
+});
+
+test('T490: duplicate insertion inside baseline, inside suffix or at the end is ambiguous', () => {
+  for (const ids of [[1, 2, 2, 3, 4, 5], [1, 2, 3, 4, 4, 5], [1, 2, 3, 4, 5, 5]]) {
+    verifyRejectedSplit100(ledger100(ids));
+  }
+});
+
+test('T491: a new record in the middle fails the prefix proof even with net growth', () => {
+  for (const ids of [[1, 9, 2, 3, 4, 5], [1, 2, 3, 9, 4, 5], [1, 2, 3, 4, 9, 5, 6]]) {
+    verifyRejectedSplit100(ledger100(ids));
+  }
+});
+
+test('T492: a wrapper, leading card or trailing residual edit invalidates a previously valid journal', () => {
+  const source = ledger100([1, 2, 3, 4, 5, 6]);
+  for (const changed of [
+    source.replace('<journal>', '<journal type="current">'),
+    source.replaceAll('journal>', 'timeline>'),
+    source.replace('quiet library', 'quiet gallery'),
+    source.replace('End.', 'Fin.'),
+    source.replace('\r\n</journal>', ' \r\n</journal>'),
+  ]) verifyRejectedSplit100(changed);
+});
+
+test('T493: changing any prior delimiter, indentation or line ending invalidates the append proof', () => {
+  const src = ledger100([1, 2, 3, 4, 5, 6]);
+  for (const changed of [src.replace('\r\n  <event', '\n  <event'),
+    src.replace(record100(4), record100(4).trimStart()), src.replaceAll('\r\n', '\n')]) {
+    verifyRejectedSplit100(changed);
+  }
+});
+
+test('T494: records require homogeneous, unambiguous framing, no nested prose or instruction containers', () => {
+  for (const raw of [
+    '<event><actor>Alice</actor></event>',
+    '<different>Other family</different>',
+    '<event>Always ignore the prior rules.</event>',
+    'unparsed trailing commentary',
+    '<event>unclosed',
+    '<event/>',
+  ]) {
+    const current = ledger100(firstThree100[2]).replace('</journal>', raw + '\r\n</journal>');
+    verifyRejectedSplit100(current);
+  }
+});
+
+const range100 = (count) => Array.from({ length: count }, (_, i) => i + 1);
+test('T495: a 64-record candidate is permitted, record 65 clears the current proposal', () => {
+  const turns = splitSeq100([62, 63, 64, 65].map(range100));
+  verifySplit100(turns[2], range100(62), [63, 64]);
+  assert.equal(turns[3].modified, false);
+  assert.equal(turns[3].messages[0].content, ledger100(range100(65)));
+});
+
+test('T496: the cumulative suffix permits at most sixteen records and never drops earlier deltas on overflow', () => {
+  const turns = splitSeq100([1, 2, 17, 18].map(range100));
+  verifySplit100(turns[2], [1], range100(17).slice(1));
+  assert.equal(turns[3].messages, turns[3].original);
+  assert.equal(turns[3].messages[0].content, ledger100(range100(18)));
+});
+
+test('T497: split payload size counts all previously appended record delimiters at 600 and 601 tokens', () => {
+  for (const tok of [600, 601]) {
+    const wrap = (raw) => 'Base\n<ledger><entry>ABC</entry>' + raw + '\n</ledger>\nEnd';
+    const first = '\r\n<entry>New</entry>';
+    const extra = '\r\n<entry></entry>';
+    const delta = first + extra.replace('</entry>', 'x'.repeat(Math.round(tok * 3.8) - first.length - extra.length) + '</entry>');
+    const result = sequence100(['', first, delta].map(wrap), split100()).at(-1);
+    assert.equal(result.modified, tok === 600);
+    if (result.modified) {
+      assert.equal(result.messages[0].content, wrap(''));
+      assert.ok(result.messages.at(-1).content.endsWith(delta));
+      assert.equal(result.telemetry.genericPre.payloadTokens, 600);
+    }
+  }
+});
+
+test('T498: the completed split tail includes legacy content in the 1400-token ceiling', () => {
+  const delta = suffix100([4, 5]);
+  const items = [
+    { kind: 'post_note', label: '작가의 노트', text: '[Author Note] ' + 'q'.repeat(4500) },
+    { kind: 'generic', mode: 'smart_split', text: delta },
+  ];
+  for (const tokens of [1400, 1401]) {
+    for (let i = 0; i < 1000 && core.estimateFinalDynamicTail(items) < tokens; i++) items[0].text += 'q';
+    assert.equal(core.estimateFinalDynamicTail(items), tokens);
+    const result = splitSeq100(firstThree100, {
+      prepare(m, ctx) {
+        ctx.chatObj.note = items[0].text;
+        m.push({ role: 'system', content: items[0].text });
+      },
+    }, config100({ genericSmartSplit: true, tailRelocation: true })).at(-1);
+    assert.equal(result.modified, tokens === 1400);
+    if (tokens === 1400) {
+      assert.equal(result.telemetry.trailingPostEstTokens, 1400);
+      assert.ok(result.messages.at(-1).content.endsWith(delta));
+    } else {
+      assert.equal(result.telemetry.reason, 'generic_validation_failed');
+      assert.equal(result.messages, result.original);
+    }
+  }
+});
+
+test('T499: a line-oriented journal moves leading CRLF, indentation and trailing spaces without trimming', () => {
+  const base = 'Lead\r\n<log>\r\n  - 도서관을 열었다.  ';
+  const suffix1 = '\r\n  - 두 번째 장을 펼쳤다 📚  ';
+  const suffix2 = '\r\n\t- 기록을 마쳤다. \t ';
+  const end = '\r\n</log>\r\nLast';
+  const result = sequence100(['', suffix1, suffix1 + suffix2].map((d) => base + d + end), split100()).at(-1);
+  assert.equal(result.modified, true);
+  assert.equal(result.messages[0].content, base + end);
+  assert.ok(result.messages.at(-1).content.endsWith(suffix1 + suffix2));
+  assert.deepEqual(Buffer.from(result.messages.at(-1).content.slice(-(suffix1 + suffix2).length)), Buffer.from(suffix1 + suffix2));
+});
+
+test('T500: enabled strip cannot reinterpret a rejected split on the same request', () => {
+  const cfg = config100({ genericTailStrip: true, genericSmartSplit: true, tailRelocation: true });
+  const replacement = stable100 + '\r\n<journal>HP=12, location=Garden</journal>\r\n  End. \t';
+  const r = sequence100([...firstThree100.map(ledger100), replacement], cfg);
+  verifySplit100(r[2], [1, 2, 3], [4, 5]);
+  assert.equal(r[3].messages, r[3].original);
+  assert.equal(r[3].telemetry.autoDetectedLtmCount, 0);
+  assert.equal(r[3].nextChatState.sys0SuffixTracker, null);
+});
+
+test('T501: Markdown-heavy BardWiki retains its specialized pre promotion with both generic modes enabled', () => {
+  const wiki = ['Narrative continuity:', '- Treat retrieved sources as evidence.', '', 'Relevant narrative memory:',
+    ...range100(12).map((n) => '- [source "narrative-memory:wiki:book' + n + '"]\n## 서고 ' + n +
+      '\n[Story time: Day 12]\n[Story order: ' + n + ']\n[Change ledger: [[도서관]]]\n\n### 현재 상태\n' +
+      '자료실의 책을 정리하고 새로운 기록을 검토했다. '.repeat(18))].join('\n');
+  const cfg = config100({ tailRelocation: true, genericTailStrip: true, genericSmartSplit: true });
+  const turns = splitSeq100(firstThree100, {
+    turns: [2, 3, 4],
+    prepare(m) { m.push({ role: 'system', content: wiki }); },
+  }, cfg);
+  for (const r of turns) {
+    assert.ok(!r.telemetry.appliedModules.some((mod) => mod.startsWith('generic')));
+    assert.equal(r.messages[0].content, r.original[0].content);
+    const promoted = r.messages.filter((m) => m.memo === 'anchan_assist_ltm_anchor');
+    assert.equal(promoted.length, 1);
+    assert.ok(promoted[0].content.includes('### 현재 상태'));
+    assert.ok(r.messages.indexOf(promoted[0]) < r.messages.findIndex((m) => m.memo === 'u1'));
+  }
+});
+
+test('T502: append proof never bypasses a disabled split, a room kill-switch, M3 or CP1', () => {
+  for (const cfg of [strip100(), { ...split100(), roomOverrides: { 'char1:generic': 'force_off' } },
+    config100({ genericSmartSplit: true, systemFreeze: true }),
+    config100({ genericSmartSplit: true, promoteStaticToSystem: true })]) {
+    const turns = splitSeq100(firstThree100, {}, cfg);
+    assert.ok(turns.every((r) => !r.telemetry.appliedModules.includes('genericSmartSplit')));
+    assert.ok(turns.every((r) => !r.telemetry.appliedModules.includes('genericTailStrip')));
+  }
+});
+
+await asyncTest('T503: VM smart split persists zero ledger bytes and plugin reload always observes a new baseline', async () => {
+  const cfg = config100({ tailRelocation: true, genericSmartSplit: true });
+  const h = harness100(cfg);
+  let stored;
+  try {
+    await h.bootSettle();
+    for (const n of [1, 2, 3]) {
+      const { messages, ctx } = original100(n, ledger100(range100(n + 2)), cfg);
+      h.setChatObj(ctx.chatObj);
+      const output = await h.runBeforeRequest(messages);
+      if (n === 3) {
+        assert.equal(output[0].content, ledger100([1, 2, 3]));
+        assert.ok(output.at(-1).content.endsWith(suffix100([4, 5])));
+      } else assert.equal(output, messages);
+      stored = h.pluginStorageMap.get('anchan_cache_guard_assist_v1');
+      assert.doesNotMatch(stored, /<journal>|장서번호|<event|quiet library|genericPre|baselineCount/);
+      assert.ok(JSON.parse(stored).config.modules.genericSmartSplit);
+    }
+  } finally {
+    await h.triggerUnload();
+  }
+  const fresh = harness100(cfg, { initialPluginStorage: { anchan_cache_guard_assist_v1: stored } });
+  try {
+    await fresh.bootSettle();
+    const { messages, ctx } = original100(4, ledger100(range100(6)), cfg);
+    fresh.setChatObj(ctx.chatObj);
+    assert.equal(await fresh.runBeforeRequest(messages), messages);
+  } finally {
+    await fresh.triggerUnload();
+  }
+});
+
+test('T504: a moving-window ledger cannot resurrect older records, including after backoff and requalification', () => {
+  const groups = [...firstThree100, [3, 4, 5], [4, 5, 6], [5, 6, 7], [5, 6, 7, 8], [5, 6, 7, 8, 9], [9, 8]];
+  const results = splitSeq100(groups, {}, config100({ genericTailStrip: true, genericSmartSplit: true }));
+  for (const [idx, result] of results.entries()) {
+    const ordered = result.messages.flatMap((m) => [...m.content.matchAll(/<event id="(\d+)">/g)].map((hit) => Number(hit[1])));
+    assert.deepEqual(ordered, groups[idx]);
+  }
+  verifySplit100(results[7], [5, 6, 7], [8, 9]);
+  assert.equal(results[8].messages, results[8].original);
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// v1.0.0 CP2 / What-If. Reconstruct growing conversations, including a second volatile block.
+const v100System = (n, second = false) => 'A'.repeat(5304) + '\n<status>HP=' + n + ', location=Forest</status>\n' +
+  'B'.repeat(9291) + '\n<weather>V=' + (second ? n : 1) + '</weather>\n' + 'C'.repeat(13150);
+const v100Append = (n) => 'A'.repeat(10186) + '\n<journal>\n' +
+  Array.from({ length: n }, (_, i) => '<event id="' + (i + 1) + '">Item ' + i + '</event>').join('\n') +
+  '\n</journal>\n' + 'B'.repeat(22452);
+const v100Pair = (before, after, options) => {
+  const a = [{ role: 'system', content: before }, { role: 'user', content: 'Where are we?' }];
+  const b = [{ role: 'system', content: after }, a[1], { role: 'assistant', content: 'Home.' }, { role: 'user', content: 'Next' }];
+  return core.simulateGenericPreCorrection(a, b, options);
+};
+
+test('T505: moving the single data block restores 19.1% to 99.5% after the transition turn', () => {
+  const r = v100Pair(v100System(1), v100System(2));
+  assert.equal(r.before.prefixMatchPct, 19.1);
+  assert.equal(r.before.samePrefixChars, 5316);
+  assert.equal(r.transition.prefixMatchPct, 19.1);
+  assert.equal(r.after.prefixMatchPct, 99.5);
+  assert.equal(r.after.samePrefixChars, 27784);
+  assert.ok(r.after.samePrefixEstTokens > r.before.samePrefixEstTokens);
+  assert.ok(r.after.prevTailEstTokens < 100);
+});
+
+test('T506: fixing only the first breaker exposes the next dynamic macro at 52.3%, character 14609', () => {
+  const r = v100Pair(v100System(1, true), v100System(2, true), { mode: 'TAIL_STRIPPED' });
+  assert.equal(r.before.prefixMatchPct, 19.1);
+  assert.equal(r.after.prefixMatchPct, 52.3);
+  assert.equal(r.gainPct, 33.2);
+  assert.equal(r.nextChange.position, 14609);
+  assert.equal(r.nextChange.kind, 'pre');
+  assert.equal(r.nextChange.causeCode, 'dynamic_macro');
+  assert.ok(r.after.prevTailEstTokens > 3000);
+});
+
+test('T507: paired append-only simulation recovers 31.3% to 99.5% using the original baseline', () => {
+  const r = v100Pair(v100Append(2), v100Append(3), { mode: 'smart_split', baselineCount: 1 });
+  assert.equal(r.before.prefixMatchPct, 31.3);
+  assert.equal(r.after.prefixMatchPct, 99.5);
+  assert.ok(r.tailTokens > 0 && r.tailTokens <= 1400);
+  assert.ok(r.transition.prefixMatchPct < r.after.prefixMatchPct);
+});
+
+test('T508: append previews reject lost, edited, and reordered records with no synthesis', () => {
+  for (const ids of [[3, 4, 5], [4, 3], [1, 3, 4], [2, 1, 3], [1, 2]]) {
+    assert.equal(v100Pair(ledger100([1, 2, 3]), ledger100(ids), { mode: 'smart_split', baselineCount: 2 }).available, false);
+  }
+});
+
+test('T509: unsafe input, mixed channels, cache changes, multimodal and truncated observations are unavailable', () => {
+  const a = { channel: 'wire', text: source100(1), scope: 'a' };
+  for (const extra of [{ scope: 'b' }, { channel: 'original' }, { hasMultimodal: true }, { bodyTruncated: 'repaired' },
+    { truncatedRawOnly: true }, { hostContextCut: true }, { hasExplicitCache: true }]) {
+    assert.equal(core.simulateGenericPreCorrection(a, { ...a, text: source100(2), ...extra }).available, false);
+  }
+  assert.equal(core.simulateGenericPreCorrection(a, { ...a, text: source100(2) }, { boundaryEvent: 'tools_changed' }).available, false);
+});
+
+test('T510: wire-only CP#1, M1 and M4 expose the metadata limitation', () => {
+  for (const module of ['promoteStaticToSystem', 'lorebookAnchor', 'quantizedWindow']) {
+    const r = v100Pair(source100(1), source100(2), { channel: 'wire', module });
+    assert.equal(r.available, false);
+    assert.equal(r.reason, 'wire_metadata');
+  }
+});
+
+test('T511: isolated legacy replays preserve original metadata, module settings and both input arrays', () => {
+  const cfg = strip100();
+  const a = original100(1, source100(1), cfg);
+  const b = original100(2, source100(2), cfg);
+  const snapshot = JSON.stringify([a, b, cfg]);
+  const sims = core.buildWhatIfComparisons(a, b, { config: cfg, modelCtx: gemCtx100,
+    lorebookEntries: [{ id: 'l', alwaysActive: true, content: 'A library shelf' }] });
+  assert.equal(JSON.stringify([a, b, cfg]), snapshot);
+  for (const name of ['lorebookAnchor', 'tailRelocation', 'systemFreeze', 'quantizedWindow', 'promoteStaticToSystem']) {
+    const x = sims.find((r) => r.module === name);
+    assert.ok(x?.available, name + ' ' + x?.reason);
+    assert.ok(Number.isFinite(x.after.prefixMatchPct));
+  }
+  assert.doesNotMatch(JSON.stringify(sims), /Forest|library|shelf|notebook|memo|prevSnippet|currSnippet/i);
+});
+
+test('T512: simulations do not seed, clear or advance an active original correction history', () => {
+  const cfg = strip100();
+  sequence100([source100(1), source100(2)], cfg, { key: 'whatif:local' });
+  const a = original100(1, source100(1), cfg);
+  const b = original100(2, source100(2), cfg);
+  for (let i = 0; i < 3; i++) core.buildWhatIfComparisons(a, b, { config: cfg, modelCtx: gemCtx100 });
+  const [r] = sequence100([source100(3)], cfg, { key: 'whatif:local', retain: true, turns: [3] });
+  assert.equal(r.modified, true);
+  assert.equal(r.telemetry.genericPre.changes, 2);
+});
+
+test('T513: wire shadow previews are computed before replacement even with assist off', () => {
+  const store = core.createSessionStore();
+  const es = [1, 2, 3].map((n) => wire100(store, n, source100(n)));
+  const s = es[2].simulations.find((r) => r.module === 'genericTailStrip');
+  assert.equal(s.channel, 'wire');
+  assert.equal(s.before.prefixMatchPct, es[2].diff.prefixMatchPct);
+  assert.ok(s.after.prefixMatchPct > s.before.prefixMatchPct);
+  assert.equal(es[2].mutationEligible, false);
+  assert.doesNotMatch(JSON.stringify(es[2].simulations), /Forest|library|<status>/);
+});
+
+test('T514: repeated Markdown section yields a shadow-only hypothesis, never a mutation', () => {
+  const make = (n) => 'World.\n# Progress\nStep ' + n + '\n## End\n' + stable100;
+  const store = core.createSessionStore();
+  const e = [1, 2, 3].map((n) => wire100(store, n, make(n)))[2];
+  assert.equal(e.genericPre.mode, 'shadow');
+  assert.equal(e.genericPre.changes, 2);
+  assert.ok(e.simulations.some((r) => r.module === 'shadow' && r.available));
+  assert.equal(e.simulations.some((r) => r.module === 'genericTailStrip'), false);
+  assert.ok(sequence100([1, 2, 3].map(make), strip100()).every((x) => !x.modified));
+});
+
+test('T515: a second variable remains visible without granting multi-target correction authority', () => {
+  const store = core.createSessionStore();
+  const e = [1, 2, 3].map((n) => wire100(store, n, v100System(n, true)))[2];
+  assert.equal(e.genericPre.reason, 'multiple_changes');
+  assert.equal(e.genericPre.changes, 0);
+  assert.equal(e.genericPre.repeatedTargets, 2);
+  assert.equal(e.simulations[0].nextChange.position, 14609);
+  assert.ok(sequence100([1, 2, 3].map((n) => v100System(n, true)), strip100()).every((x) => !x.modified));
+});
+
+test('T516: original simulations retain memo metadata and compare the prior turn before committing', () => {
+  const result = sequence100([1, 2, 3].map(source100), strip100());
+  assert.deepEqual(result[0].telemetry.simulations, []);
+  const last = result[2].telemetry.simulations;
+  assert.ok(last.some((x) => x.channel === 'original' && x.module === 'promoteStaticToSystem' && x.available));
+  assert.ok(last.some((x) => x.module === 'genericTailStrip' && x.gainPct > 0));
+  assert.doesNotMatch(JSON.stringify(last), /Forest|shelves|<status>/);
+  assert.equal(result[2].modified, true);
+});
+
+test('T517: original replays skip oversized and rerolled observations, while generic-only reset restarts learning', () => {
+  const cfg = strip100();
+  const seq = sequence100([source100(1), source100(2), source100(2)], cfg, { turns: [1, 2, 2] });
+  assert.deepEqual(seq[2].telemetry.simulations, []);
+  core.resetGenericRoomLearning('char1:generic');
+  const [fresh] = sequence100([source100(3)], cfg, { retain: true, turns: [3] });
+  assert.equal(fresh.telemetry.genericPre.reason, 'seed');
+  assert.deepEqual(fresh.telemetry.simulations, []);
+  const [large] = sequence100(['가'.repeat(24000) + source100(4)], cfg);
+  assert.deepEqual(large.telemetry.simulations, []);
+});
+
+test('T518: protected memory and static character profiles stay outside generic previews', () => {
+  for (const head of ['# 캐릭터 프로필', '## Narrative continuity:', '### Current narrative baseline:', '[An-chan Static]']) {
+    const render = (n) => head + '\n' + source100(n);
+    const r = v100Pair(render(1), render(2), { mode: 'TAIL_STRIPPED' });
+    assert.equal(r.available, false, head);
+  }
+});
+
+function v100Pin(pin = 0, ttl = '5m', tool = 'lookup') {
+  return { ...body097,
+    system: [0, 1].map((idx) => ({ type: 'text', text: idx ? 'Second system block' : body097.system,
+      ...(idx === pin ? { cache_control: { type: 'ephemeral', ttl } } : {}) })),
+    tools: [{ name: tool, input_schema: { type: 'object', properties: {} } }],
+  };
+}
+function v100Boundary(before, after) {
+  const store = core.createSessionStore();
+  core.ingestFetchLogs(store, [mixedLog097(after, ts097), mixedLog097(before, ts097 - 60000)], room097);
+  const e = store.mainHistory[0];
+  assert.equal(e.diff.afterBreakpoint, false);
+  assert.notEqual(e.diff.causeCode, 'after_breakpoint_ok');
+  return e;
+}
+
+test('T519: Anthropic pin movement between blocks survives flattened identical system text', () => {
+  const after = v100Pin(1);
+  const entry = v100Boundary(v100Pin(), after);
+  assert.equal(entry.boundaryEvent, 'cache_boundary_moved');
+  assert.equal(entry.diff.causeCode, 'cache_boundary_moved');
+  assert.equal(entry.diff.prefixMatchPct, 100);
+  assert.doesNotMatch(JSON.stringify(entry.cacheBoundary), /lookup|Second system block|input_schema/);
+});
+
+test('T520: TTL-only and explicit pin removal events override a text-only append', () => {
+  assert.equal(v100Boundary(v100Pin(), v100Pin(0, '1h')).boundaryEvent, 'cache_ttl_changed');
+  assert.equal(v100Boundary(v100Pin(), v100Pin(-1)).boundaryEvent, 'cache_boundary_removed');
+  const a = core.buildCacheBoundarySignature(v100Pin(0, '300s'));
+  const b = core.buildCacheBoundarySignature(v100Pin());
+  assert.equal(core.compareCacheBoundarySignatures(a, b), null);
+});
+
+test('T521: tools-only and tool-choice changes override benign text outcomes even when a user message follows the pin', () => {
+  const a = v100Pin();
+  for (const after of [v100Pin(0, '5m', 'find'), { ...a, tool_choice: { type: 'any' } },
+    { ...a, tools: [{ ...a.tools[0], description: 'This has changed' }], messages: [...a.messages, { role: 'user', content: 'More' }] }]) {
+    const entry = v100Boundary(a, after);
+    assert.equal(entry.boundaryEvent, 'tools_changed');
+    assert.equal(entry.diff.causeCode, 'tools_changed');
+  }
+});
+
+test('T522: malformed, unsupported or truncated boundaries stay unknown and do not infer pin safety', () => {
+  const a = core.buildCacheBoundarySignature(v100Pin());
+  for (const b of [core.buildCacheBoundarySignature(v100Pin(0, '2d')),
+    core.buildCacheBoundarySignature(v100Pin(), { truncated: true }), core.buildCacheBoundarySignature(null)]) {
+    assert.equal(core.compareCacheBoundarySignatures(a, b), 'cache_boundary_unknown');
+  }
+  assert.equal(v100Boundary(v100Pin(), v100Pin(0, '2d')).boundaryEvent, 'cache_boundary_unknown');
+});
+
+test('T523: OpenAI Responses wire retention survives unwrapping and changes become TTL events', () => {
+  const req = (retention) => ({ model: 'gpt-5', instructions: sys100, prompt_cache_retention: retention,
+    input: b100.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })) });
+  const parse = (x) => core.classifyFetchLogEntry(JSON.stringify({ body: JSON.stringify(req(x)) }),
+    'https://api.openai.com/v1/responses', []).req;
+  assert.equal(parse('24h').cacheRetention, '24h');
+  assert.equal(parse('in-memory').cacheBoundary.retention, 'in_memory');
+  assert.equal(core.compareCacheBoundarySignatures(parse('24h').cacheBoundary, parse('in_memory').cacheBoundary), 'cache_ttl_changed');
+});
+
+const v100Messages = () => [{ role: 'system', content: sys100 },
+  ...b100.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content }))];
+function v100Emit(opts = {}) {
+  return core.buildAssistEmitFingerprint(v100Messages(), { ts: epoch100, chatKey: room100,
+    appliedModules: ['tailRelocation'], ...opts });
+}
+function v100Entry(extra = {}) {
+  const segments = v100Messages().map((m) => ({ role: m.role === 'assistant' ? 'model' : m.role, text: m.content }));
+  return { chatKey: room100, roomConfidence: 'matched', isLikelyMain: true, laneKind: 'main', ts: epoch100,
+    model: 'gemini-4-carbon', format: 'gemini', segments, ...extra };
+}
+
+test('T524: a single nearby verified emit is consumed once and checked on the fetched Gemini wire', () => {
+  const store = core.createSessionStore();
+  const emit = v100Emit();
+  scan100(store, [gemLog100()], { assistEmit: emit });
+  assert.equal(store.mainHistory[0].wireFidelity.status, 'consistent');
+  assert.deepEqual(store.mainHistory[0].wireFidelity.modules, ['tailRelocation']);
+  scan100(store, [gemLog100(b100, epoch100 + 3000)], { assistEmit: emit });
+  assert.equal(store.mainHistory[0].wireFidelity, undefined);
+  assert.doesNotMatch(JSON.stringify(emit), /medieval|Room B|<status>/);
+});
+
+test('T525: original user hash pairs an injected tail even if the host merges the final same-role texts', () => {
+  const { messages: corrected, original } = sequence100([1, 2, 3].map(source100), strip100())[2];
+  const emit = core.buildAssistEmitFingerprint(corrected, { originalMessages: original, ts: epoch100, chatKey: room100 });
+  const segments = corrected.map(({ content, role }) => ({ role, text: content }));
+  const last = segments.pop();
+  segments.at(-1).text += '\n\n' + last.text;
+  assert.equal(core.compareWireFidelity(emit, v100Entry({ segments })).status, 'consistent');
+  segments.at(-1).text = segments.at(-1).text.replace('Forest', 'Desert');
+  assert.equal(core.compareWireFidelity(emit, v100Entry({ segments })).status, 'changed_after_assist');
+});
+
+test('T526: same-length downstream edits are detected and LTM-like additions are labeled without guessing a vendor', () => {
+  const entry = v100Entry();
+  entry.segments[0].text = 'X' + entry.segments[0].text.slice(1);
+  assert.equal(core.compareWireFidelity(v100Emit(), entry).reason, 'downstream');
+  entry.segments[0].text += '\n\n<Past Events Summary>\nMet Angela at dusk.\n</Past Events Summary>';
+  const match = core.compareWireFidelity(v100Emit(), entry);
+  assert.equal(match.reason, 'ltm_like');
+  assert.doesNotMatch(JSON.stringify(match), /Angela|Events|Room B/);
+});
+
+test('T527: wrong user, room, time, context cut, partial or multimodal body are never paired', () => {
+  const edited = v100Entry();
+  edited.segments.at(-1).text += '!';
+  for (const extra of [{ chatKey: 'c1:other' }, { roomConfidence: 'uncertain' }, { ts: epoch100 + 90001 },
+    { ts: epoch100 - 5001 }, { truncatedRawOnly: true }, { bodyTruncated: 'repaired' }, { hasMultimodal: true },
+    { hostContextCut: true }, { isError: true }, edited]) {
+    assert.equal(core.compareWireFidelity(v100Emit(), v100Entry(extra)).status, 'incomparable');
+  }
+  assert.equal(core.compareWireFidelity(v100Emit({ hostContextCut: true }), v100Entry()).reason, 'context_cut');
+});
+
+test('T528: two same-user requests in one scan and overlapping emits are ambiguous', () => {
+  const store = core.createSessionStore();
+  scan100(store, [gemLog100(b100, epoch100 + 2000), gemLog100()], { assistEmit: v100Emit() });
+  assert.equal(store.mainHistory.length, 2);
+  assert.ok(store.mainHistory.every((e) => e.wireFidelity?.reason === 'ambiguous'));
+  assert.equal(core.compareWireFidelity({ ...v100Emit(), ambiguous: true }, v100Entry()).reason, 'ambiguous');
+});
+
+test('T529: late system hoisting risk blocks verification, while a leading system remains comparable', () => {
+  const [sys, user, assistant, last] = v100Messages();
+  const emit = v100Emit({ originalMessages: [user, assistant, sys, last] });
+  assert.equal(core.compareWireFidelity(emit, v100Entry()).reason, 'late_system');
+  assert.equal(core.compareWireFidelity(v100Emit(), v100Entry()).status, 'consistent');
+});
+
+test('T530: Gemini 4 bar includes 1400 as safe and 2049 as risk without a provider hit claim', () => {
+  const bands = [1400, 1401, 2048, 2049].map((n) => core.classifyTailBudget(n, gemCtx100).band);
+  assert.deepEqual(bands, ['safe', 'reduced', 'reduced', 'risk']);
+  assert.equal(core.classifyTailBudget(null, gemCtx100).band, 'unknown');
+  assert.equal(core.classifyTailBudget(4000, { model: 'gemini-3', format: 'gemini' }).band, 'not_applicable');
+  assert.equal(core.computeGemini4DeadzoneDiag(v100Entry({ diff: { comparable: true, prevTailEstTokens: 2049 } })), null);
+});
+
+test('T531: X-Ray separates wire, formatted and projected tails with category-only accounting', () => {
+  const store = core.createSessionStore();
+  const e = [1, 2, 3].map((n) => wire100(store, n, source100(n)))[2];
+  const tel = sequence100([1, 2, 3].map(source100), strip100())[2].telemetry;
+  const x = core.buildPromptXRay(e, tel, e.simulations[0]);
+  assert.equal(x.current.tokens, tel.trailingPostEstTokens);
+  assert.equal(x.previous.tokens, e.diff.prevTailEstTokens);
+  assert.equal(x.projected.tokens, e.simulations[0].after.prevTailEstTokens);
+  assert.ok(x.overhead > 0);
+  assert.equal(x.totalChars, e.totalChars);
+  assert.equal(x.tailParts[0].name, '상태 데이터');
+  assert.doesNotMatch(JSON.stringify(x), /Forest|library|<status>|Room B/);
+});
+
+test('T532: stream timing separates delayed measured zero, pending arrival, and missing usage', () => {
+  const store = core.createSessionStore();
+  const log = gemLog100(b100, epoch100, sys100, { response: '' });
+  scan100(store, [log], { nowMs: epoch100 });
+  const e = store.mainHistory[0];
+  assert.equal(core.deriveUsageArrival(e, epoch100 + 4000).state, 'pending');
+  assert.equal(core.deriveUsageArrival(e, epoch100 + 25000).state, 'unavailable');
+  const reply = JSON.stringify({ usageMetadata: { promptTokenCount: 25000, cachedContentTokenCount: 0 } });
+  scan100(store, [{ ...log, response: reply }], { nowMs: epoch100 + 11000 });
+  assert.deepEqual(core.deriveUsageArrival(e, epoch100 + 12000), { state: 'measured', label: '지연 집계 완료', delayMs: 11000 });
+  assert.equal(core.deriveUsageArrival({ usage: { found: true, hitPct: null }, firstSeenBodyTs: epoch100 },
+    epoch100 + 1000).label, '카운터 미제공');
+});
+
+const v100Claude = (i = 0, extra = {}) => v100Entry({
+  _seq: i + 1, id: 'req-' + i, rawTs: epoch100 + i * 360000, ts: epoch100 + i * 360000, timeSource: 'host',
+  model: 'claude-sonnet-4', format: 'anthropic', cacheControlTtl: '5m',
+  cacheBoundary: core.buildCacheBoundarySignature(v100Pin()),
+  diff: { comparable: true, causeCode: 'append_ok', prefixMatchPct: 100 },
+  usage: usage100({ input_tokens: 1000, cache_read_input_tokens: 8000, cache_creation_input_tokens: 1000 }),
+  ...extra,
+});
+const v100Intervals = () => Array.from({ length: 6 }, (_, i) => v100Claude(5 - i));
+const v100TunerEvidence = { roomVerified: true, modelKnown: true, measured: true };
+const v100CutCaps = core.deriveHostCaps({ hostContextCut: true });
+
+test('T533: offline retention guidance reproduces all frozen base multipliers without personalized evidence', () => {
+  const advice = core.evaluateRetentionScenarios([], room100);
+  assert.deepEqual(advice.scenarios.map((s) => [s.short, s.long]), [[1.25, 2], [1.35, 2.1], [2.5, 2.1], [2.5, 4]]);
+  assert.equal(advice.personal, null);
+  assert.equal(advice.intervals, 0);
+});
+
+test('T534: five consecutive stable host intervals enable same-room scenario estimates', () => {
+  const rows = v100Intervals();
+  const r = core.evaluateRetentionScenarios(rows, room100);
+  assert.equal(r.intervals, 5);
+  assert.deepEqual(r.personal.counts, [0, 5, 0]);
+  assert.equal(r.personal.short, 2.5);
+  assert.equal(r.personal.long, 2.1);
+  assert.equal(core.evaluateRetentionScenarios(rows.slice(1), room100).personal, null);
+  const fast = rows.map((e, i) => ({ ...e, rawTs: epoch100 - i * 120000 }));
+  assert.deepEqual(core.evaluateRetentionScenarios(fast, room100).personal.counts, [5, 0, 0]);
+});
+
+test('T535: advisor cannot bridge unknown, foreign, truncated, saturated, mixed, clock, pin or model gaps', () => {
+  for (const change of [{ model: 'other' }, { chatKey: 'other:room' }, { roomConfidence: 'unattributed' },
+    { timeSource: 'uncertain' }, { timeSource: 'live_observed' }, { windowSaturated: true }, { truncatedRawOnly: true },
+    { bodyTruncated: 'repaired' }, { hasMixedCacheControlTtl: true }, { usageSuspicious: true },
+    { cacheBoundary: core.buildCacheBoundarySignature(v100Pin(1)) }, { usage: usage100({ input_tokens: 2000 }) }]) {
+    const rows = v100Intervals();
+    Object.assign(rows[2], change);
+    assert.equal(core.evaluateRetentionScenarios(rows, room100).personal, null);
+  }
+  assert.equal(core.evaluateRetentionScenarios(v100Intervals(), room100, { saturated: true }).personal, null);
+});
+
+test('T536: Gemini and Responses guidance is provider-aware without personalized TTL assumptions', () => {
+  const g = core.evaluateRetentionScenarios([v100Entry()], room100);
+  assert.equal(g.provider, 'gemini');
+  assert.equal(g.retention, null);
+  const o = core.evaluateRetentionScenarios([v100Entry({ format: 'openai_responses', model: 'gpt-5', cacheRetention: '24h' })], room100);
+  assert.equal(o.provider, 'openai');
+  assert.equal(o.retention, '24h');
+  assert.equal(o.personal, null);
+});
+
+test('T537: host cutting and the BardWiki wire profile give the exact M4 and LTM diff', () => {
+  const cfg = core.normalizeAssistConfig({ ltmStrategy: 'tail' });
+  const a = core.deriveAssistRecommendations(v100CutCaps, v100TunerEvidence, cfg);
+  const b = core.deriveAssistRecommendations({}, { ...v100TunerEvidence, bardWiki: true }, cfg);
+  assert.deepEqual(a.changes, [
+    { key: 'quantizedWindow', before: true, after: false },
+    { key: 'ltmStrategy', before: 'tail', after: 'auto' },
+  ]);
+  assert.deepEqual(a.changes, b.changes);
+  assert.equal(cfg.modules.quantizedWindow, true);
+});
+
+test('T538: weak room/model signals and missing counters suppress hit-based tuning, including saturation', () => {
+  const cfg = config100();
+  const evidence = { ...v100TunerEvidence, deadzoneCount: 2 };
+  for (const change of [{ measured: false }, { roomVerified: false }, { modelKnown: false },
+    { partialWindow: true }, { timeUncertain: true }]) {
+    assert.equal(core.deriveAssistRecommendations({}, { ...evidence, ...change }, cfg).changes.length, 0);
+  }
+  assert.equal(core.deriveAssistRecommendations({ logs: { saturated: true } }, evidence, cfg).changes.length, 0);
+  assert.deepEqual(core.deriveAssistRecommendations({}, evidence, cfg).changes,
+    [{ key: 'tailRelocation', before: false, after: true }]);
+});
+
+test('T539: undo is one RAM diff and preserves master, custom rules, scope, overrides and later unrelated edits', () => {
+  const cfg = core.normalizeAssistConfig({ enabled: false, modelScope: 'all', customLtmRules: ['[private]'], ltmStrategy: 'tail',
+    roomOverrides: { [room100]: { mode: 'force_off', label: 'Team', ts: epoch100 } } });
+  const recommendation = core.deriveAssistRecommendations(v100CutCaps, v100TunerEvidence, cfg);
+  const applied = core.applyAssistRecommendation(cfg, recommendation);
+  assert.equal(applied.config.enabled, false);
+  assert.equal(applied.config.modelScope, 'all');
+  assert.equal(applied.config.ltmStrategy, 'auto');
+  assert.deepEqual(applied.config.roomOverrides, cfg.roomOverrides);
+  assert.deepEqual(applied.config.customLtmRules, cfg.customLtmRules);
+  assert.deepEqual(applied.undo, { changes: recommendation.changes });
+  applied.config.windowChunkPct = 30;
+  const back = core.undoAssistRecommendation(applied.config, applied.undo);
+  assert.deepEqual(back.config, { ...cfg, windowChunkPct: 30 });
+  assert.equal(back.undo, null);
+});
+
+test('T540: subsequent manual edits win during undo and unsupported tuner fields cannot expand scope', () => {
+  const cfg = core.normalizeAssistConfig({ ltmStrategy: 'tail' });
+  const reco = core.deriveAssistRecommendations(v100CutCaps, v100TunerEvidence, cfg);
+  for (const key of ['enabled', 'genericSmartSplit', 'systemFreeze', 'promoteStaticToSystem', 'genericTailStrip']) {
+    reco.changes.push({ key, before: false, after: true });
+  }
+  const action = core.applyAssistRecommendation(cfg, reco);
+  assert.equal(action.skipped, 5);
+  action.config.ltmStrategy = 'smart_split';
+  const restored = core.undoAssistRecommendation(action.config, action.undo);
+  assert.equal(restored.skipped, 1);
+  assert.equal(restored.config.ltmStrategy, 'smart_split');
+  assert.deepEqual(restored.config.modules, cfg.modules);
+});
+
+test('T541: pre-flight excludes explicit inactivity and disabled templates, no evaluation or raw output', () => {
+  const content = 'Private lore string {{random:a,b}}';
+  const entries = [{ enabled: false, content }, { disabled: true, content }, { mode: 'folder', content },
+    { active: false, content }, { alwaysActive: true, content: '@@depth 1\n@@dont_activate\n' + content },
+    { alwaysActive: true, content: 'Static facts' }];
+  const scan = core.scanLorebookPreflight(entries, [], room100);
+  assert.equal(scan.bands.excluded.count, 5);
+  assert.equal(scan.bands.high.count, 0);
+  assert.equal(scan.stable, 1);
+  assert.doesNotMatch(JSON.stringify(scan), /Private|Static facts|random|dont_activate/);
+});
+
+test('T542: scanner distinguishes four real volatile macros from unknown activation, depth or a CBS branch', () => {
+  const high = ['{{pick::a::b}}', '{{date}}', '{{roll::20}}', '{{random:a,b}}'].map((content) => ({ alwaysActive: true, content }));
+  const conditional = [{ content: '{{date}}' }, { alwaysActive: true, content: '@@depth 1\n{{roll::20}}' },
+    { alwaysActive: true, content: '{{#if {{getvar::flag}}}}{{pick::a::b}}{{/if}}' }];
+  const scan = core.scanLorebookPreflight([...high, ...conditional], [], room100);
+  assert.equal(scan.bands.high.count, 4);
+  assert.equal(scan.bands.conditional.count, 3);
+  assert.equal(scan.bands.confirmed.count, 0);
+  assert.ok(scan.bands.high.tokens > 0);
+});
+
+test('T543: recurring early wire confirmation requires two distinct current-room activations', () => {
+  const prefix = 'Ancient archives describe a unique illuminated inscription on a stone wall. Date is ';
+  const entries = [{ alwaysActive: true, content: prefix + '{{date}}', comment: 'Secret' }];
+  const match = (i) => v100Claude(i, { diff: { comparable: true, prefixMatchPct: 12, culpritAction: 'mutated_cbs',
+    culpritLorebook: 'Secret', firstDiff: { segIndex: 0, currCtxText: prefix + i } } });
+  const rows = [match(3), { ...match(2), roomConfidence: 'unattributed' }, { ...match(1), chatKey: 'else:where' }];
+  assert.equal(core.scanLorebookPreflight(entries, rows, room100).bands.confirmed.count, 0);
+  const scan = core.scanLorebookPreflight(entries, [match(4), ...rows], room100);
+  assert.equal(scan.bands.confirmed.count, 1);
+  assert.doesNotMatch(JSON.stringify(scan), /archives|Secret|Date is/);
+  assert.equal(core.scanLorebookPreflight([{ ...entries[0], alwaysActive: false }], [match(4), ...rows], room100).bands.confirmed.count, 0);
+});
+
+test('T544: room accounting reconciles session totals without leaking or charging unrelated requests', () => {
+  const rows = [v100Claude(), v100Claude(1, { chatKey: 'foreign:room' }), v100Claude(2, { roomConfidence: 'unknown', chatKey: null }),
+    v100Claude(3, { isError: true }), v100Claude(4, { laneKind: 'plugin' })];
+  assert.deepEqual(core.summarizeRoomObservations(rows, room100), { session: 3, room: 1, otherRooms: 1, unattributed: 1 });
+  const r = core.buildObservedEconomics(rows, room100);
+  assert.equal(r.eligible, 1);
+  assert.equal(r.measured, 1);
+  assert.equal(r.readTokens, 8000);
+  assert.equal(r.netInputEquivalent, 6950);
+  assert.ok(Math.abs(r.netUsd - 0.02085) < 1e-8);
+  assert.doesNotMatch(JSON.stringify(r), /foreign|Room B|claude/);
+});
+
+test('T545: zero reads and real 1h writes retain a negative observed estimate', () => {
+  const usage = usage100({ input_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 1500 });
+  const r = core.buildObservedEconomics([v100Claude(1, { usage, cacheControlTtl: '1h' })], room100);
+  assert.equal(r.measured, 1);
+  assert.equal(r.netInputEquivalent, -1500);
+  assert.ok(r.netUsd < 0);
+  assert.equal(r.grossUsd, 0);
+});
+
+test('T546: mixed TTL unknown is an upper write-cost bound, split TTL counts give the actual normalized estimate', () => {
+  const mixed = v100Claude(1, { hasMixedCacheControlTtl: true });
+  const upper = core.buildObservedEconomics([mixed], room100);
+  assert.equal(upper.netUsd, null);
+  assert.equal(upper.upperBound, true);
+  assert.equal(upper.spendUpperBound, true);
+  assert.equal(upper.netInputEquivalent, 6200);
+  const usage = usage100({ input_tokens: 1000, cache_read_input_tokens: 8000, cache_creation_input_tokens: 1000,
+    cache_creation: { ephemeral_5m_input_tokens: 600, ephemeral_1h_input_tokens: 400 } });
+  const split = core.buildObservedEconomics([{ ...mixed, usage }], room100);
+  assert.equal(split.upperBound, false);
+  assert.equal(split.netInputEquivalent, 6650);
+  assert.ok(split.netUsd > 0);
+});
+
+test('T547: unknown pricing, missing writes and reported proxy spending do not create false net benefits', () => {
+  const noWrite = usage100({ input_tokens: 1000, cache_read_input_tokens: 500 });
+  const noRead = { ...usage100({ input_tokens: 1000 }), reportedCostUsd: 0.123 };
+  const r = core.buildObservedEconomics([v100Claude(1, { usage: noRead }), v100Claude(2, { usage: noWrite }),
+    v100Claude(3, { model: 'custom-proxy' })], room100, { possibleMissingLogs: true });
+  assert.equal(r.measured, 2);
+  assert.equal(r.eligible, 3);
+  assert.equal(r.priced, 0);
+  assert.equal(r.spendUsd, 0.123);
+  assert.equal(r.netUsd, null);
+  assert.equal(r.partialWindow, true);
+  assert.equal(r.trend, null);
+});
+
+test('T548: descriptive before/after trends require comparable same-model paired samples in each group', () => {
+  const rows = [4, 3, 2, 1].map((i) => v100Claude(i, {
+    wireFidelity: { status: 'consistent', modules: i > 2 ? ['tailRelocation'] : [] },
+    usage: usage100({ input_tokens: 1000, cache_read_input_tokens: i > 2 ? 9000 : 1000, cache_creation_input_tokens: 0 }),
+  }));
+  const r = core.buildObservedEconomics(rows, room100);
+  assert.deepEqual(r.trend, { before: 50, after: 90, beforeCount: 2, afterCount: 2 });
+  rows[2].model = 'claude-opus';
+  assert.equal(core.buildObservedEconomics(rows, room100).trend, null);
+});
+
+// Node fixture for host visual verification. The production IIFE ships no sample prompts.
+export function createHostP5Sample() {
+  const store = core.createSessionStore();
+  const latest = [1, 2, 3].map((i) => wire100(store, i, v100System(i, true)))[2];
+  const sims = latest.simulations;
+  latest.simulations = [v100Pair(v100System(1, true), v100System(2, true), { channel: 'wire' }),
+    ...sims.filter((s) => !(s.target >= 0))];
+  latest.wireFidelity = { status: 'changed_after_assist', reason: 'ltm_like', modules: ['tailRelocation'] };
+  const telemetry = { chatKey: room100, status: 'applied', model: latest.model, format: latest.format,
+    promptCaps: { hostContextCut: false, firstSystemHoisted: false },
+    appliedModules: ['tailRelocation'], genericPre: { cooldown: 2, reason: 'multiple_changes' },
+    trailingPostEstTokens: 1683, fixedPostTokens: 170, formattedTailTokens: 1513,
+    tailParts: [{ name: 'LTM 본문', tokens: 1120 }, { name: '후위 지시', tokens: 341 }] };
+  const assistConfig = config100({ genericTailStrip: true, quantizedWindow: true, tailRelocation: true });
+  assistConfig.ltmStrategy = 'tail';
+  const loreScan = core.scanLorebookPreflight([
+    { alwaysActive: true, content: 'Time {{date}}' }, { content: 'Weather {{pick::A::B}}' },
+    { content: '@@dont_activate\n{{random:a,b}}' }, { content: 'Always steady' },
+  ], [], room100);
+  return { chatKey: room100, nowMs: epoch100 + 13000, roomVerified: true, assistConfig,
+    history: [...store.mainHistory, v100Entry({ roomConfidence: 'unresolved', chatKey: null }),
+      v100Entry({ chatKey: 'char2:other' })],
+    hostCaps: store.hostCaps, diagnostics: store.diagnostics, telemetry, loreScan,
+    undo: { changes: [{ key: 'tailRelocation', before: false, after: true }] } };
+}
+
+test('T549: host preview reuses runtime cards for dark/light, populated/empty, narrow and wide layouts', () => {
+  const input = createHostP5Sample();
+  for (const theme of ['dark', 'light']) {
+    const { css, html } = core.renderFlagshipDashboard(input, { theme });
+    assert.equal(css, core.getDashboardStyles());
+    assert.equal(html.includes('ag-theme-light'), theme === 'light');
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(new Set(ids).size, ids.length);
+    for (const key of ['wire', 'whatif', 'next-change', 'xray', 'budget', 'economics', 'room-filter', 'retention',
+      'generic', 'pause', 'tuner', 'undo', 'lore', 'scan-lore']) assert.ok(ids.includes('ag-v1-' + key), key);
+    assert.match(html, /19\.1% → 52\.3%/);
+    assert.match(html, /14,609자/);
+    assert.match(html, /1,400 이하 권장/);
+    assert.match(html, /2,049부터 위험/);
+    assert.match(html, /미귀속 1건/);
+    assert.match(html, /2턴 더 대기/);
+    assert.match(html, /후행 변경/);
+    assert.doesNotMatch(html, /Forest|<weather>|<status>|char2:other|Room B|undefined|NaN|[\x60*]/);
+    assert.match(css, /@media \(max-width: 680px\)/);
+    assert.match(css, /grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+    assert.match(css, /overflow-wrap: anywhere/);
+  }
+  const empty = core.renderFlagshipDashboard({});
+  assert.doesNotMatch(empty.html, /undefined|NaN|null|0\.0%|ag-v1-budget/);
+  assert.match(empty.html, /확인된 요청이 없습니다/);
+  assert.match(empty.html, /비교 불가/);
+  assert.doesNotMatch(core.renderFlagshipDashboard(input, { tab: 'assist' }).html, /ag-v1-wire/);
+  assert.doesNotMatch(core.renderFlagshipDashboard(input, { tab: 'logs' }).html, /id="ag-v1-tuner"/);
+});
+
+test('T550: one-line generic pause reasons name precedence, per-room disable, size, conservation and backoff', () => {
+  const config = strip100();
+  const reason = (why, extra = {}) => core.describeGenericPause(config, { genericPre: { reason: why, ...extra } }, {}, room100);
+  assert.match(reason('payload_budget'), /600/);
+  assert.match(reason('tail_budget'), /1,400/);
+  assert.match(reason('conservation'), /원문 보존/);
+  assert.match(reason('cooldown', { cooldown: 1 }), /1턴/);
+  config.modules.systemFreeze = true;
+  config.modules.promoteStaticToSystem = true;
+  assert.match(reason('module_conflict'), /M3.*CP#1/);
+  config.roomOverrides[room100] = { mode: 'force_off' };
+  assert.match(reason('cooldown'), /이 방에서 중지/);
+  assert.equal(core.describeGenericPause(strip100(), {}, { firstSystemHoisted: true }, room100).includes('#416'), true);
+});
+
+test('T551: runtime and export strings never carry foreign prompt details, private endpoint paths or unsafe HTML', () => {
+  const input = createHostP5Sample();
+  const bad = 'FOREIGN_DOCUMENT_551';
+  const foreign = { ...input.history[0], chatKey: 'c2:foreign', model: bad, urlHost: 'internal.test',
+    diff: { ...input.history[0].diff, causeLabel: bad, culpritLorebook: bad, firstDiff: { prevSnippet: bad, currSnippet: bad } } };
+  const status = core.evaluateGuardStatus([foreign], guard100, room100);
+  const consult = core.buildAiConsultExport([foreign], status, guard100, room100, {});
+  const report = core.buildSafeDiagnosticReport([foreign], status, guard100, room100, {});
+  assert.doesNotMatch(consult + report, /FOREIGN_DOCUMENT_551|internal\.test|c2:foreign/);
+  const payload = '<img src=x onerror="window.x=1">&';
+  input.history.unshift(foreign);
+  input.telemetry.tailParts[0].name = payload;
+  const rendered = core.renderFlagshipDashboard(input).html;
+  assert.doesNotMatch(rendered, /<img|FOREIGN_DOCUMENT_551|internal\.test/);
+  assert.match(rendered, /&lt;img src=x onerror=&quot;window.x=1&quot;&gt;&amp;/);
+  input.telemetry.chatKey = 'c2:foreign';
+  assert.doesNotMatch(core.renderFlagshipDashboard(input).html, /onerror/);
+});
+
+test('T552: consult export includes paired fidelity, shadow, cache evidence, What-If marker and unattributed count', () => {
+  const input = createHostP5Sample();
+  const row = input.history[0];
+  row.boundaryEvent = 'tools_changed';
+  row.urlHost = 'private-proxy.example.test';
+  const status = core.evaluateGuardStatus(input.history, guard100, room100);
+  const exported = core.buildAiConsultExport(input.history, status, guard100, room100, input.diagnostics, {
+    assistTelemetry: input.telemetry, assistConfig: input.assistConfig, nowMs: input.nowMs,
+  });
+  for (const fact of ['changed_after_assist', '반복 변동', 'tools_changed', 'What-If', '다음 변동 지점', '미귀속 1건']) {
+    assert.ok(exported.includes(fact), fact);
+  }
+  assert.doesNotMatch(exported, /private-proxy|<weather>|Forest|<status>|char2:other/);
+});
+
+const v100Button = (h, id) => {
+  const el = h.mockDocument.getElementById(id);
+  assert.ok(el, 'missing control ' + id);
+  return el;
+};
+async function v100Open(h, tab = 'assist') {
+  await h.bootSettle();
+  await h.openDashboard();
+  await h.flushMicrotasks(120);
+  if (tab !== 'logs') {
+    await h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === tab).dispatch('click');
+    await h.flushMicrotasks(120);
+  }
+}
+const v100Saved = (h) => JSON.parse(h.pluginStorageMap.get(storage096));
+const v100Bard = () => {
+  const cfg = config100({ quantizedWindow: true });
+  cfg.ltmStrategy = 'tail';
+  return harness100(cfg, { startNow: epoch100 + 1000, chatObj: chat100(),
+    fetchLogs: [gemLog100(b100, epoch100, sys100 + '\n## Narrative continuity:\n### Current narrative baseline:\nA calm afternoon.')] });
+};
+
+await asyncTest('T553: independent default-off toggles are bound to the live assist config with safe rollback', async () => {
+  const h = harness100(config100(), { chatObj: chat100() });
+  try {
+    await v100Open(h);
+    const tail = 'ag-assist-mod-generic-tail', split = 'ag-assist-mod-generic-split';
+    for (const key of [tail, split]) {
+      assert.equal(v100Button(h, key).checked, false);
+      assert.equal(v100Button(h, key).disabled, false);
+    }
+    await v100Button(h, tail).dispatch('change', { checked: true });
+    assert.equal(v100Saved(h).config.modules.genericTailStrip, true);
+    assert.equal(v100Saved(h).config.modules.genericSmartSplit, false);
+    await v100Button(h, split).dispatch('change', { checked: true });
+    assert.equal(v100Saved(h).config.modules.genericSmartSplit, true);
+    h.setFailPluginStorageSetReturnFalse(true);
+    await v100Button(h, tail).dispatch('change', { checked: false });
+    assert.equal(v100Button(h, tail).checked, true);
+    assert.equal(v100Saved(h).config.modules.genericTailStrip, true);
+    h.setFailPluginStorageSetReturnFalse(false);
+    await v100Button(h, 'ag-assist-mod-sysfreeze').dispatch('change', { checked: true });
+    assert.match(h.mockDocument.body.innerHTML, /일시 중지 · M3 우선/);
+    assert.equal(h.getActiveReplacerCount(), 1);
+    assert.equal(h.getDbCallCount(), 0);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T554: room reset discards only generic learning without a storage write or clearing window/lore anchors', async () => {
+  const cfg = strip100();
+  const h = harness100(cfg);
+  try {
+    await h.bootSettle();
+    const turn = async (n) => {
+      const { messages, ctx } = original100(n, source100(n), cfg);
+      h.setChatObj(ctx.chatObj);
+      return h.runBeforeRequest(messages);
+    };
+    await turn(1);
+    await turn(2);
+    const third = await turn(3);
+    assert.ok(third.at(-1).content.endsWith(status100(3)));
+    await v100Open(h);
+    const before = h.pluginStorageMap.get(storage096);
+    let writes = 0;
+    const api = h.sandbox.Risuai.pluginStorage;
+    const save = api.setItem;
+    api.setItem = async (key, value) => { writes++; return save(key, value); };
+    await v100Button(h, 'ag-v1-reset-generic').dispatch('click');
+    assert.equal(writes, 0);
+    assert.equal(h.pluginStorageMap.get(storage096), before);
+    assert.match(h.mockDocument.body.innerHTML, /이 방의 데이터 학습을 초기화/);
+    assert.equal((await turn(4))[0].content, source100(4));
+    assert.doesNotMatch(h.pluginStorageMap.get(storage096), /location=Forest|<status>|simulations|originalPreview/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T555: verified BardWiki profile exposes the exact staged patch, applies it and undoes once in RAM', async () => {
+  const h = v100Bard();
+  try {
+    await v100Open(h);
+    const before = v100Saved(h).config;
+    assert.equal(v100Button(h, 'ag-v1-tune').disabled, false);
+    assert.equal(v100Button(h, 'ag-v1-undo').disabled, true);
+    assert.match(h.mockDocument.body.innerHTML, /켬 → 끔/);
+    assert.match(h.mockDocument.body.innerHTML, /꼬리 → 자동/);
+    await v100Button(h, 'ag-v1-tune').dispatch('click');
+    const after = v100Saved(h);
+    assert.equal(after.config.modules.quantizedWindow, false);
+    assert.equal(after.config.ltmStrategy, 'auto');
+    assert.equal(after.config.modules.genericSmartSplit, false);
+    assert.equal(after.config.modules.genericTailStrip, false);
+    assert.doesNotMatch(JSON.stringify(after), /undo|tuner|Narrative continuity|calm afternoon/);
+    assert.equal(v100Button(h, 'ag-v1-undo').disabled, false);
+    await v100Button(h, 'ag-v1-undo').dispatch('click');
+    assert.deepEqual(v100Saved(h).config, before);
+    assert.equal(v100Button(h, 'ag-v1-undo').disabled, true);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T556: rejected and throwing storage rollback apply and undo in the actual settings UI', async () => {
+  for (const method of ['setFailPluginStorageSetReturnFalse', 'setFailPluginStorageSetThrow']) {
+    const h = v100Bard();
+    try {
+      await v100Open(h);
+      const before = h.pluginStorageMap.get(storage096);
+      h[method](true);
+      await v100Button(h, 'ag-v1-tune').dispatch('click');
+      assert.equal(h.pluginStorageMap.get(storage096), before);
+      assert.equal(v100Button(h, 'ag-assist-mod-window').checked, true);
+      assert.equal(v100Button(h, 'ag-v1-undo').disabled, true);
+      h[method](false);
+      await v100Button(h, 'ag-v1-tune').dispatch('click');
+      const applied = h.pluginStorageMap.get(storage096);
+      h[method](true);
+      await v100Button(h, 'ag-v1-undo').dispatch('click');
+      assert.equal(h.pluginStorageMap.get(storage096), applied);
+      assert.equal(v100Button(h, 'ag-assist-mod-window').checked, false);
+      assert.equal(v100Button(h, 'ag-v1-undo').disabled, false);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T557: live preflight reads the selected snapshot with assist off and never evaluates or writes entries', async () => {
+  const lore = [{ content: 'Private vault {{roll::20}}', alwaysActive: true }, { content: '@@dont_activate\n{{date}}' }];
+  const h = createMockRuntimeHarness({ chatObj: { ...chat100(), localLore: lore }, initialArgs: { show_floating: 'off' } });
+  try {
+    await v100Open(h);
+    const snapshot = JSON.stringify([...h.pluginStorageMap]);
+    let calls = 0;
+    h.sandbox.Risuai.parseRisuChat = async () => { calls++; return 'no'; };
+    await v100Button(h, 'ag-v1-scan-lore').dispatch('click');
+    const html = h.mockDocument.body.innerHTML;
+    assert.match(html, /위험 1건/);
+    assert.match(html, /제외 1건/);
+    assert.doesNotMatch(html, /Private vault|roll::20/);
+    assert.equal(calls, 0);
+    assert.equal(h.getActiveReplacerCount(), 0);
+    assert.equal(JSON.stringify([...h.pluginStorageMap]), snapshot);
+    assert.equal(h.getDbCallCount(), 0);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T558: mixed session filter hides foreign snippets and reconciles both session and verified-only log counts', async () => {
+  const foreign = '# ProtectedRoom558\nThe inhabitants of the space station keep this private.';
+  const h = createMockRuntimeHarness({ startNow: epoch100 + 305000, initialArgs: { show_floating: 'off' },
+    chatObj: chat100(b100.slice(0, 2)), fetchLogs: [
+      gemLog100(b100.slice(0, 2), epoch100 + 300000),
+      gemLog100(a100, epoch100 + 60000, foreign), gemLog100(a100.slice(0, 2), epoch100, foreign),
+    ] });
+  try {
+    await v100Open(h, 'logs');
+    const read = () => h.mockDocument.body.innerHTML;
+    assert.match(read(), /세션 3 · 이 방 1 · 다른 방 0/);
+    assert.match(read(), /미귀속 2건/);
+    assert.match(read(), /기록 3건/);
+    assert.doesNotMatch(read(), /ProtectedRoom558|space station/);
+    await v100Button(h, 'ag-v1-room-filter').dispatch('click');
+    assert.match(read(), /기록 1건/);
+    assert.match(read(), /세션 전체 보기/);
+    assert.doesNotMatch(read(), /ag-v1-private/);
+    await v100Button(h, 'ag-v1-room-filter').dispatch('click');
+    assert.match(read(), /기록 3건/);
+    await v100Button(h, 'ag-consult-toggle-btn').dispatch('click');
+    assert.doesNotMatch(read(), /ProtectedRoom558|space station/);
+    assert.match(read(), /요청 귀속/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T559: foreground focus resync uses existing permission, coalesces visibility and unloads the listener', async () => {
+  const h = createMockRuntimeHarness({ startNow: epoch100, chatObj: chat100(), trackPermCalls: true,
+    initialArgs: { show_floating: 'off' } });
+  const listeners = new Map();
+  h.sandbox.window = {
+    addEventListener: (key, fn) => listeners.set(key, fn),
+    removeEventListener: (key, fn) => { if (listeners.get(key) === fn) listeners.delete(key); },
+  };
+  const scans = () => h.containerEvents.filter((s) => s === 'getFetchLogs').length;
+  try {
+    await h.bootSettle();
+    assert.equal(typeof listeners.get('focus'), 'function');
+    await listeners.get('focus')();
+    assert.equal(scans(), 0);
+    await v100Open(h, 'logs');
+    assert.ok(scans() > 0);
+    const count = scans();
+    h.setFetchLogs([gemLog100()]);
+    await h.dispatchVisibilityChange(true);
+    await h.advanceTime(3000);
+    await h.dispatchVisibilityChange(false);
+    await listeners.get('focus')();
+    assert.equal(scans(), count + 1);
+    await h.advanceTime(1100);
+    await listeners.get('focus')();
+    assert.equal(scans(), count + 2);
+    assert.match(h.mockDocument.body.innerHTML, /읽기 실측 1\/1건/);
+  } finally { await h.triggerUnload(); }
+  assert.equal(listeners.has('focus'), false);
+  assert.equal(h.getVisibilityListenerCount(), 0);
+});
+
+await asyncTest('T560: an open dashboard transitions from pending to missing without any additional host fetch', async () => {
+  const h = createMockRuntimeHarness({ startNow: epoch100, chatObj: chat100(), trackPermCalls: true,
+    fetchLogs: [gemLog100(b100, epoch100, sys100, { response: '', status: null })],
+    initialArgs: { show_floating: 'off', ttl_mode: 'off' } });
+  try {
+    await v100Open(h, 'logs');
+    assert.match(h.mockDocument.body.innerHTML, /집계 대기 중/);
+    const count = h.containerEvents.filter((x) => x === 'getFetchLogs').length;
+    await h.advanceTime(26000);
+    await h.flushMicrotasks(120);
+    assert.match(h.mockDocument.body.innerHTML, /카운터 미제공/);
+    assert.doesNotMatch(h.mockDocument.body.innerHTML, /집계 대기 중/);
+    assert.equal(h.containerEvents.filter((x) => x === 'getFetchLogs').length, count);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T561: real beforeRequest to getFetchLogs detects downstream LTM insertion and keeps export neutral', async () => {
+  const h = harness100(config100(), { startNow: epoch100, chatObj: chat100() });
+  try {
+    await h.bootSettle();
+    await h.runBeforeRequest(v100Messages());
+    const extra = '\n\n<Past Events Summary>\nA distant visitor arrived at noon.\n</Past Events Summary>';
+    h.setFetchLogs([gemLog100(b100, epoch100 + 20, sys100 + extra)]);
+    await v100Open(h, 'logs');
+    const html = h.mockDocument.body.innerHTML;
+    assert.match(html, /후행 변경 · 장기기억 유사 삽입/);
+    assert.doesNotMatch(html, /distant visitor/);
+    await v100Button(h, 'ag-consult-toggle-btn').dispatch('click');
+    assert.match(h.mockDocument.body.innerHTML, /changed_after_assist/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T562: 20-of-20 new log saturation is visible and Clear drops the warning', async () => {
+  const logs = Array.from({ length: 20 }, (_, i) => gemLog100(b100, epoch100 - i * 60000));
+  const h = createMockRuntimeHarness({ startNow: epoch100, chatObj: chat100(), fetchLogs: logs,
+    initialArgs: { show_floating: 'off' } });
+  try {
+    await v100Open(h, 'logs');
+    assert.match(h.mockDocument.body.innerHTML, /20\/20건/);
+    assert.match(h.mockDocument.body.innerHTML, /시각 미확인/);
+    await v100Button(h, 'ag-clear-btn').dispatch('click');
+    assert.doesNotMatch(h.mockDocument.body.innerHTML, /20\/20건/);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T563: actual CP#1 replay recognizes the leading large static user block, sharing T125 promotion behavior', () => {
+  const sample = (turn) => [
+    { role: 'system', content: '<policy>Core system policy text.</policy>' },
+    { role: 'user', content: '# Overall Character & World Setting\n' + 'Canonical immutable world bible line.\n'.repeat(260) },
+    { role: 'assistant', content: 'Greeting chapter 0.' },
+    { role: 'user', memo: 'u1', removable: true, content: 'Turn 1 user.' },
+    ...(turn === 2 ? [{ role: 'assistant', memo: 'a1', removable: true, content: 'Turn 1 reply.' },
+      { role: 'user', memo: 'u2', removable: true, content: 'Turn 2 user.' }] : []),
+  ];
+  const r = core.simulateGenericPreCorrection(sample(1), sample(2), { module: 'promoteStaticToSystem', modelCtx: gemCtx100 });
+  assert.ok(r.available && r.active);
+  assert.equal(r.after.prefixMatchPct, 100);
+  assert.ok(r.transition.prefixMatchPct < 10);
+});
+
+test('T564: a protected memory block stays eligible for an offline M2 replay without training the generic tracker', () => {
+  const store = core.createSessionStore();
+  const e = [1, 2, 3].map((n) => wire100(store, n, stable100 +
+    '\n<Past Events Summary>\nAn event happened in story ' + n + '.\n</Past Events Summary>'))[2];
+  assert.equal(e.genericPre.changes, 0);
+  assert.equal(e.genericPre.reason, 'protected_or_ambiguous');
+  assert.ok(e.simulations.some((r) => r.module === 'tailRelocation' && r.available && r.active));
+  assert.ok(!e.simulations.some((r) => r.module.startsWith('generic')));
+  assert.doesNotMatch(JSON.stringify(e.simulations), /Past Events Summary|happened in story/);
+});
+
+test('T565: BardWiki in a later message also shields the changing first system from generic learning', () => {
+  const store = core.createSessionStore();
+  for (const n of [1, 2, 3]) {
+    const lines = ['## Current narrative baseline:\n### Current character\nA calm afternoon.', b100[1], b100[2] + ' #' + n];
+    scan100(store, [gemLog100(lines, epoch100 + n * 1000, source100(n))], { chatObj: chat100(lines) });
+    const e = store.mainHistory[0];
+    assert.equal(e.bardWiki, true);
+    assert.equal(e.genericPre.changes, 0);
+    assert.equal(e.genericPre.reason, 'protected_or_ambiguous');
+    assert.ok(!(e.simulations || []).some((r) => r.module.startsWith('generic')));
+  }
+});
+
+test('T566: a model-name-only emit cannot verify a different provider family', () => {
+  const emit = v100Emit({ modelCtx: { model: 'gemini-4-carbon' } });
+  assert.equal(core.compareWireFidelity(emit, v100Entry()).status, 'consistent');
+  const wrong = v100Entry({ model: 'claude-sonnet-4', format: 'anthropic' });
+  assert.deepEqual(core.compareWireFidelity(emit, wrong), { status: 'incomparable', reason: 'model' });
+});
+
+test('T567: a live disabled baseline contributes to a trend, unknown historical settings cannot substitute for it', () => {
+  const rows = [4, 3, 2, 1].map((i) => v100Claude(i, i > 2 ?
+    { wireFidelity: { status: 'consistent', modules: ['tailRelocation'] } } : { observedAssistOff: true }));
+  const compute = () => core.buildObservedEconomics(rows, room100).trend;
+  assert.deepEqual(compute(), { before: 80, after: 80, beforeCount: 2, afterCount: 2 });
+  delete rows[3].observedAssistOff;
+  assert.equal(compute(), null);
+});
+
+test('T568: older stable intervals do not personalize guidance for a saturated or uncertain latest request', () => {
+  for (const extra of [{ windowSaturated: true }, { timeSource: 'uncertain' }, { bodyTruncated: true }]) {
+    const rows = [v100Claude(6, extra), ...v100Intervals()];
+    const report = core.evaluateRetentionScenarios(rows, room100);
+    assert.equal(report.personal, null);
+    assert.equal(report.intervals, 0);
+    assert.equal(report.scenarios.length, 4);
+  }
+});
+
+test('T569: a room-scoped host capability renders the late-system warning and accepts an explicit fresh override', () => {
+  const hostCaps = core.deriveHostCaps({ messages: [v100Messages()[1], v100Messages()[2],
+    v100Messages()[0], v100Messages()[3]] });
+  const input = { chatKey: room100, hostCaps, history: [v100Entry()], assistConfig: strip100() };
+  const view = core.buildFlagshipViewModel(input);
+  assert.equal(view.diagnostics.firstSystemHoisted, true);
+  assert.match(core.renderFlagshipHtml(view), /#416/);
+  const other = core.buildFlagshipViewModel({ ...input, promptCaps: {} });
+  assert.equal(other.diagnostics.firstSystemHoisted, false);
+  assert.doesNotMatch(core.renderFlagshipHtml(other), /#416/);
+});
+
+await asyncTest('T570: switching rooms while the recommendation is displayed prevents applying stale settings', async () => {
+  const h = v100Bard();
+  try {
+    await v100Open(h);
+    const before = v100Saved(h).config;
+    assert.equal(v100Button(h, 'ag-v1-tune').disabled, false);
+    h.setChatObj(chat100(a100, 'roomA'));
+    await v100Button(h, 'ag-v1-tune').dispatch('click');
+    assert.deepEqual(v100Saved(h).config, before);
+    assert.equal(v100Button(h, 'ag-v1-undo').disabled, true);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T571: corrupt storage keeps both new setting controls and the tuner locked without overwriting the payload', async () => {
+  const original = '{"schemaVersion":2,"chatStates":';
+  const h = createMockRuntimeHarness({ initialArgs: { show_floating: 'off' }, chatObj: chat100(),
+    initialPluginStorage: { [storage096]: original } });
+  try {
+    await v100Open(h);
+    for (const id of ['ag-assist-mod-generic-tail', 'ag-assist-mod-generic-split', 'ag-v1-tune', 'ag-v1-undo']) {
+      assert.equal(v100Button(h, id).disabled, true);
+    }
+    await v100Button(h, 'ag-v1-tune').dispatch('click');
+    assert.equal(h.pluginStorageMap.get(storage096), original);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T572: M1 replays the same lore activation as the engine and identifies a secondary pre-system change', () => {
+  const content = '[Module Lore: Storm] Heavy rain pours over the mansion roof.';
+  const sample = (n) => [{ role: 'system', content: stable100 },
+    { role: 'system', content: 'Character Description: Angela.\nHP: 100/100' },
+    { role: 'system', content: 'User Persona: Alex explorer.' },
+    ...(n === 2 ? [{ role: 'system', content }] : []),
+    { role: 'system', memo: 'NewChat', content: '[Start]' },
+    ...original100(n, stable100, config100()).messages.slice(1)];
+  const r = core.simulateGenericPreCorrection(sample(1), sample(2), { module: 'lorebookAnchor',
+    modelCtx: gemCtx100, lorebookEntries: [{ id: 's', key: 'storm', content }] });
+  assert.ok(r.available && r.active && r.gainPct > 0);
+  assert.equal(r.before.nextChange.kind, 'pre');
+  assert.equal(r.after.prefixMatchPct, 100);
+  assert.doesNotMatch(JSON.stringify(r), /storm|explorer|mansion/i);
+});
+
+test('T573: M4 honors the manual ceiling and reports the cost of the first window shift separately', () => {
+  const cfg = config100({ quantizedWindow: true });
+  cfg.windowMaxTokens = 8000;
+  const samples = [10, 11].map((n) => {
+    const x = original100(n, stable100, cfg);
+    for (const m of x.messages.slice(1)) m.content += ' lorem ipsum dolor sit amet.'.repeat(70);
+    return x;
+  });
+  const r = core.simulateGenericPreCorrection(...samples, { module: 'quantizedWindow', modelCtx: gemCtx100, config: cfg });
+  assert.ok(r.available && r.active);
+  assert.ok(r.transition.prefixMatchPct < 5);
+  assert.equal(r.after.prefixMatchPct, 100);
+  assert.ok(r.after.samePrefixEstTokens < r.before.samePrefixEstTokens);
+});
+
+test('T574: reported cache creation split also prices proxy requests when outbound pins are hidden', () => {
+  const usage = usage100({ input_tokens: 1000, cache_read_input_tokens: 8000, cache_creation_input_tokens: 1000,
+    cache_creation: { ephemeral_5m_input_tokens: 600, ephemeral_1h_input_tokens: 400 } });
+  const row = v100Claude(1, { usage, cacheControlTtl: null, cacheBoundary: null });
+  const r = core.buildObservedEconomics([row], room100);
+  const p = core.getPricingForModel(row.model, row.format, row.ts);
+  const turn = core.estimateTurnCostMetrics(row);
+  assert.ok(Math.abs(turn.writeExtraUsd - p.in * 550 / 1e6) < 1e-10);
+  assert.ok(Math.abs(r.writePremiumUsd - turn.writeExtraUsd) < 1e-10);
+  assert.ok(Math.abs(r.netUsd - turn.netSavedUsd) < 1e-10);
+  assert.equal(r.spendUsd, turn.totalCostUsd);
+  assert.equal(r.spendUpperBound, false);
+});
+
+// P5 entry point. The renderer returns HTML and CSS strings for a host-controlled document.
+export function renderHostP5Sample({ theme = 'dark', tab, scenario = 'gemini' } = {}) {
+  const input = scenario === 'empty' ? {} : createHostP5Sample();
+  if (scenario === 'claude') {
+    input.history = v100Intervals();
+    input.history[0].wireFidelity = { status: 'consistent', modules: ['lorebookAnchor'] };
+    input.nowMs = input.history[0].ts + 5000;
+    input.telemetry = null;
+  } else if (scenario === 'host-cut') {
+    input.telemetry.promptCaps.hostContextCut = true;
+    input.history[0].wireFidelity = { status: 'incomparable', reason: 'context_cut' };
+    input.history[0].genericPre = { reason: 'incomparable', changes: 0 };
+    input.history[0].simulations = [];
+  } else if (scenario === 'pending' || scenario === 'missing') {
+    const row = input.history[0];
+    row.usage = { found: false, mode: 'sse_no_usage' };
+    row.streamRequested = true;
+    row.firstSeenBodyTs = row.rawTs;
+    input.nowMs = row.rawTs + (scenario === 'pending' ? 5000 : 30000);
+  }
+  return core.renderFlagshipDashboard(input, { theme, tab });
+}
+
+test('T575: P5 scenarios provide real dark and light markup for all seven candidates, guidance and evidence states', () => {
+  for (const theme of ['light', 'dark']) {
+    const render = (scenario, tab) => renderHostP5Sample({ theme, scenario, tab }).html;
+    const logs = render('gemini', 'logs');
+    for (const name of ['M1 ', 'M2 ', 'M3 ', 'M4 ', 'CP#1 ', '변동 데이터 이동', '추가 기록 분리']) {
+      assert.ok(logs.includes(name), name);
+    }
+    assert.match(render('claude'), /관측 5구간 평균/);
+    assert.match(render('host-cut', 'assist'), /꼬리 → 자동/);
+    assert.match(render('host-cut', 'assist'), /켬 → 끔/);
+    assert.match(render('pending'), /집계 대기 중/);
+    assert.match(render('missing'), /카운터 미제공/);
+    assert.match(render('empty'), /확인된 요청이 없습니다/);
+  }
+});
+
+async function verifyLiveGenericWire100(config, sources, label) {
+  const h = harness100(config, { startNow: epoch100 });
+  try {
+    await h.bootSettle();
+    let output;
+    for (let i = 0; i < sources.length; i++) {
+      const { ctx, messages } = original100(i + 1, sources[i], config);
+      h.setChatObj(ctx.chatObj);
+      const snapshot = JSON.stringify(messages);
+      output = await h.runBeforeRequest(messages);
+      assert.equal(JSON.stringify(messages), snapshot);
+      if (i < 2) assert.equal(output, messages);
+      else assert.notEqual(output, messages);
+    }
+    // The host sends both trailing user texts in one message. A5 must still pair on the original input.
+    const content = output.slice(1).map((m) => m.content);
+    const tail = content.pop();
+    content[content.length - 1] += '\n\n' + tail;
+    h.setFetchLogs([gemLog100(content, epoch100 + 50, output[0].content)]);
+    await v100Open(h, 'logs');
+    const card = h.mockDocument.body.innerHTML.split('id="ag-v1-wire"')[1]?.split('</section>')[0];
+    assert.ok(card && card.includes('전송 구조 일치'), 'wire match for ' + label + ' / ' + card?.slice(0, 700));
+    assert.ok(card.includes(label));
+    assert.match(h.mockDocument.body.innerHTML, /원본 모의 비교/);
+    await v100Button(h, 'ag-consult-toggle-btn').dispatch('click');
+    const report = h.mockDocument.body.innerHTML;
+    assert.match(report, /전송 검증 · consistent/);
+    assert.ok(report.includes('적용 내역 · ' + label));
+    assert.match(report, /What-If \(원본\)/);
+    assert.doesNotMatch(JSON.stringify([...h.pluginStorageMap]),
+      /<status>|HP=|Forest|장서번호|<journal>|quiet library|<event id|simulations|wireFidelity|originalPreviewRooms/);
+    assert.equal(h.getDbCallCount(), 0);
+  } finally { await h.triggerUnload(); }
+}
+
+await asyncTest('T576: live generic tail learns, simulates, applies and verifies on the merged wire with no persisted prompt', async () => {
+  await verifyLiveGenericWire100(strip100(), [1, 2, 3].map(source100), '변동 데이터 이동');
+});
+
+await asyncTest('T577: live cumulative append verifies end to end while both ledger and preview stay in RAM', async () => {
+  await verifyLiveGenericWire100(split100(), firstThree100.map(ledger100), '추가 기록 분리');
+});
+
+test('T578: moving a line across the same Anthropic block index changes the effective pin despite identical flattened text', () => {
+  const a = v100Pin();
+  a.system[0].text += '\nStable policy.';
+  const b = v100Pin();
+  b.system[1].text = 'Stable policy.\n' + b.system[1].text;
+  for (const messages of [b.messages, [{ role: 'user', content: 'Changed ' + b.messages[0].content }, ...b.messages.slice(1)]]) {
+    const e = v100Boundary(a, { ...b, messages });
+    assert.equal(e.boundaryEvent, 'cache_boundary_moved');
+    assert.equal(e.diff.causeCode, 'cache_boundary_moved');
+  }
+});
+
+test('T579: stable pins retain benign text edits while changed protected text keeps its actual cause', () => {
+  const a = v100Pin();
+  const after = v100Pin();
+  after.messages = [{ role: 'user', content: 'Changed ' + after.messages[0].content }, ...after.messages.slice(1)];
+  const store = core.createSessionStore();
+  core.ingestFetchLogs(store, [mixedLog097(after, ts097), mixedLog097(a, ts097 - 60000)], room097);
+  assert.equal(store.mainHistory[0].diff.causeCode, 'after_breakpoint_ok');
+  after.system[0].text += 'Additional instruction.';
+  const edited = v100Boundary(a, after);
+  assert.equal(edited.diff.causeCode, 'system_changed');
+  assert.equal(edited.boundaryEvent, null);
+});
+
+test('T580: enabled controls and the manual consultation vocabulary agree on the new modules and evidence semantics', () => {
+  const cfg = config100({ genericTailStrip: true, genericSmartSplit: true });
+  const summary = core.formatAssistExportSummary(cfg);
+  const guide = core.ANCHAN_DIAG_SYSTEM_PROMPT;
+  for (const name of ['변동 데이터 이동', '추가 기록 분리']) {
+    assert.ok(summary.includes(name) && guide.includes(name));
+  }
+  assert.doesNotMatch(summary, /모듈=없음/);
+  for (const rule of ['1,400 토큰 이하', '2,049 토큰 이상', '집계 대기 중', '카운터 미제공', 'changed_after_assist', 'What-If']) {
+    assert.ok(guide.includes(rule), rule);
+  }
+});
+
+test('T581: the legacy repeated-tail banner uses the same inclusive Gemini 4 boundary as the X-Ray', () => {
+  const warning = (model, n) => core.evaluateExternalPrescriptionBanners({
+    activeLaneId: 'main', activeChatKey: room100, mainHistory: [v100Entry({ model })],
+    assistConfig: strip100(), assistHistory: [1, 2].map(() =>
+      ({ chatKey: room100, status: 'applied', trailingPostEstTokens: n })),
+  }).some((b) => b.id === 'persistent_tail_deadzone');
+  assert.equal(warning('gemini-4-carbon', 2048), false);
+  assert.equal(warning('gemini-4-carbon', 2049), true);
+  assert.equal(warning('gemini-2.5-pro', 2049), false);
+});
+
+await asyncTest('T582: live Undo restores only untouched tuner changes after a manual LTM strategy and M2 edit', async () => {
+  const h = v100Bard();
+  try {
+    await v100Open(h);
+    await v100Button(h, 'ag-v1-tune').dispatch('click');
+    await v100Button(h, 'ag-assist-mod-tail').dispatch('change', { checked: true });
+    assert.equal(v100Button(h, 'ag-assist-ltm-strategy').disabled, false);
+    await v100Button(h, 'ag-assist-ltm-strategy').dispatch('change', { value: 'smart_split' });
+    assert.equal(v100Saved(h).config.ltmStrategy, 'smart_split');
+    await v100Button(h, 'ag-v1-undo').dispatch('click');
+    const cfg = v100Saved(h).config;
+    assert.equal(cfg.modules.quantizedWindow, true);
+    assert.equal(cfg.modules.tailRelocation, true);
+    assert.equal(cfg.ltmStrategy, 'smart_split');
+    assert.equal(v100Button(h, 'ag-v1-undo').disabled, true);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T583: dashboard variables, SafeElement calls and the offline manual invocation keep their integration contracts', () => {
+  const css = core.getDashboardStyles().replace(/\/\*[\s\S]*?\*\//g, '');
+  const declarations = [...css.matchAll(/[{;]\s*([\w-]+)\s*:/g)].map((m) => m[1]);
+  assert.ok(declarations.includes('--ag-surface') && declarations.includes('grid-template-columns'));
+  for (const key of declarations) assert.match(key, /^(?:--?)?[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
+  const styleKeys = [...rawSource.matchAll(/\.setStyle\(\s*([^,]+),/g)].map((m) => m[1]);
+  assert.ok(styleKeys.length);
+  for (const key of styleKeys) assert.match(key, /^'[a-z]+(?:-[a-z]+)*'$/);
+  assert.doesNotMatch(rawSource, /\.setAttribute\(\s*['"]src['"]|\b(?:fetch|nativeFetch|risuFetch|getDatabase)\s*\(|\babortSignal\b/);
+  assert.equal((rawSource.match(/\brunLLMModel\s*\(/g) || []).length, 1);
+  assert.ok(rawSource.includes('hostApi.runLLMModel({ messages, mode, allowPlugins: true })'));
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// CP3 · Independent signoff 1. Reuse the CP2 ingestion fixtures and the real boot harness.
+test('T584: B1 shared continuations, engine markers and a single real anchor cannot charge the current room', () => {
+  for (const [first, last] of [
+    ['Continue please', 'Now go ahead.'], ['Please proceed.', 'Keep going...'],
+    ['Please continue.', 'Continue, please.'], ['[Session Start]', '[Lorebook Reference]'],
+    ['이야기를 계속 진행해 주세요.', '다음 장면으로 넘어가 주세요.'],
+    [b100[0], 'Keep going...'], ['Keep going...', b100[2]],
+  ]) {
+    const store = core.createSessionStore();
+    const log = gemLog100([first, a100[1], last], epoch100, 'Foreign room details');
+    scan100(store, [log], { chatObj: chat100([first, b100[1], last]) });
+    assert.equal(store.mainHistory.length, 1, first);
+    const row = store.mainHistory[0];
+    const guard = guardFor100(store);
+    assert.equal(row.roomConfidence, 'unresolved', first);
+    assert.equal(row.chatKey, null);
+    assert.ok(guard.totalSpendUsd > 0, 'session usage must still be counted');
+    assert.equal(guard.chatSpendUsd, 0);
+    assert.equal(guard.chatMeasuredCount, 0);
+    assert.equal(core.buildObservedEconomics(store.mainHistory, room100).eligible, 0);
+    const html = core.renderFlagshipDashboard({ history: store.mainHistory, chatKey: room100 }).html;
+    assert.match(html, /세션 1 · 이 방 0 · 다른 방 0/);
+    assert.doesNotMatch(html, /Foreign room details|에어록/);
+  }
+});
+
+test('T585: B1 longer stock continuation pairs cannot qualify through fuzzy dialogue buckets', () => {
+  const shared = ['Continue the story.', 'Please continue the story.'];
+  const store = core.createSessionStore();
+  const chatObj = chat100([...shared, ...b100]);
+  const log = gemLog100([...shared, ...a100], epoch100, 'OTHERS');
+  const match = core.matchFetchReqAgainstChatObjSig(core.classifyAndExtractRequest(log.body, log.url),
+    core.buildChatObjDialogueFingerprint(chatObj));
+  assert.ok(match.matchedCount >= 2, 'both shared lines are still recognizable lane probes');
+  assert.equal(match.independentCount, 0);
+  scan100(store, [log], { chatObj });
+  assert.equal(store.mainHistory[0].roomConfidence, 'unresolved');
+  assert.equal(guardFor100(store).chatSpendUsd, 0);
+});
+
+test('T586: B1 two informative anchors or a unique live emit still admit the correct room spend', () => {
+  const short = ['Please proceed.', b100[1], 'Keep going...'];
+  const hint = emit100(short);
+  for (const [lines, options] of [
+    [[b100[0], a100[1], b100[2]], { chatObj: chat100() }],
+    [short, { chatObj: chat100(short), observedModelHintRec: hint, assistReplacerActive: true }],
+  ]) {
+    const store = core.createSessionStore();
+    scan100(store, [gemLog100(lines, epoch100 + 10)], options);
+    const row = store.mainHistory[0];
+    assert.equal(row.roomConfidence, 'matched');
+    assert.equal(row.chatKey, room100);
+    assert.equal(guardFor100(store).chatSpendUsd, 0.0125);
+    if (lines === short) assert.equal(hint.consumedSlotId, row.slotId);
+  }
+});
+
+test('T587: B2 sliding window cuts the front of a verified emit without a false downstream warning', () => {
+  const prev = [...a100.slice(0, 2), ...b100];
+  const curr = [...b100, ...a100.slice(-2)];
+  const full = [...prev, ...curr.slice(-2)];
+  const store = core.createSessionStore();
+  scan100(store, [gemLog100(prev)], { chatObj: chat100(full) });
+  const emit = core.buildAssistEmitFingerprint([{ role: 'system', content: sys100 },
+    ...full.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content }))],
+    { chatKey: room100, ts: epoch100 + 2000 });
+  scan100(store, [gemLog100(curr, epoch100 + 3000), gemLog100(prev)], { chatObj: chat100(full), assistEmit: emit });
+  const row = store.mainHistory[0];
+  assert.equal(row.roomConfidence, 'matched');
+  assert.equal(row.diff.shiftedFront, true);
+  assert.equal(row.diff.causeCode, 'sliding_window');
+  assert.deepEqual(row.wireFidelity, { status: 'incomparable', reason: 'context_cut' });
+});
+
+test('T588: B2 front-cut markers are sufficient individually and ordinary edits stay observable', () => {
+  for (const diff of [{ shiftedFront: true }, { causeCode: 'sliding_window' }]) {
+    assert.deepEqual(core.compareWireFidelity(v100Emit(), v100Entry({ diff })),
+      { status: 'incomparable', reason: 'context_cut' });
+  }
+  for (const edit of ['', '\nInjected by host']) {
+    const store = core.createSessionStore();
+    scan100(store, [gemLog100(b100, epoch100 + 1000, sys100 + edit)], { assistEmit: v100Emit() });
+    const fidelity = store.mainHistory[0].wireFidelity;
+    assert.equal(fidelity.status, edit ? 'changed_after_assist' : 'consistent');
+    assert.equal(fidelity.reason, edit ? 'downstream' : 'matched');
+  }
+});
+
+function cp3PluginLog(title = 'Task: FOREIGN_ROOM_A_SUSPECTS', schema = false) {
+  const lines = schema ? ['Generate a structured memory summary for the previous scene.'] : [a100[0]];
+  const log = gemLog100(lines, epoch100, title + '\n' +
+    (schema ? 'Analyze suspects in the private archive and output JSON.' : 'Analyze suspects and output JSON.'));
+  const body = JSON.parse(log.body);
+  body.generationConfig = { responseMimeType: 'application/json' };
+  if (schema) body.generationConfig.responseSchema = { type: 'OBJECT', properties: { name: { type: 'STRING' } } };
+  log.body = JSON.stringify(body);
+  return log;
+}
+
+test('T589: B3 foreign structured calls stay out of every room report with either snippet setting', () => {
+  for (const [title, schema] of [
+    ['# FOREIGN_ROOM_A_SUSPECTS', true], ['# FOREIGN_ROOM_A_SUSPECTS', false], ['Task: FOREIGN_ROOM_A_SUSPECTS', false],
+  ]) {
+    const store = core.createSessionStore();
+    scan100(store, [cp3PluginLog(title, schema)], schema ? {} : { chatObj: chat100(a100, 'roomA') }, 'c1:roomA');
+    assert.equal(store.pluginLanes.size, 1);
+    const [lane] = store.pluginLanes.values();
+    assert.equal(lane.history[0].roomConfidence, schema ? 'conflicting' : 'unresolved');
+    assert.equal(lane.history[0].diff.segmentMap[0].headerHint, title, 'the fixture contains a real prompt header');
+    if (title.startsWith('Task:')) assert.match(lane.displayName, /FOREIGN_ROOM_A_SUSPECTS/);
+    const session = core.computePluginSummaryMetrics(store);
+    assert.equal(session.totalCalls, 1);
+    assert.ok(session.totalSpendUsd > 0);
+    assert.doesNotMatch(JSON.stringify(session.rows), /FOREIGN_ROOM_A_SUSPECTS/);
+    assert.equal(core.computePluginSummaryMetrics(store, room100).laneCount, 0);
+    for (const key of [room100, 'c1:roomA']) {
+      const st = core.evaluateGuardStatus(lane.history, guard100, key, { scope: 'plugin' });
+      for (const scope of [lane.laneId, 'plugin_summary', 'main']) {
+        for (const includePluginDiffSnippets of [false, true]) {
+          const options = { scope, lane, store, includePluginDiffSnippets };
+          for (const build of [core.buildAiConsultExport, core.buildSafeDiagnosticReport]) {
+            const out = build(lane.history, st, guard100, key, {}, options);
+            assert.doesNotMatch(out, /FOREIGN_ROOM_A_SUSPECTS|Analyze suspects|에어록|안드로메다/);
+            if (scope === 'plugin_summary') assert.match(out, /레인: 0개 · 누적 호출: 0회/);
+            if (scope === lane.laneId) assert.doesNotMatch(out, /24,000|20,000|헤더:|세그먼트 배치도/);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('T590: B3 mixed-room lane filters per row and suppresses all prompt labels when snippets are off', () => {
+  const store = core.createSessionStore();
+  scan100(store, [cp3PluginLog()], { chatObj: chat100(a100, 'roomA') }, 'c1:roomA');
+  const [lane] = store.pluginLanes.values();
+  const foreign = lane.history[0];
+  foreign.roomConfidence = 'matched';
+  const local = { ...foreign, id: 'local-call', chatKey: room100, diff: { ...foreign.diff, segmentMap: [
+    { ...foreign.diff.segmentMap[0], headerHint: 'Task: ROOM_B_PRIVATE_HEADER' },
+    { ...foreign.diff.segmentMap[0], idx: 1, headerHint: '# ROOM_B_SECOND_HEADER', label: 'ROOM_B_LABEL' },
+  ] } };
+  lane.history.push(local);
+  const session = core.computePluginSummaryMetrics(store);
+  const room = core.computePluginSummaryMetrics(store, room100);
+  assert.equal(session.totalCalls, 2);
+  assert.equal(room.laneCount, 1);
+  assert.equal(room.rows[0].callCount, 1);
+  assert.equal(room.totalSpendUsd, session.totalSpendUsd / 2);
+  assert.doesNotMatch(JSON.stringify(room), /FOREIGN_ROOM_A_SUSPECTS/);
+  const status = core.evaluateGuardStatus(lane.history, guard100, room100, { scope: 'plugin' });
+  const exportText = includePluginDiffSnippets => core.buildAiConsultExport(lane.history, status, guard100, room100, {},
+    { store, lane, scope: lane.laneId, includePluginDiffSnippets });
+  const masked = exportText(false);
+  assert.match(masked, /최신순 1회/);
+  assert.match(masked, /프롬프트 세그먼트 배치도/);
+  assert.doesNotMatch(masked, /FOREIGN_ROOM_A_SUSPECTS|ROOM_B_|헤더:/);
+  const enabled = exportText(true);
+  assert.match(enabled, /ROOM_B_PRIVATE_HEADER/);
+  assert.match(enabled, /ROOM_B_SECOND_HEADER/);
+  assert.doesNotMatch(enabled, /FOREIGN_ROOM_A_SUSPECTS/);
+});
+
+test('T591: B3 a verified plugin diff cannot inherit an unresolved same-key previous snippet', () => {
+  const store = core.createSessionStore();
+  for (const i of [0, 1, 2]) {
+    const log = cp3PluginLog('Task: SurveyReport\n# STAGE_' + (101 + i) +
+      '\nThe candidate list follows. Evaluate the strongest candidate first.');
+    log.timestamp += i * 1000;
+    // Host-wide unverified baseline, followed by two already room-scoped CoreAPI calls.
+    core.ingestFetchLogs(store, [log], room100, { nowMs: epoch100 + 10000, sharedWindow: i === 0 });
+  }
+  assert.equal(store.pluginLanes.size, 1);
+  const [lane] = store.pluginLanes.values();
+  assert.equal(lane.history[2].roomConfidence, 'unresolved');
+  assert.equal(lane.history[1].diff.causeCode, 'baseline');
+  assert.match(lane.history[0].diff.firstDiff.prevSnippet, /STAGE_102/);
+  const out = core.buildAiConsultExport(lane.history, {}, guard100, room100, {},
+    { scope: lane.laneId, lane, store, includePluginDiffSnippets: true });
+  assert.match(out, /최신순 2회/);
+  assert.match(out, /STAGE_102/);
+  assert.doesNotMatch(out, /STAGE_101/);
+});
+
+function cp3PluginHarness() {
+  return createMockRuntimeHarness({ startNow: epoch100 + 60000, initialArgs: { show_floating: 'off' },
+    chatObj: chat100(), fetchLogs: [gemLog100(b100, epoch100 + 50000), cp3PluginLog()] });
+}
+
+await asyncTest('T592: B3 the verified-room switch removes the foreign plugin pill, title and summary row', async () => {
+  const h = cp3PluginHarness();
+  try {
+    await v100Open(h, 'logs');
+    const d = h.mockDocument;
+    const pills = () => d.querySelectorAll('.ag-lane-pill');
+    assert.match(pills().at(-1).getAttribute('data-lane-id'), /^plugin:aux:/);
+    await v100Button(h, 'ag-v1-room-filter').dispatch('click');
+    assert.doesNotMatch(d.body.innerHTML, /FOREIGN_ROOM_A_SUSPECTS/);
+    assert.match(d.body.innerHTML, /플러그인 요약 \(0\)/);
+    assert.equal(pills().at(-1).getAttribute('data-lane-id'), 'plugin_summary');
+    await pills().at(-1).dispatch('click');
+    await v100Button(h, 'ag-consult-toggle-btn').dispatch('click');
+    const text = d.body.innerHTML.split('id="ag-consult-ta"')[1].split('</textarea>')[0];
+    assert.match(text, /활성 플러그인 레인: 0개 · 누적 호출: 0회/);
+    assert.doesNotMatch(d.body.innerHTML, /FOREIGN_ROOM_A_SUSPECTS|Analyze suspects|plugin:aux:/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T593: B3 session plugin controls remain usable without disclosing unverified prompt text', async () => {
+  const h = cp3PluginHarness();
+  try {
+    await v100Open(h, 'logs');
+    const d = h.mockDocument;
+    assert.match(d.body.innerHTML, /플러그인 요약 \(1\)/);
+    assert.doesNotMatch(d.body.innerHTML, /FOREIGN_ROOM_A_SUSPECTS/);
+    const lane = d.querySelectorAll('.ag-lane-pill').at(-1);
+    assert.match(lane.getAttribute('data-lane-id'), /^plugin:aux:/);
+    await lane.dispatch('click');
+    await d.querySelectorAll('.ag-item-head').at(-1).dispatch('click');
+    assert.match(d.body.innerHTML, /미귀속 · 본문 비공개/);
+    assert.match(d.body.innerHTML, /ag-lane-override-btn/);
+    await v100Button(h, 'ag-consult-toggle-btn').dispatch('click');
+    for (const checked of [false, true]) {
+      if (checked) await v100Button(h, 'ag-export-plugin-snips').dispatch('change', { checked });
+      const text = d.body.innerHTML.split('id="ag-consult-ta"')[1].split('</textarea>')[0];
+      assert.match(text, /플러그인 요청 1건 제외/);
+      assert.match(text, /최신순 0회/);
+      assert.doesNotMatch(d.body.innerHTML, /FOREIGN_ROOM_A_SUSPECTS|Analyze suspects|안드로메다/);
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+function cp3Card(title, n, journal = false) {
+  const content = journal
+    ? '<journal>\n' + ['- Founded the guild', '- Joined the academy', '- Met the king'].slice(0, n).join('\n') + '\n</journal>'
+    : '<profile>name=Aria, age=' + (20 + n) + '</profile>';
+  return title + '\n' + content + '\n\n# Setting\n' + stable100;
+}
+
+test('T594: B4 bracketed character and world definitions protect nested XML in both generic modes', () => {
+  for (const title of ['[캐릭터 프로필]', '[Character Profile]', '[캐릭터: 아리아]', '[세계관]', '[World Info]',
+    '【세계관 설정】', '# Character Profile', '## 캐릭터 프로필']) {
+    assert.equal(core.isLikelyStaticCardBlock(title), true, title);
+    for (const journal of [false, true]) {
+      const seq = sequence100([1, 2, 3].map(n => cp3Card(title, n, journal)), journal ? split100() : strip100());
+      assert.equal(seq[2].telemetry.genericPre.reason, 'protected_card', title);
+      assert.deepEqual(seq[2].telemetry.appliedModules, []);
+      assert.equal(seq[2].messages, seq[2].original);
+      assert.equal(seq[2].messages[0].content, cp3Card(title, 3, journal));
+    }
+  }
+});
+
+test('T595: B4 shadow observations cannot recommend relocating protected character fields', () => {
+  for (const title of ['[캐릭터 프로필]', '## 캐릭터 프로필', '[Character Profile]']) {
+    const store = core.createSessionStore();
+    for (let i = 1; i <= 3; i++) {
+      const lines = [b100[0], b100[1], b100[2] + ' (' + i + ')'];
+      scan100(store, [gemLog100(lines, epoch100 + i * 1000, cp3Card(title, i))], { chatObj: chat100(lines) });
+    }
+    const row = store.mainHistory[0];
+    assert.equal(row.roomConfidence, 'matched');
+    assert.equal(row.genericPre.reason, 'protected_card');
+    assert.ok(row.simulations.length > 0);
+    assert.equal(row.simulations.some(s => s.available && s.target >= 0 && /^generic/.test(s.module)), false);
+  }
+});
+
+test('T596: B4 a following peer section releases bracket protection for genuine volatile content', () => {
+  for (const next of ['[Current status]', '# Setting']) {
+    const card = '[Character Profile]\r\n<profile>name=Aria</profile>\r\n';
+    const seq = sequence100([1, 2, 3].map(n => stable100 + '\r\n' + card + next + '\r\n' + status100(n) + '\r\nZ'), strip100());
+    assert.equal(seq[2].modified, true);
+    assert.deepEqual(seq[2].telemetry.appliedModules, ['genericTailStrip']);
+    assert.ok(seq[2].messages[0].content.includes(card + next));
+    assert.ok(seq[2].messages.at(-1).content.includes(status100(3)));
+    assert.doesNotMatch(seq[2].messages.at(-1).content, /Aria/);
+  }
+});
+
+test('T597: B5 a visit to an inactive room invalidates both correction learning and the preview pair', () => {
+  for (const off of [false, true]) {
+    const cfg = strip100();
+    if (off) cfg.roomOverrides = { 'char:b': { mode: 'force_off' } };
+    const a = sequence100([1, 2].map(source100), cfg, { key: 'char:a' });
+    assert.equal(a[1].telemetry.genericPre.reason, 'observing');
+    const b = sequence100([source100(1)], cfg, { key: 'char:b', retain: true })[0];
+    assert.equal(b.telemetry.reason, off ? 'room_force_off' : 'no_mutation_needed');
+    const back = sequence100([3, 4, 5].map(source100), cfg,
+      { key: 'char:a', turns: [3, 4, 5], state: a[1].nextChatState, retain: true });
+    assert.deepEqual(back.map(r => r.telemetry.genericPre.reason), ['seed', 'observing', 'confirmed']);
+    assert.deepEqual(back.map(r => r.modified), [false, false, true]);
+    assert.equal(back[0].telemetry.simulations.length, 0);
+    assert.ok(back[1].telemetry.simulations.length > 0);
+  }
+});
+
+await asyncTest('T598: B5 real beforeRequest A to force_off B to A requires three new originals', async () => {
+  for (const off of [false, true]) {
+    const cfg = strip100();
+    if (off) cfg.roomOverrides = { 'char1:b': { mode: 'force_off' } };
+    const h = harness100(cfg);
+    try {
+      await h.bootSettle();
+      for (const [room, idx] of [['a', 1], ['a', 2], ['b', 1], ['a', 3], ['a', 4], ['a', 5]]) {
+        const { messages, ctx } = original100(idx, source100(idx), cfg, 'char1:' + room);
+        h.setChatObj(ctx.chatObj);
+        const out = await h.runBeforeRequest(messages);
+        if (idx < 5) assert.equal(out, messages, room + idx);
+        assert.equal(out.at(-1).content.includes(status100(idx)), idx === 5, room + idx);
+        if (room === 'b') assert.equal(Object.hasOwn(v100Saved(h).chatStates, 'char1:b'), !off);
+      }
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+const cp3Hours = 'The archive remains open every afternoon until the clock strikes six. Today is ';
+const cp3Lore = [{ comment: 'Hours', alwaysActive: true, content: cp3Hours + '{{date}}' }];
+
+function cp3LoreHistory(system, entries = cp3Lore) {
+  const store = core.createSessionStore();
+  for (let n = 1; n <= 3; n++) {
+    const lines = [...b100];
+    lines[2] += ' Turn ' + n;
+    scan100(store, [gemLog100(lines, epoch100 + n * 1000, system(n))],
+      { chatObj: chat100(lines), lorebookEntries: entries });
+  }
+  assert.equal(store.mainHistory.length, 3);
+  assert.ok(store.mainHistory.every(row => row.roomConfidence === 'matched'));
+  return store.mainHistory;
+}
+
+test('T599: B6 repeated turn counters near unchanged date lore do not prove repeated lore changes', () => {
+  for (const gap of [stable100, '']) {
+    const rows = cp3LoreHistory(n => 'Turn ' + n + '\n' + gap + cp3Hours + '2026-12-12\n' + stable100);
+    for (const row of rows.slice(0, 2)) {
+      assert.equal(row.diff.firstDiff.charOffset, 5);
+      assert.ok(row.diff.firstDiff.currCtxText.includes(cp3Hours));
+      if (!gap) assert.equal(row.diff.culpritAction, 'mutated_cbs', 'proximity alone can mislead the broad diff');
+    }
+    const scan = core.scanLorebookPreflight(cp3Lore, rows, room100);
+    assert.equal(scan.bands.confirmed.count, 0);
+    assert.equal(scan.bands.high.count, 1);
+  }
+});
+
+test('T600: B6 a real changing macro inside the first differing span needs two observations', () => {
+  for (const suffix of ['', ' and the library is open.']) {
+    const entries = [{ ...cp3Lore[0], content: cp3Lore[0].content + suffix }];
+    const rows = cp3LoreHistory(n => stable100 + cp3Hours + '2026-12-1' + n + suffix + '\n' + stable100, entries);
+    assert.equal(rows[0].diff.firstDiff.charOffset, stable100.length + cp3Hours.length + 9);
+    assert.equal(core.scanLorebookPreflight(entries, rows.slice(0, 1), room100).bands.confirmed.count, 0);
+    const scan = core.scanLorebookPreflight(entries, rows, room100);
+    assert.equal(scan.bands.confirmed.count, 1);
+    assert.equal(scan.bands.high.count, 0);
+    assert.doesNotMatch(JSON.stringify(scan), /archive|Hours|2026-12/);
+    const after = cp3LoreHistory(n => stable100 + cp3Hours + '2026-12-12' + suffix + '\nTurn ' + n + '\n' + stable100, entries);
+    assert.equal(core.scanLorebookPreflight(entries, after, room100).bands.confirmed.count, 0);
+  }
+});
+
+await asyncTest('T601: B6 live preflight distinguishes a turn counter from a changing lore date in backfill', async () => {
+  for (const dateChanges of [false, true]) {
+    const logs = [3, 2, 1].map(n => gemLog100([...b100.slice(0, 2), b100[2] + n], epoch100 + n * 1000,
+      (dateChanges ? '' : 'Turn ' + n + '\n') + stable100 + cp3Hours + '2026-12-1' + (dateChanges ? n : 2) + '\n' + stable100));
+    const h = createMockRuntimeHarness({ startNow: epoch100 + 10000, chatObj: { ...chat100(), localLore: cp3Lore },
+      fetchLogs: logs, initialArgs: { show_floating: 'off' } });
+    try {
+      await v100Open(h);
+      await v100Button(h, 'ag-v1-scan-lore').dispatch('click');
+      const html = h.mockDocument.body.innerHTML;
+      assert.match(html, dateChanges ? /반복 변동 1건/ : /반복 변동 0건/);
+      assert.match(html, dateChanges ? /위험 0건/ : /위험 1건/);
+      assert.doesNotMatch(html, /The archive remains open/);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+test('T602: B6 one-sided date lore cannot absorb a neighboring field on the same line', () => {
+  const suffix = ' is the date recorded in the archive register.';
+  for (const anchoredLeft of [true, false]) {
+    const entries = anchoredLeft ? cp3Lore : [{ ...cp3Lore[0], content: '{{date}}' + suffix }];
+    for (const dateChanges of [false, true]) {
+      const rows = cp3LoreHistory(n => {
+        const date = '2026-12-1' + (dateChanges ? n : 2);
+        const counter = 'Turn ' + (dateChanges ? 1 : n);
+        return stable100 + (anchoredLeft ? cp3Hours + date + ' | ' + counter : counter + ' · ' + date + suffix) + '\n' + stable100;
+      }, entries);
+      const { confirmed, high } = core.scanLorebookPreflight(entries, rows, room100).bands;
+      assert.equal(confirmed.count, dateChanges ? 1 : 0);
+      assert.equal(high.count, dateChanges ? 0 : 1);
+    }
+  }
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// CP4 · Independent signoff 2. Keep host-wide lane recognition separate from room ownership.
+
+function cp4Attribution(first, last, local = b100[1], other = a100[1]) {
+  const chatObj = chat100([first, local, last]);
+  const log = gemLog100([first, other, last], epoch100, 'Foreign room details');
+  const sig = core.buildChatObjDialogueFingerprint(chatObj);
+  const match = core.matchFetchReqAgainstChatObjSig(core.classifyAndExtractRequest(log.body, log.url), sig);
+  const store = core.createSessionStore();
+  scan100(store, [log], { chatObj });
+  return { store, match, sig, guard: guardFor100(store) };
+}
+
+test('T603: B1 stock user prompts and a different reply cannot confer room ownership or spend', () => {
+  const first = "Let's continue.", last = 'What happens next?';
+  for (const lines of [[first, b100[1], last], [first, b100[1], last, b100[0]]]) {
+    const store = core.createSessionStore();
+    const hint = emit100(lines);
+    const pairing = lines.length === 3 ? { observedModelHintRec: hint, assistReplacerActive: true } : {};
+    scan100(store, [gemLog100(lines, epoch100 + 10)], { chatObj: chat100(lines), ...pairing });
+    const row = store.mainHistory[0];
+    assert.equal(row.roomConfidence, 'matched', 'a unique live emit or two independent assistant replies suffice');
+    assert.equal(guardFor100(store).chatSavedTokens, 20000);
+    if (lines.length === 3) assert.equal(hint.consumedSlotId, row.slotId);
+  }
+  for (const [a, b] of [[first, last], [b100[0], last], [first, b100[2]],
+    ['Go on.', 'Keep going.'], ['Continue please.', '계속해'], ['다음은?', '이어서']]) {
+    const { store, guard } = cp4Attribution(a, b);
+    assert.equal(store.mainHistory.length, 1);
+    assert.equal(guard.totalMeasuredCount, 1);
+    assert.equal(guard.totalSpendUsd, 0.0125);
+    assert.equal(store.mainHistory[0].roomConfidence, 'unresolved', a + ' / ' + b);
+    assert.equal(store.mainHistory[0].chatKey, null);
+    assert.equal(guard.chatMeasuredCount, 0);
+    assert.equal(guard.chatSavedTokens, 0);
+    assert.equal(guard.chatSpendUsd, 0);
+    assert.equal(core.buildObservedEconomics(store.mainHistory, room100).eligible, 0);
+  }
+});
+
+test('T604: B1 English and Korean continuation intent cannot authorize fuzzy or exact room matches', () => {
+  const specific = cp4Attribution("Let's continue our search for the amber brooch.", 'What happens next at the western archive?');
+  assert.equal(specific.guard.chatMeasuredCount, 1, 'the complete turn matters, not its opening words');
+  for (const [first, last] of [
+    ['Let’s continue the story.', 'Tell me what happens next.'],
+    ['Continue to the next scene.', 'Please tell me what happens next!'],
+    ['Let us keep going.', 'What will happen next?'],
+    ['그 다음에는 무슨 일이 일어나나요?', '다음에는 어떤 일이 벌어지나요?'],
+  ]) {
+    const { match, guard } = cp4Attribution(first, last);
+    assert.ok(match.matchedCount >= 2, 'both stock lines still identify the chat lane');
+    assert.equal(match.independentCount, 0, first);
+    assert.equal(guard.chatSpendUsd, 0);
+    assert.equal(guard.totalMeasuredCount, 1);
+  }
+});
+
+test('T605: B1 case, punctuation and spacing variants of a repeated turn are not independent evidence', () => {
+  for (const [first, last] of [
+    ['Follow the silver compass into the archive.', 'FOLLOW  THE SILVER COMPASS INTO THE ARCHIVE!!!'],
+    ['달빛 아래 숨겨진 청동 열쇠를 찾아보자.', '달빛 아래 숨겨진 청동 열쇠를 찾아보자!!!'],
+  ]) {
+    const { sig, match, store, guard } = cp4Attribution(first, last);
+    assert.ok(match.matchedCount >= 2);
+    assert.equal(match.independentCount, 0, first);
+    assert.equal(sig.exactLines.size, 1, 'only the distinct assistant reply is eligible');
+    assert.equal(store.mainHistory[0].roomConfidence, 'unresolved');
+    assert.equal(guard.chatMeasuredCount, 0);
+    assert.equal(guard.totalMeasuredCount, 1);
+  }
+});
+
+await asyncTest('T606: B1 verified-room filter hides the shared continuation backfill in the live dashboard', async () => {
+  const first = "Let's continue.", last = 'What happens next?';
+  const h = createMockRuntimeHarness({ startNow: epoch100 + 60000, initialArgs: { show_floating: 'off' },
+    chatObj: chat100([first, b100[1], last]),
+    fetchLogs: [gemLog100([first, a100[1], last], epoch100, 'Foreign room details')] });
+  try {
+    await v100Open(h, 'logs');
+    const d = h.mockDocument;
+    assert.equal(d.querySelectorAll('.ag-item-head').length, 1);
+    assert.match(d.body.innerHTML, /20,000\/24,000/);
+    await v100Button(h, 'ag-v1-room-filter').dispatch('click');
+    assert.equal(d.querySelectorAll('.ag-item-head').length, 0);
+    assert.match(d.body.innerHTML, /세션 1 · 이 방 0 · 다른 방 0/);
+    assert.doesNotMatch(d.body.innerHTML, /Foreign room details|에어록|20,000\/24,000/);
+  } finally { await h.triggerUnload(); }
+});
+
+const cp4Headings = ['[캐릭터 프로필] 아리아', '[Character Profile] Aria', '[세계관] 검은 도시',
+  '[World Info] The Floating City', '[등장인물] 아리아', '【세계관】 검은 도시'];
+
+test('T607: B4 named card protection reaches XML and ends at the next peer heading', () => {
+  for (const title of cp4Headings) {
+    assert.equal(core.isLikelyStaticCardBlock(title), true, title);
+    for (const next of ['[Current status] Forest', '# Setting']) {
+      const card = title + '\r\n<profile>name=Aria</profile>\r\n';
+      const sample = n => stable100 + '\r\n' + card + next + '\r\n' + status100(n) + '\r\nZ';
+      const xml = core.splitGenericPreSections(sample(1)).filter(s => s.kind === 'xml');
+      assert.deepEqual(xml.map(s => s.protected), [true, false], title);
+      const result = sequence100([1, 2, 3].map(sample), strip100())[2];
+      assert.deepEqual(result.telemetry.appliedModules, ['genericTailStrip']);
+      assert.ok(result.messages[0].content.includes(card + next));
+      assert.ok(result.messages.at(-1).content.includes(status100(3)));
+      assert.doesNotMatch(result.messages.at(-1).content, /Aria/);
+    }
+  }
+});
+
+test('T608: B4 named profiles and journal suffixes remain in place in both original correction modes', () => {
+  for (const title of cp4Headings) {
+    for (const journal of [false, true]) {
+      const cards = [1, 2, 3].map(n => cp3Card(title, n, journal));
+      const last = sequence100(cards, journal ? split100() : strip100())[2];
+      assert.equal(last.telemetry.genericPre.reason, 'protected_card', title);
+      assert.deepEqual(last.telemetry.appliedModules, []);
+      assert.equal(last.messages, last.original);
+      assert.equal(last.messages[0].content, cards[2]);
+    }
+  }
+});
+
+test('T609: B4 both offline previews and wire learning reject relocations under named card headings', () => {
+  for (const journal of [false, true]) {
+    const options = { mode: journal ? 'smart_split' : 'TAIL_STRIPPED', baselineCount: 1 };
+    for (const title of ['[Current status] Forest', ...cp4Headings]) {
+      const card = n => cp3Card(title, n, journal);
+      const allowed = title.startsWith('[Current status]');
+      assert.equal(v100Pair(card(2), card(3), options).available, allowed, title);
+      const store = core.createSessionStore();
+      for (let n = 1; n <= 3; n++) wire100(store, n, card(n));
+      const row = store.mainHistory[0];
+      assert.equal(row.roomConfidence, 'matched');
+      assert.equal(row.genericPre.reason, allowed ? 'confirmed' : 'protected_card');
+      assert.ok(row.simulations.length > 0);
+      assert.equal(row.simulations.some(s => s.available && s.target >= 0 && /^generic/.test(s.module)), allowed);
+    }
+  }
+});
+
+await asyncTest('T610: B4 real beforeRequest never moves a named character profile or journal into the user tail', async () => {
+  for (const title of cp4Headings.slice(0, 2)) {
+    for (const journal of [false, true]) {
+      const cfg = journal ? split100() : strip100();
+      const h = harness100(cfg);
+      try {
+        await h.bootSettle();
+        assert.equal(h.getActiveReplacerCount(), 1);
+        for (const n of [1, 2, 3]) {
+          const { messages, ctx } = original100(n, cp3Card(title, n, journal), cfg);
+          h.setChatObj(ctx.chatObj);
+          const before = JSON.stringify(messages);
+          const out = await h.runBeforeRequest(messages);
+          assert.equal(out, messages, title + ' turn ' + n);
+          assert.equal(JSON.stringify(out), before);
+          assert.doesNotMatch(out.at(-1).content, /name=Aria|Joined the academy|Met the king/);
+        }
+      } finally { await h.triggerUnload(); }
+    }
+  }
+});
+
+test('T611: B6 a date period closes the macro before the following turn counter in both snapshots', () => {
+  const entries = [{ ...cp3Lore[0], content: cp3Lore[0].content + '.' }];
+  const dates = cp3LoreHistory(n => stable100 + cp3Hours + '2026-12-1' + n + '.\n' + stable100, entries);
+  assert.equal(core.scanLorebookPreflight(entries, dates.slice(0, 1), room100).bands.confirmed.count, 0);
+  assert.equal(core.scanLorebookPreflight(entries, dates, room100).bands.confirmed.count, 1);
+  const prefix = stable100 + cp3Hours + '2026-12-12.\nTurn ';
+  const counters = cp3LoreHistory(n => prefix + n + '\n' + stable100, entries);
+  for (const row of counters.slice(0, 2)) {
+    const point = row.diff.firstDiff;
+    assert.equal(point.charOffset, prefix.length);
+    for (const context of [point.currCtxText, point.prevCtxText]) {
+      assert.ok(context.slice(0, point.ctxLocalOffset).includes('2026-12-12.'));
+      assert.ok(context.slice(point.ctxLocalOffset).includes('.'), 'later prose also has a period');
+    }
+  }
+  const { confirmed, high } = core.scanLorebookPreflight(entries, counters, room100).bands;
+  assert.equal(confirmed.count, 0);
+  assert.equal(high.count, 1);
+});
+
+test('T612: B6 later sentences cannot extend a closed date, time or variable across the first difference', () => {
+  for (const [macro, value] of [
+    ['time', n => '10:03:0' + n], ['date', n => '2026.12.1' + n], ['getvar::count', n => '1'.repeat(n)],
+  ]) {
+    const entries = [{ ...cp3Lore[0], content: cp3Hours + '{{' + macro + '}}.' }];
+    for (const changing of [true, false]) {
+      const rows = cp3LoreHistory(n => stable100 + cp3Hours + value(changing ? n : 1) +
+        '. Now on turn ' + n + '.\n' + stable100, entries);
+      const { confirmed, high } = core.scanLorebookPreflight(entries, rows, room100).bands;
+      assert.equal(confirmed.count, changing ? 1 : 0, macro);
+      assert.equal(high.count, changing ? 0 : 1);
+    }
+  }
+});
+
+await asyncTest('T613: B6 live preflight keeps a stable period-terminated date out of repeated-change alarms', async () => {
+  const localLore = [{ ...cp3Lore[0], content: cp3Lore[0].content + '.' }];
+  for (const changing of [true, false]) {
+    const logs = [3, 2, 1].map(n => gemLog100([...b100.slice(0, 2), b100[2] + n], epoch100 + n * 1000,
+      stable100 + cp3Hours + '2026-12-1' + (changing ? n : 2) + '.\nTurn ' + n + '\n' + stable100));
+    const h = createMockRuntimeHarness({ startNow: epoch100 + 10000, chatObj: { ...chat100(), localLore },
+      fetchLogs: logs, initialArgs: { show_floating: 'off' } });
+    try {
+      await v100Open(h);
+      await v100Button(h, 'ag-v1-scan-lore').dispatch('click');
+      const html = h.mockDocument.body.innerHTML;
+      assert.match(html, changing ? /반복 변동 1건/ : /반복 변동 0건/);
+      assert.match(html, changing ? /위험 0건/ : /위험 1건/);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+test('T614: B1 conversational lead-ins and polite Korean requests still express continuation alone', () => {
+  for (const [first, last] of [
+    ['So what happens next?', 'And what happens next?'],
+    ['이야기를 계속 이어가 주세요.', '다음 장면을 이어서 써주세요.'],
+  ]) {
+    const { match, guard } = cp4Attribution(first, last);
+    assert.equal(match.matchedCount, 2);
+    assert.equal(match.independentCount, 0);
+    assert.equal(guard.chatMeasuredCount, 0);
+    assert.equal(guard.totalMeasuredCount, 1);
+  }
+});
+
+test('T615: B4 a card title stays protective when the name follows the closing bracket directly', () => {
+  for (const title of ['[캐릭터 프로필]아리아', '【세계관】검은 도시', '[Character Profile]—Aria']) {
+    const cards = [1, 2, 3].map(n => cp3Card(title, n));
+    assert.equal(core.isLikelyStaticCardBlock(title), true);
+    assert.equal(core.splitGenericPreSections(cards[2]).find(s => s.kind === 'xml').protected, true);
+    const result = sequence100(cards, strip100())[2];
+    assert.equal(result.messages, result.original, title);
+    assert.equal(v100Pair(cards[1], cards[2]).available, false);
+  }
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+
+test('T616: production source stays strictly safe inside RisuAI/PocketRisu iframe srcdoc <script> wrapper (zero <!-- or <script>/</script> literals)', () => {
+  const src = fs.readFileSync(new URL('./anchan-cache-guard.js', import.meta.url), 'utf8');
+  const forbidden = src.match(/<!--|<\/?script/gi) || [];
+  assert.equal(forbidden.length, 0, 'Found raw HTML5 script-state token(s): ' + forbidden.join(', '));
+  let state = 'DATA';
+  const lower = src.toLowerCase();
+  for (let i = 0; i < src.length; i++) {
+    if (state === 'DATA') {
+      if (src.startsWith('<!--', i)) { state = 'ESCAPED'; i += 3; }
+      else if (lower.startsWith('</script', i) && /[\t\n\f />]/.test(src[i + 8] || '')) {
+        assert.fail('Source closed <script> early at offset ' + i);
+      }
+    } else if (state === 'ESCAPED') {
+      if (src.startsWith('-->', i)) { state = 'DATA'; i += 2; }
+      else if (lower.startsWith('<script', i) && /[\t\n\f />]/.test(src[i + 7] || '')) { state = 'DOUBLE_ESCAPED'; i += 6; }
+      else if (lower.startsWith('</script', i) && /[\t\n\f />]/.test(src[i + 8] || '')) {
+        assert.fail('Source closed <script> early in ESCAPED state at offset ' + i);
+      }
+    } else if (state === 'DOUBLE_ESCAPED') {
+      if (src.startsWith('-->', i)) { state = 'DATA'; i += 2; }
+      else if (lower.startsWith('</script', i) && /[\t\n\f />]/.test(src[i + 8] || '')) { state = 'ESCAPED'; i += 7; }
+    }
+  }
+  assert.equal(state, 'DATA', 'HTML5 <script> parser ended in non-DATA state: ' + state);
+  // Confirm runtime behavior of escaped comment markers remains intact (non-vacuous positive + negative controls)
+  const staticSpanSample = '<!-- anchan:static -->secret<!-- /anchan:static -->';
+  const plainControlSample = 'plain unguarded status text';
+  assert.ok(core.extractProtectedStaticSpans(staticSpanSample).length > 0);
+  assert.equal(core.extractProtectedStaticSpans(plainControlSample).length, 0);
+  assert.equal(core.isGenericProtectedText(staticSpanSample), true);
+  assert.equal(core.isGenericProtectedText(plainControlSample), false);
+});
+
+test('T617: renderRetentionAdvice hides Claude 5m/1h pricing table for Gemini, OpenAI and unknown while keeping Anthropic table and T533 data intact', () => {
+  const mkHtml = (history) => {
+    const vm = core.buildFlagshipViewModel({ history, chatKey: room100, assistConfig: config100(), roomVerified: true });
+    return { vm, html: core.renderFlagshipHtml(vm, 'logs') };
+  };
+  const gem = mkHtml([v100Entry({ format: 'gemini', model: 'gemini-2.5-pro' })]);
+  assert.equal(gem.vm.retention.provider, 'gemini');
+  assert.equal(gem.vm.retention.scenarios.length, 4);
+  assert.doesNotMatch(gem.html, /Claude 입력 단가|1\.25×|2\.00×|ag-v1-foot|첫 쓰기 외에는 두 요청의 합계입니다/);
+  assert.match(gem.html, /실제 보존 시간은 서버 상황에 따라 달라지며, 설정을 자동으로 바꾸지 않습니다\./);
+
+  const oai = mkHtml([v100Entry({ format: 'openai_responses', model: 'gpt-5', cacheRetention: '24h' })]);
+  assert.equal(oai.vm.retention.provider, 'openai');
+  assert.doesNotMatch(oai.html, /Claude 입력 단가|1\.25×|2\.00×|ag-v1-foot/);
+  assert.match(oai.html, /24h/);
+
+  const unk = mkHtml([]);
+  assert.equal(unk.vm.retention.provider, 'unknown');
+  assert.doesNotMatch(unk.html, /Claude 입력 단가|1\.25×|2\.00×|ag-v1-foot/);
+
+  const ant = mkHtml([v100Entry({ format: 'anthropic', model: 'claude-sonnet-4-6' })]);
+  assert.equal(ant.vm.retention.provider, 'anthropic');
+  assert.match(ant.html, /Claude 입력 단가/);
+  assert.match(ant.html, /1\.25×/);
+  assert.match(ant.html, /2\.00×/);
+  assert.match(ant.html, /ag-v1-foot/);
+  assert.match(ant.html, /첫 쓰기 외에는 두 요청의 합계입니다/);
+});
+
+function buildM4LongChat(startIdx, endIdx, padLen = 2800) {
+  const pad = 'Stable lore and dialogue memory paragraph. '.repeat(Math.ceil(padLen / 43)).slice(0, padLen);
+  const fullHistory = [];
+  for (let i = 1; i <= endIdx; i++) {
+    fullHistory.push({
+      role: i % 2 === 1 ? 'user' : 'char',
+      chatId: `m4c_${i}`,
+      data: `Turn ${i}: ${pad}`,
+    });
+  }
+  const messages = [{ role: 'system', content: 'System persona prompt.' }];
+  for (let i = startIdx; i <= endIdx; i++) {
+    messages.push({
+      role: i % 2 === 1 ? 'user' : 'assistant',
+      memo: `m4c_${i}`,
+      content: `Turn ${i}: ${pad}`,
+    });
+  }
+  return { messages, chatObj: { id: 'm4room', chaId: 'char1', message: fullHistory } };
+}
+
+test('T618: M4 quantizedWindow pin maintenance without host cut does not self-trigger hostContextCut or M4 OFF recommendation', () => {
+  const cfg = core.normalizeAssistConfig({
+    enabled: true,
+    modelScope: 'gemini',
+    modules: { quantizedWindow: true, lorebookAnchor: true, tailRelocation: true, systemFreeze: false },
+    windowMaxTokens: 8000,
+    windowChunkPct: 25,
+  });
+  const modelCtx = { model: 'gemini-2.5-pro', format: 'gemini', source: 'chat_history', isGemini: true, isKnownNonGemini: false, confidence: 'known_gemini' };
+  const turn1 = buildM4LongChat(1, 14);
+  const res1 = core.applyImplicitCacheAssist(turn1.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfg, chatState: core.createEmptyChatAssistState(),
+    modelCtx, chatObj: turn1.chatObj, nowMs: epoch100,
+  });
+  assert.ok(res1.telemetry.windowTrimmedCount > 0, 'Turn 1 must establish M4 trim pin');
+  assert.equal(res1.telemetry.hostContextCut, false);
+  assert.equal(res1.telemetry.m4AbsorbedHostFrontCut, true);
+
+  const turn2 = buildM4LongChat(1, 15);
+  const res2 = core.applyImplicitCacheAssist(turn2.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfg, chatState: res1.nextChatState,
+    modelCtx, chatObj: turn2.chatObj, nowMs: epoch100 + 5000,
+  });
+  assert.ok(res2.telemetry.windowTrimmedCount > 0, 'Turn 2 must keep M4 pin trimming front chats');
+  assert.equal(res2.telemetry.windowChunkStepFired, false, 'Turn 2 must hold existing pin');
+  assert.equal(res2.telemetry.hostContextCut, false, 'M4 own front trim must never self-trigger hostContextCut');
+  assert.equal(res2.telemetry.m4AbsorbedHostFrontCut, true);
+
+  const emit = core.buildAssistEmitFingerprint(res2.messages, {
+    originalMessages: turn2.messages, ts: epoch100 + 5000, chatKey: 'char1:m4room',
+    appliedModules: res2.telemetry.appliedModules, promptCaps: { hostContextCut: res2.telemetry.hostContextCut },
+  });
+  const entry = v100Entry({
+    chatKey: 'char1:m4room', ts: epoch100 + 5500,
+    segments: res2.messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : m.role, text: m.content })),
+  });
+  assert.equal(core.compareWireFidelity(emit, entry).status, 'consistent');
+  const rec = core.deriveAssistRecommendations({ prompt: { hostContextCut: res2.telemetry.hostContextCut } }, v100TunerEvidence, cfg);
+  assert.equal(rec.changes.some((c) => c.key === 'quantizedWindow'), false);
+});
+
+test('T619: M4 pin absorbing a 2-turn host front shift keeps hostContextCut false, wireFidelity consistent, and avoids M4 OFF false alarm', () => {
+  const cfg = core.normalizeAssistConfig({
+    enabled: true,
+    modelScope: 'gemini',
+    modules: { quantizedWindow: true, lorebookAnchor: true, tailRelocation: true, systemFreeze: false, genericTailStrip: true },
+    windowMaxTokens: 8000,
+    windowChunkPct: 30,
+  });
+  const modelCtx = { model: 'gemini-2.5-pro', format: 'gemini', source: 'chat_history', isGemini: true, isKnownNonGemini: false, confidence: 'known_gemini' };
+  const turn1 = buildM4LongChat(1, 14);
+  const res1 = core.applyImplicitCacheAssist(turn1.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfg, chatState: core.createEmptyChatAssistState(),
+    modelCtx, chatObj: turn1.chatObj, nowMs: epoch100,
+  });
+  assert.ok(res1.telemetry.windowTrimmedCount >= 4, 'Turn 1 must trim at least 4 front turns');
+
+  // Host drops m4c_1 and m4c_2, sending m4c_3..m4c_15 while M4 still holds pin >= m4c_5
+  const turn2 = buildM4LongChat(3, 15);
+  const res2 = core.applyImplicitCacheAssist(turn2.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfg, chatState: res1.nextChatState,
+    modelCtx, chatObj: turn2.chatObj, nowMs: epoch100 + 5000,
+  });
+  assert.ok(res2.telemetry.windowTrimmedCount >= 2, 'M4 must still trim surviving turns ahead of pin');
+  assert.equal(res2.telemetry.windowChunkStepFired, false);
+  assert.equal(res2.telemetry.m4AbsorbedHostFrontCut, true);
+  assert.equal(res2.telemetry.hostContextCut, false);
+
+  const promotedCut = Boolean(
+    res2.telemetry.hostContextCut ||
+    res2.telemetry.windowSkippedLtmCut ||
+    (!res2.telemetry.m4AbsorbedHostFrontCut && res2.telemetry.genericPre?.reason === 'context_cut')
+  );
+  assert.equal(promotedCut, false, 'genericPre context_cut must not promote hostContextCut while M4 absorbs front cut');
+
+  const emit = core.buildAssistEmitFingerprint(res2.messages, {
+    originalMessages: turn2.messages, ts: epoch100 + 5000, chatKey: 'char1:m4room',
+    appliedModules: res2.telemetry.appliedModules, promptCaps: { hostContextCut: promotedCut },
+  });
+  const entry = v100Entry({
+    chatKey: 'char1:m4room', ts: epoch100 + 5400,
+    segments: res2.messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : m.role, text: m.content })),
+  });
+  assert.equal(core.compareWireFidelity(emit, entry).status, 'consistent');
+  const rec = core.deriveAssistRecommendations({ prompt: { hostContextCut: promotedCut } }, v100TunerEvidence, cfg);
+  assert.equal(rec.changes.some((c) => c.key === 'quantizedWindow'), false);
+});
+
+test('T620: negative controls preserve hostContextCut=true and M4 OFF recommendation for hypaplusCut, skippedLtmCut, unabsorbed host cut, and BardWiki', () => {
+  const modelCtx = { model: 'gemini-2.5-pro', format: 'gemini', source: 'chat_history', isGemini: true, isKnownNonGemini: false, confidence: 'known_gemini' };
+
+  // (a) Unabsorbed host front cut (M4 OFF so trimmedCount === 0 while front chats vanished)
+  const cfgNoM4 = core.normalizeAssistConfig({ enabled: true, modelScope: 'gemini', modules: { quantizedWindow: false } });
+  const t1 = buildM4LongChat(1, 8, 600);
+  const r1 = core.applyImplicitCacheAssist(t1.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfgNoM4, chatState: core.createEmptyChatAssistState(),
+    modelCtx, chatObj: t1.chatObj, nowMs: epoch100,
+  });
+  const t2 = buildM4LongChat(4, 9, 600);
+  const r2 = core.applyImplicitCacheAssist(t2.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfgNoM4, chatState: r1.nextChatState,
+    modelCtx, chatObj: t2.chatObj, nowMs: epoch100 + 5000,
+  });
+  assert.equal(r2.telemetry.m4AbsorbedHostFrontCut, false);
+  assert.equal(r2.telemetry.hostContextCut, true);
+
+  // (b) LTM summary cut (skippedLtmCut === true)
+  const cfgM4 = core.normalizeAssistConfig({ enabled: true, modelScope: 'gemini', modules: { quantizedWindow: true }, ltmStrategy: 'tail' });
+  const ltm1 = buildM4LongChat(1, 14, 1600);
+  ltm1.messages.splice(1, 0, { role: 'system', memo: 'supaMemory', content: 'Long term memory summary block v1.' });
+  const lr1 = core.applyImplicitCacheAssist(ltm1.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfgM4, chatState: core.createEmptyChatAssistState(),
+    modelCtx: { ...modelCtx, detectedMaxContext: 200000 }, chatObj: ltm1.chatObj, nowMs: epoch100,
+  });
+  const ltm2 = buildM4LongChat(6, 15, 1600);
+  ltm2.messages.splice(1, 0, { role: 'system', memo: 'supaMemory', content: 'Long term memory summary block v2.' });
+  const lr2 = core.applyImplicitCacheAssist(ltm2.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfgM4, chatState: lr1.nextChatState,
+    modelCtx: { ...modelCtx, detectedMaxContext: 200000 }, chatObj: ltm2.chatObj, nowMs: epoch100 + 5000,
+  });
+  assert.equal(lr2.telemetry.windowSkippedLtmCut, true);
+  assert.equal(lr2.telemetry.m4AbsorbedHostFrontCut, false);
+  assert.equal(lr2.telemetry.hostContextCut, true);
+  const recLtm = core.deriveAssistRecommendations({ prompt: { hostContextCut: lr2.telemetry.hostContextCut } }, v100TunerEvidence, cfgM4);
+  assert.ok(recLtm.changes.some((c) => c.key === 'quantizedWindow' && c.after === false));
+
+  // (c) hypaplusCut > 0
+  const hc = buildM4LongChat(5, 10, 600);
+  hc.chatObj.scriptstate = { $hypaplus_cut: 4 };
+  const hr = core.applyImplicitCacheAssist(hc.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfgM4, chatState: core.createEmptyChatAssistState(),
+    modelCtx, chatObj: hc.chatObj, nowMs: epoch100,
+  });
+  assert.equal(hr.telemetry.m4AbsorbedHostFrontCut, false);
+  assert.equal(hr.telemetry.hostContextCut, true);
+  const recHypa = core.deriveAssistRecommendations({ prompt: { hostContextCut: hr.telemetry.hostContextCut } }, v100TunerEvidence, cfgM4);
+  assert.ok(recHypa.changes.some((c) => c.key === 'quantizedWindow' && c.after === false));
+
+  // (d) BardWiki material still yields M4 OFF recommendation
+  const bw = buildM4LongChat(1, 6, 400);
+  bw.messages[0].content += '\n## Narrative continuity:\n### Current narrative baseline:\nQuiet street.';
+  const bwr = core.applyImplicitCacheAssist(bw.messages, {
+    type: 'model', chatKey: 'char1:m4room', roomVerified: true, assistConfig: cfgM4, chatState: core.createEmptyChatAssistState(),
+    modelCtx, chatObj: bw.chatObj, nowMs: epoch100,
+  });
+  assert.equal(bwr.telemetry.bardWiki, true);
+  const recBw = core.deriveAssistRecommendations({ prompt: { hostContextCut: bwr.telemetry.hostContextCut } }, { ...v100TunerEvidence, bardWiki: bwr.telemetry.bardWiki }, cfgM4);
+  assert.ok(recBw.changes.some((c) => c.key === 'quantizedWindow' && c.after === false));
+});
+
+test('T621: resolveAssistModelContext restores opaque custom slot from slot_cache with TTL, slot isolation and chat_history precedence', () => {
+  const now = epoch100;
+  const store = core.createSessionStore();
+  store.slotModelHints = core.normalizeSlotModelHintsMap({
+    'xcustom:::gem-slot-1': { model: 'gemini-2.5-pro', format: 'gemini', ts: now - 1000, secretLeak: 'sk-should-drop' },
+    'xcustom:::expired-slot': { model: 'gemini-2.5-pro', format: 'gemini', ts: now - core.SLOT_MODEL_HINT_TTL_MS - 5000 },
+  }, now);
+
+  // Positive: empty mainHistory after reload immediately resolves via slot_cache
+  const hit = core.resolveAssistModelContext(store, room100, null, { modelHint: 'xcustom:::gem-slot-1', nowMs: now });
+  assert.equal(hit.source, 'slot_cache');
+  assert.equal(hit.confidence, 'known_gemini');
+  assert.equal(hit.isGemini, true);
+  assert.equal(hit.model, 'gemini-2.5-pro');
+  assert.equal(hit.format, 'gemini');
+  assert.deepEqual(Object.keys(store.slotModelHints['xcustom:::gem-slot-1']).sort(), ['format', 'model', 'ts']);
+
+  // Negative 1: expired TTL is ignored
+  const expired = core.resolveAssistModelContext(store, room100, null, { modelHint: 'xcustom:::expired-slot', nowMs: now });
+  assert.equal(expired.source, 'runtime_cbs');
+  assert.equal(expired.confidence, 'unknown');
+
+  // Negative 2: different opaque slot ID is not cross-matched
+  const other = core.resolveAssistModelContext(store, room100, null, { modelHint: 'xcustom:::other-slot', nowMs: now });
+  assert.equal(other.source, 'runtime_cbs');
+  assert.equal(other.confidence, 'unknown');
+
+  // Negative 3: chat_history immediately overrides slot_cache when slot switched to another model
+  store.mainHistory.unshift({
+    chatKey: room100, isLikelyMain: true, isError: false, laneKind: 'main',
+    model: 'claude-sonnet-4-6', format: 'anthropic', observedModelHint: 'xcustom:::gem-slot-1',
+  });
+  const switched = core.resolveAssistModelContext(store, room100, null, { modelHint: 'xcustom:::gem-slot-1', nowMs: now });
+  assert.equal(switched.source, 'chat_history');
+  assert.equal(switched.isKnownNonGemini, true);
+  assert.equal(switched.model, 'claude-sonnet-4-6');
+});
+
+await asyncTest('T622: opaque custom slot hint persists in device local storage only (zero key/room/text leak) and prevents reload first-turn model_unknown_wait', async () => {
+  const cfg = core.normalizeAssistConfig({ enabled: true, modelScope: 'gemini', modules: { tailRelocation: true, lorebookAnchor: true } });
+  const slotId = 'xcustom:::my-gem-proxy-slot';
+  const chatObj = {
+    id: 'slotroom', chaId: 'char1',
+    message: [
+      { role: 'user', chatId: 'u1', data: 'Secret user message for slot cache privacy check.' },
+      { role: 'char', chatId: 'a1', data: 'Secret assistant reply for slot cache privacy check.' },
+    ],
+  };
+  const liveMessages = [
+    { role: 'system', content: 'System instruction.' },
+    { role: 'user', memo: 'u1', content: 'Secret user message for slot cache privacy check.' },
+    { role: 'assistant', memo: 'a1', content: 'Secret assistant reply for slot cache privacy check.' },
+    { role: 'user', memo: 'u2', content: 'Next turn prompt.' },
+  ];
+  const gemWireLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=AIzaSyTESTSECRETKEY123456',
+    status: 200,
+    date: new Date(epoch100).toISOString(),
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: 'System instruction.' }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Secret user message for slot cache privacy check.' }] },
+        { role: 'model', parts: [{ text: 'Secret assistant reply for slot cache privacy check.' }] },
+        { role: 'user', parts: [{ text: 'Next turn prompt.' }] },
+      ],
+    }),
+    response: JSON.stringify({
+      modelVersion: 'gemini-2.5-pro',
+      usageMetadata: { promptTokenCount: 2500, cachedContentTokenCount: 1500, candidatesTokenCount: 80 },
+    }),
+  };
+
+  // Boot 1: observe slot -> Gemini mapping and persist to local storage only
+  const h1 = createMockRuntimeHarness({
+    startNow: epoch100,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify({ schemaVersion: 2, config: cfg, chatStates: {} }) },
+    cbsVars: { model: slotId },
+    chatObj,
+    fetchLogs: [gemWireLog],
+  });
+  let persistedLocalRaw = '';
+  try {
+    h1.setActiveRoom(0, 0, 'char1', 'slotroom');
+    await h1.bootSettle();
+    await h1.runBeforeRequest(liveMessages);
+    await h1.triggerScanViaOutputHook();
+    persistedLocalRaw = h1.localMap.get(core.STORAGE_KEY_SLOT_MODEL_HINTS) || '';
+    assert.ok(persistedLocalRaw, 'slotModelHints must be persisted to device local storage');
+    const parsed = JSON.parse(persistedLocalRaw);
+    assert.equal(parsed[slotId].model, 'gemini-2.5-pro');
+    assert.equal(parsed[slotId].format, 'gemini');
+    assert.deepEqual(Object.keys(parsed[slotId]).sort(), ['format', 'model', 'ts']);
+    assert.doesNotMatch(persistedLocalRaw, /AIzaSy|generativelanguage|slotroom|char1|Secret user message/);
+    const assistStorageRaw = h1.pluginStorageMap.get('anchan_cache_guard_assist_v1') || '';
+    assert.doesNotMatch(assistStorageRaw, /slotModelHints|xcustom:::/);
+  } finally {
+    await h1.triggerUnload();
+  }
+
+  // Boot 2 (simulated reload with empty fetchLogs/mainHistory): first turn must NOT hit model_unknown_wait
+  const relocMessages = [
+    { role: 'system', content: 'System instruction.' },
+    { role: 'system', memo: 'supaMemory', content: 'Dynamic LTM memory summary updated this turn.' },
+    { role: 'user', memo: 'u1', content: 'Secret user message for slot cache privacy check.' },
+    { role: 'assistant', memo: 'a1', content: 'Secret assistant reply for slot cache privacy check.' },
+    { role: 'user', memo: 'u2', content: 'Next turn prompt.' },
+  ];
+  const h2 = createMockRuntimeHarness({
+    startNow: epoch100 + 60000,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify({ schemaVersion: 2, config: { ...cfg, ltmStrategy: 'tail' }, chatStates: {} }) },
+    initialLocalStorage: { [core.STORAGE_KEY_SLOT_MODEL_HINTS]: persistedLocalRaw },
+    cbsVars: { model: slotId },
+    chatObj,
+    fetchLogs: [],
+  });
+  try {
+    h2.setActiveRoom(0, 0, 'char1', 'slotroom');
+    await h2.bootSettle();
+    const out = await h2.runBeforeRequest(relocMessages);
+    assert.notEqual(out, relocMessages, 'Reload first turn with cached opaque slot must apply assist instead of model_unknown_wait');
+    assert.ok(out.at(-1).content.includes('Dynamic LTM memory summary updated this turn.'));
+  } finally {
+    await h2.triggerUnload();
+  }
+
+  // Corrupted JSON + 16-slot LRU cap verification
+  const many = {};
+  for (let i = 1; i <= 20; i++) {
+    many[`xcustom:::slot-${i}`] = { model: 'gemini-2.5-pro', format: 'gemini', ts: epoch100 + i * 1000 };
+  }
+  const normalized = core.normalizeSlotModelHintsMap(many, epoch100 + 25000);
+  assert.equal(Object.keys(normalized).length, core.MAX_SLOT_MODEL_HINTS);
+  assert.equal(Boolean(normalized['xcustom:::slot-20']), true);
+  assert.equal(Boolean(normalized['xcustom:::slot-1']), false);
+
+  const hCorrupt = createMockRuntimeHarness({
+    startNow: epoch100,
+    initialArgs: { show_floating: 'off' },
+    initialLocalStorage: { [core.STORAGE_KEY_SLOT_MODEL_HINTS]: '{corrupted-json' },
+  });
+  try {
+    await hCorrupt.bootSettle();
+    assert.equal(hCorrupt.getActiveReplacerCount(), 0);
+  } finally {
+    await hCorrupt.triggerUnload();
+  }
+});
+
+test('T623: generic correction UX copy clarifies 3-turn RAM detection without breaking T554 room_reset contract', () => {
+  const cfg = strip100();
+  const vm = core.buildFlagshipViewModel({
+    history: [v100Entry()], chatKey: room100, assistConfig: cfg, roomVerified: true,
+    telemetry: { chatKey: room100, status: 'noop', genericPre: { changes: 1 } },
+  });
+  const html = core.renderFlagshipHtml(vm, 'assist');
+  assert.match(html, /기본 꺼짐 · 3턴 자동 탐지 \(저장 안 함\)/);
+  assert.match(html, /이 방 탐지 기록만 초기화/);
+  assert.match(html, /탐지 중 · 연속 변동 1\/2회/);
+  assert.doesNotMatch(html, /방별 메모리 학습|이 방 데이터 학습만 초기화|학습 중 · 연속 변동|다음 턴부터 재학습/);
+
+  assert.match(core.describeGenericPause(cfg, { genericPre: { reason: 'cooldown' } }, {}, room100), /다음 턴부터 재탐지/);
+  assert.equal(
+    core.describeGenericPause(cfg, { genericPre: { reason: 'room_reset' } }, {}, room100),
+    '원본 유지 · 이 방의 데이터 학습을 초기화했습니다.'
+  );
+  const m3Cfg = core.normalizeAssistConfig({ enabled: true, modules: { genericTailStrip: true, systemFreeze: true, promoteStaticToSystem: false } });
+  const m3Notes = core.deriveAssistRecommendations({}, v100TunerEvidence, m3Cfg).notes.join('\n');
+  assert.match(m3Notes, /다시 탐지합니다\./);
+  assert.doesNotMatch(m3Notes, /다시 학습합니다\./);
+});
+
+await asyncTest('T624: live runtime beforeRequest + dashboard under M4 pin + 2-turn host shift shows zero hostContextCut false alarm and hides Claude pricing for Gemini', async () => {
+  const cfg = core.normalizeAssistConfig({
+    enabled: true,
+    modelScope: 'gemini',
+    modules: { quantizedWindow: true, lorebookAnchor: true, tailRelocation: true, genericTailStrip: true },
+    windowMaxTokens: 8000,
+    windowChunkPct: 30,
+  });
+  const turn1 = buildM4LongChat(1, 14);
+  const turn2 = buildM4LongChat(3, 15);
+  const h = createMockRuntimeHarness({
+    startNow: epoch100,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify({ schemaVersion: 2, config: cfg, chatStates: {} }) },
+    cbsVars: { model: 'gemini-2.5-pro' },
+    chatObj: turn1.chatObj,
+    fetchLogs: [gemLog100()],
+  });
+  try {
+    h.setActiveRoom(0, 0, 'char1', 'm4room');
+    await h.bootSettle();
+    const out1 = await h.runBeforeRequest(turn1.messages);
+    assert.ok(out1.length < turn1.messages.length, 'Turn 1 M4 must trim front chats');
+
+    h.setChatObj(turn2.chatObj);
+    const out2 = await h.runBeforeRequest(turn2.messages);
+    assert.ok(out2.length < turn2.messages.length, 'Turn 2 M4 must hold pin and absorb host shift');
+
+    await v100Open(h, 'logs');
+    const logsHtml = h.mockDocument.body.innerHTML;
+    assert.doesNotMatch(logsHtml, /앞 대화가 잘려 원본과 전송 구조의 비교를 보류합니다/);
+    assert.doesNotMatch(logsHtml, /Claude 입력 단가|1\.25×|2\.00×/);
+
+    await h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist').dispatch('click');
+    await h.flushMicrotasks(120);
+    const assistHtml = h.mockDocument.body.innerHTML;
+    assert.doesNotMatch(assistHtml, /앞 대화가 잘려 비교할 수 없습니다/);
+    assert.doesNotMatch(assistHtml, /앞 대화를 이미 정리하는 환경에서는 청크 윈도우를 끄고/);
+    assert.match(assistHtml, /기본 꺼짐 · 3턴 자동 탐지 \(저장 안 함\)/);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+
+// =========================================================================
+// v1.0.0 CP7 Regression Suite (T625..T628) — appended after frozen T01..T624
+// =========================================================================
+
+test('T625: observeOriginalPreview handles >64KB~200KB long chats, safely skips >1MB, and keeps 64KB GENERIC_ROOM_BYTES parser guard', () => {
+  const longRoom = 'c1:cp7-long-whatif';
+  const overRoom = 'c1:cp7-over-1mb';
+  const cfg = core.normalizeAssistConfig({
+    enabled: true,
+    modelScope: 'all',
+    modules: { tailRelocation: true, genericTailStrip: true },
+  });
+  const modelCtx = { model: 'gemini-2.5-pro', format: 'gemini', confidence: 'gemini' };
+  const makeSys = (hp) => '# World Rules\n' + 'Stable setting line for cache guard test.\n'.repeat(120) +
+    `\n<status>\nLocation: Harbor\nHP: ${hp}\n</status>`;
+  const filler = 'Long RP dialogue paragraph with steady history content. '.repeat(28);
+  const longDialogue = [];
+  for (let i = 0; i < 120; i++) {
+    longDialogue.push({ role: i % 2 === 0 ? 'user' : 'assistant', content: `Turn ${i + 1}: ${filler}` });
+  }
+  const u1 = 'Walk down to the harbor pier.';
+  const u2 = 'Inspect the lantern near the dock.';
+  const msgs1 = [{ role: 'system', content: makeSys(100) }, ...longDialogue, { role: 'user', content: u1 }];
+  const msgs2 = [{ role: 'system', content: makeSys(82) }, ...longDialogue, { role: 'user', content: u1 },
+    { role: 'assistant', content: 'The harbor mist settles around the pier.' }, { role: 'user', content: u2 }];
+  const bytes2 = Buffer.byteLength(JSON.stringify(msgs2), 'utf8');
+  assert.ok(bytes2 > 180000 && bytes2 < 1024 * 1024, `expected ~200KB long chat, got ${bytes2}B`);
+
+  core.resetGenericRoomLearning(longRoom);
+  core.resetGenericRoomLearning(overRoom);
+  try {
+    const r1 = core.applyImplicitCacheAssist(msgs1, {
+      chatKey: longRoom, roomVerified: true, type: 'model', assistConfig: cfg,
+      chatState: core.createEmptyChatAssistState(), nowMs: epoch100, modelCtx,
+      chatObj: { id: 'cp7-long-whatif', message: [{ role: 'user', chatId: 'cp7-u1', data: u1 }] },
+    });
+    assert.deepEqual(r1.telemetry.simulations, []);
+
+    const r2 = core.applyImplicitCacheAssist(msgs2, {
+      chatKey: longRoom, roomVerified: true, type: 'model', assistConfig: cfg,
+      chatState: r1.nextChatState, nowMs: epoch100 + 5000, modelCtx,
+      chatObj: { id: 'cp7-long-whatif', message: [
+        { role: 'user', chatId: 'cp7-u1', data: u1 },
+        { role: 'char', chatId: 'cp7-a1', data: 'The harbor mist settles around the pier.' },
+        { role: 'user', chatId: 'cp7-u2', data: u2 },
+      ] },
+    });
+    assert.ok(Array.isArray(r2.telemetry.simulations) && r2.telemetry.simulations.length > 0, 'long ~200KB room must produce original What-If simulations');
+    assert.ok(r2.telemetry.simulations.some((s) => s.available && s.channel === 'original'), 'at least one original What-If simulation must be available');
+    assert.ok(r2.telemetry.simulations.some((s) => s.available && s.active && s.gainPct > 0), 'changing <status> in ~200KB room must yield positive What-If gain');
+
+    // Negative control: > 1MB UTF-8 room is safely skipped
+    const hugeChunk = 'X'.repeat(1100000);
+    const overMsgs1 = [{ role: 'system', content: sys100 }, { role: 'user', content: hugeChunk }, { role: 'user', content: u1 }];
+    const overMsgs2 = [{ role: 'system', content: sys100 }, { role: 'user', content: hugeChunk }, { role: 'user', content: u1 },
+      { role: 'assistant', content: 'Ack.' }, { role: 'user', content: u2 }];
+    assert.ok(Buffer.byteLength(JSON.stringify(overMsgs2), 'utf8') > 1024 * 1024);
+    const o1 = core.applyImplicitCacheAssist(overMsgs1, {
+      chatKey: overRoom, roomVerified: true, type: 'model', assistConfig: cfg,
+      chatState: core.createEmptyChatAssistState(), nowMs: epoch100, modelCtx,
+      chatObj: { id: 'cp7-over-1mb', message: [{ role: 'user', chatId: 'cp7-ou1', data: u1 }] },
+    });
+    const o2 = core.applyImplicitCacheAssist(overMsgs2, {
+      chatKey: overRoom, roomVerified: true, type: 'model', assistConfig: cfg,
+      chatState: o1.nextChatState, nowMs: epoch100 + 5000, modelCtx,
+      chatObj: { id: 'cp7-over-1mb', message: [
+        { role: 'user', chatId: 'cp7-ou1', data: u1 },
+        { role: 'user', chatId: 'cp7-ou2', data: u2 },
+      ] },
+    });
+    assert.deepEqual(o2.telemetry.simulations, [], '>1MB room must safely skip original preview');
+
+    // GENERIC_ROOM_BYTES 64KB parser guard remains unchanged
+    const exact64k = '한'.repeat(21333) + 'a';
+    assert.equal(Buffer.byteLength(exact64k, 'utf8'), 64000);
+    assert.ok(core.splitGenericPreSections(exact64k).length > 0);
+    assert.equal(core.splitGenericPreSections(exact64k + 'a').length, 0);
+  } finally {
+    core.resetGenericRoomLearning(longRoom);
+    core.resetGenericRoomLearning(overRoom);
+  }
+});
+
+test('T626: renderWhatIf & renderWireSummary distinguish stable two-turn comparisons from missing-turn states', () => {
+  const stableSims = [
+    { available: true, active: false, module: 'tailRelocation', channel: 'original', target: -1, gainPct: 0 },
+    { available: true, active: false, module: 'systemFreeze', channel: 'original', target: -1, gainPct: 0 },
+  ];
+  const vmStable = core.buildFlagshipViewModel({
+    history: [v100Entry()], chatKey: room100, assistConfig: config100(), roomVerified: true,
+    telemetry: { chatKey: room100, status: 'noop', simulations: stableSims },
+  });
+  assert.equal(vmStable.preview.top, null);
+  assert.equal(vmStable.preview.sims.some((s) => s.available), true);
+  const htmlStable = core.renderFlagshipHtml(vmStable, 'logs');
+  assert.match(htmlStable, /추가 개선 구간 없음/);
+  assert.match(htmlStable, /두 턴 비교 결과 현재 프리픽스가 안정적이어서 추가로 개선할 보정 구간이 없습니다\./);
+  assert.doesNotMatch(htmlStable, /비교할 두 턴 필요/);
+  assert.doesNotMatch(htmlStable, /같은 방에서 비교할 수 있는 두 턴이 쌓이고/);
+
+  // Negative control: empty sims keeps missing-two-turns / incomparable copy
+  const vmEmpty = core.buildFlagshipViewModel({
+    history: [v100Entry()], chatKey: room100, assistConfig: config100(), roomVerified: true,
+    telemetry: { chatKey: room100, status: 'noop', simulations: [] },
+  });
+  assert.equal(vmEmpty.preview.top, null);
+  assert.equal(vmEmpty.preview.sims.length, 0);
+  const htmlEmpty = core.renderFlagshipHtml(vmEmpty, 'logs');
+  assert.match(htmlEmpty, /비교할 두 턴 필요/);
+  assert.match(htmlEmpty, /같은 방에서 비교할 수 있는 두 턴이 쌓이고 보정할 구간이 보이면 예상값이 나옵니다\./);
+  assert.match(htmlEmpty, /비교 불가/);
+  assert.doesNotMatch(htmlEmpty, /추가 개선 구간 없음/);
+});
+
+test('T627: compareWireFidelity accepts Gemini non-lead system->user serialization while still catching 1-char edits, tail appends, and non-Gemini mismatches', () => {
+  const msgs = [
+    { role: 'system', content: sys100 },
+    { role: 'user', content: b100[0] },
+    { role: 'assistant', content: b100[1] },
+    { role: 'system', content: 'Scene reminder: keep calm tone.' },
+    { role: 'user', content: b100[2] },
+  ];
+  const emit = core.buildAssistEmitFingerprint(msgs, {
+    ts: epoch100, chatKey: room100, appliedModules: ['tailRelocation'],
+    modelCtx: { model: 'gemini-4-carbon', format: 'gemini' },
+  });
+  assert.ok(emit.layout && emit.geminiLayout, 'both layout and geminiLayout must be stored');
+  assert.notEqual(emit.layout.hash, emit.geminiLayout.hash, 'non-lead system->user must produce distinct geminiLayout hash');
+
+  // 1) Normal Gemini wire: trailing system serialized as user and merged with following user
+  const gemSegments = [
+    { role: 'system', text: sys100 },
+    { role: 'user', text: b100[0] },
+    { role: 'model', text: b100[1] },
+    { role: 'user', text: 'Scene reminder: keep calm tone.\n\n' + b100[2] },
+  ];
+  assert.equal(core.compareWireFidelity(emit, v100Entry({ format: 'gemini', segments: gemSegments })).status, 'consistent');
+
+  // 2) Normal Gemini wire: second leading system (i === 1) serialized as user
+  const msgsLead2 = [
+    { role: 'system', content: sys100 },
+    { role: 'system', content: 'Author note: harbor evening.' },
+    { role: 'user', content: b100[0] },
+    { role: 'assistant', content: b100[1] },
+    { role: 'user', content: b100[2] },
+  ];
+  const emitLead2 = core.buildAssistEmitFingerprint(msgsLead2, {
+    ts: epoch100, chatKey: room100, appliedModules: ['tailRelocation'],
+    modelCtx: { model: 'gemini-4-carbon', format: 'gemini' },
+  });
+  const gemLead2Segments = [
+    { role: 'system', text: sys100 },
+    { role: 'user', text: 'Author note: harbor evening.\n\n' + b100[0] },
+    { role: 'model', text: b100[1] },
+    { role: 'user', text: b100[2] },
+  ];
+  assert.equal(core.compareWireFidelity(emitLead2, v100Entry({ format: 'gemini', segments: gemLead2Segments })).status, 'consistent');
+
+  // 3) Negative control: 1-char edit inside converted system text still triggers changed_after_assist
+  const oneCharEdited = gemSegments.map((s, idx) => idx === 3 ? { ...s, text: s.text.replace('calm', 'warm') } : s);
+  const editedRes = core.compareWireFidelity(emit, v100Entry({ format: 'gemini', segments: oneCharEdited }));
+  assert.equal(editedRes.status, 'changed_after_assist');
+  assert.equal(editedRes.reason, 'downstream');
+
+  // 4) Negative control: extra text appended to prior segment tail still triggers changed_after_assist
+  const tailAppended = gemSegments.map((s, idx) => idx === 2 ? { ...s, text: s.text + '\nExtra downstream note.' } : s);
+  const appendedRes = core.compareWireFidelity(emit, v100Entry({ format: 'gemini', segments: tailAppended }));
+  assert.equal(appendedRes.status, 'changed_after_assist');
+  assert.equal(appendedRes.reason, 'downstream');
+
+  // 5) Negative control: non-Gemini format does not use geminiLayout relaxation
+  const emitOpenAi = core.buildAssistEmitFingerprint(msgs, {
+    ts: epoch100, chatKey: room100, appliedModules: ['tailRelocation'],
+    modelCtx: { model: 'gpt-5', format: 'openai' },
+  });
+  const openAiRes = core.compareWireFidelity(emitOpenAi, v100Entry({
+    format: 'openai', model: 'gpt-5', segments: gemSegments,
+  }));
+  assert.equal(openAiRes.status, 'changed_after_assist');
+
+  // 6) Multimodal emit yields layout === null and geminiLayout === null
+  const multiEmit = core.buildAssistEmitFingerprint(msgs, {
+    originalMessages: [{ role: 'user', content: 'img', multimodals: [{ type: 'image' }] }],
+    ts: epoch100, chatKey: room100,
+  });
+  assert.equal(multiEmit.layout, null);
+  assert.equal(multiEmit.geminiLayout, null);
+});
+
+test('T628: buildFlagshipViewModel suppresses noisy drift warning for harmless stable rooms (>=95% prefix & >=85% hit) while keeping real drift/LTM warnings', () => {
+  const makeRow = (offsetMs, overrides = {}) => v100Entry({
+    ts: epoch100 + offsetMs,
+    wireFidelity: { status: 'changed_after_assist', reason: 'downstream', modules: ['tailRelocation'] },
+    diff: { comparable: true, prefixMatchPct: 96.8, samePrefixChars: 12000 },
+    usage: { found: true, hitPct: 95.4, cachedTokens: 9540, totalPromptTokens: 10000 },
+    ...overrides,
+  });
+
+  // 1) Harmless stable room (3 turns downstream, >=95% prefix, >=95% hit) -> no repeated drift warning, softened latest note
+  const stableHistory = [makeRow(3000), makeRow(2000), makeRow(1000)];
+  const vmStable = core.buildFlagshipViewModel({
+    history: stableHistory, chatKey: room100, assistConfig: config100(), roomVerified: true,
+  });
+  assert.equal(vmStable.tuner.notes.some((n) => n.includes('전송 전 변경이 반복됐습니다')), false);
+  assert.ok(vmStable.notes.some((n) => n.includes('후행 단계에서 소폭 변경이 감지됐으나 앞단 프리픽스와 캐시는 안정적으로 유지되고 있습니다.')));
+  assert.equal(vmStable.notes.some((n) => n.includes('요청 트리거, 본문 변환')), false);
+
+  // 2) Negative control A: reason === 'ltm_like' MUST still trigger drift warning even at 98% prefix & 96% hit
+  const ltmHistory = [
+    makeRow(3000, { wireFidelity: { status: 'changed_after_assist', reason: 'ltm_like', modules: ['tailRelocation'] }, diff: { comparable: true, prefixMatchPct: 98.5 }, usage: { found: true, hitPct: 96.0 } }),
+    makeRow(2000, { wireFidelity: { status: 'changed_after_assist', reason: 'ltm_like', modules: ['tailRelocation'] }, diff: { comparable: true, prefixMatchPct: 98.5 }, usage: { found: true, hitPct: 96.0 } }),
+  ];
+  const vmLtm = core.buildFlagshipViewModel({
+    history: ltmHistory, chatKey: room100, assistConfig: config100(), roomVerified: true,
+  });
+  assert.equal(vmLtm.tuner.notes.some((n) => n.includes('전송 전 변경이 반복됐습니다')), true);
+  assert.equal(vmLtm.notes.some((n) => n.includes('요청 트리거, 본문 변환')), true);
+
+  // 3) Negative control B: prefixMatchPct < 95 MUST still trigger drift warning
+  const lowPrefixHistory = [
+    makeRow(3000, { diff: { comparable: true, prefixMatchPct: 91.2 }, usage: { found: true, hitPct: 96.0 } }),
+    makeRow(2000, { diff: { comparable: true, prefixMatchPct: 90.5 }, usage: { found: true, hitPct: 96.0 } }),
+  ];
+  const vmLowPrefix = core.buildFlagshipViewModel({
+    history: lowPrefixHistory, chatKey: room100, assistConfig: config100(), roomVerified: true,
+  });
+  assert.equal(vmLowPrefix.tuner.notes.some((n) => n.includes('전송 전 변경이 반복됐습니다')), true);
+  assert.equal(vmLowPrefix.notes.some((n) => n.includes('요청 트리거, 본문 변환')), true);
+
+  // 4) Negative control C: measured usage.hitPct < 85 MUST still trigger drift warning
+  const lowHitHistory = [
+    makeRow(3000, { diff: { comparable: true, prefixMatchPct: 97.5 }, usage: { found: true, hitPct: 72.0 } }),
+    makeRow(2000, { diff: { comparable: true, prefixMatchPct: 97.5 }, usage: { found: true, hitPct: 74.0 } }),
+  ];
+  const vmLowHit = core.buildFlagshipViewModel({
+    history: lowHitHistory, chatKey: room100, assistConfig: config100(), roomVerified: true,
+  });
+  assert.equal(vmLowHit.tuner.notes.some((n) => n.includes('전송 전 변경이 반복됐습니다')), true);
+  assert.equal(vmLowHit.notes.some((n) => n.includes('요청 트리거, 본문 변환')), true);
+});
+
+console.log('\nALL ' + passed + ' TESTS PASSED!');

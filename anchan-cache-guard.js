@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 0.9.7
+//@version 1.0.0
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v0.9.5
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v1.0.0
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,10 +44,14 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '0.9.7';
+  const PLUGIN_VERSION = '1.0.0';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
+  const STORAGE_KEY_SLOT_MODEL_HINTS = 'anchan_slot_model_hints_v1';
+  const MAX_SLOT_MODEL_HINTS = 16;
+  const SLOT_MODEL_HINT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const OPAQUE_CUSTOM_SLOT_ID_RE = /^(?:xcustom|custom|plugin|reverse[_-]?proxy|proxy|openrouter):::\S+$/i;
   const LUCHAN_LEASE_KEY_PREFIX = 'luchan_gcm_tab_lease_v1::';
   const LUCHAN_LEASE_TTL_MS = 15000; // Lu-chan 12,000ms lease + 3,000ms grace
   const MAX_ASSIST_CHATS = 12;
@@ -620,8 +624,9 @@
           : Date.now();
     const p = getPricingForModel(entry.model, entry.format, effNow);
     const promptTok = Math.max(0, Number(u.promptTokens) || 0);
-    const cachedTok = Math.min(promptTok, Math.max(0, Number(u.cachedTokens) || 0));
-    const createTok = Math.min(Math.max(0, promptTok - cachedTok), Math.max(0, Number(u.cacheCreationTokens) || 0));
+    const cachedTok = u.cacheEvidence && !hasMeasuredCacheRatio(u) ? 0 : Math.min(promptTok, Math.max(0, Number(u.cachedTokens) || 0));
+    const createTok = u.cacheEvidence?.write === 'invalid' ? 0 :
+      Math.min(Math.max(0, promptTok - cachedTok), Math.max(0, Number(u.cacheCreationTokens) || 0));
     const uncachedTok = Math.max(0, promptTok - cachedTok - createTok);
     const thoughtIncludedInOutput =
       entry.format === 'openai' || (u.providerType === 'openai' && entry.format !== 'gemini');
@@ -631,7 +636,8 @@
 
     // 혼합 TTL의 쓰기 토큰 배분을 모르면 1h 단가로 상한을 추정한다.
     const mixedWrites = entry.hasMixedCacheControlTtl && createTok > 0;
-    const split = mixedWrites && u.cacheCreationByTtl;
+    // 응답에 기록된 실제 배분은 프록시가 요청 핀을 생략한 경우에도 우선한다.
+    const split = createTok > 0 && u.cacheCreationByTtl;
     const hasSplit = split && split['5m'] + split['1h'] === createTok;
     const writeRate = hasSplit
       ? (split['5m'] * p.write + split['1h'] * p.write1h) / createTok
@@ -2225,8 +2231,11 @@
 
     const cacheBreakpointCount = observed.count;
     const cacheControlCount = cacheBreakpointCount + (hasExplicitCache ? 1 : 0);
+    const cacheBoundary = buildCacheBoundarySignature(body, { format, model: modelName, truncated: bodyTruncated });
+    Object.defineProperty(segments, 'cacheBoundary', { value: cacheBoundary });
 
     const baseReq = {
+      cacheBoundary,
       format,
       model: modelName,
       streamRequested,
@@ -2297,6 +2306,40 @@
     return s;
   }
 
+  // § 계측 증거. 전송되지 않은 카운터와 실제 0을 숫자 기본값 적용 전에 구분한다.
+  function emptyCacheEvidence() {
+    return { read: 'missing', write: 'missing', input: 'missing', ratioEligible: false };
+  }
+
+  function readTokenCounter(acc, field, ...values) {
+    const raw = values.find((value) => value !== undefined);
+    if (raw === undefined) return null;
+    const n = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    if (!Number.isSafeInteger(n) || n < 0) {
+      acc.cacheEvidence[field] = 'invalid';
+      return null;
+    }
+    if (acc.cacheEvidence[field] !== 'invalid') acc.cacheEvidence[field] = 'reported';
+    return n;
+  }
+
+  function hasMeasuredCacheRatio(usage) {
+    return Boolean(usage?.found && Number.isFinite(usage.hitPct) && usage.cacheEvidence?.ratioEligible !== false);
+  }
+
+  function finalizeUsage(acc, mode) {
+    const evidence = acc.cacheEvidence;
+    if (evidence.read === 'reported' && evidence.input !== 'missing' && acc.cachedTokens > acc.promptTokens) {
+      evidence.read = 'invalid';
+    }
+    if (evidence.write === 'reported' && evidence.input !== 'missing' &&
+        acc.cacheCreationTokens + acc.cachedTokens > acc.promptTokens) evidence.write = 'invalid';
+    evidence.ratioEligible = evidence.read === 'reported' && evidence.write !== 'invalid' &&
+      (evidence.input === 'reported' || evidence.input === 'derived') && acc.promptTokens > 0;
+    const hitPct = evidence.ratioEligible ? Number((100 * acc.cachedTokens / acc.promptTokens).toFixed(1)) : null;
+    return { mode, ...acc, hitPct };
+  }
+
   function extractUsageFromObject(obj, acc) {
     if (!obj || typeof obj !== 'object') return;
     if (Array.isArray(obj)) {
@@ -2326,17 +2369,15 @@
     // 1) Gemini / Vertex AI: usageMetadata / usage_metadata
     const um = obj.usageMetadata || obj.usage_metadata;
     if (um && typeof um === 'object') {
-      const pt = safeNum(um.promptTokenCount ?? um.prompt_token_count, null);
-      const rawCt = um.cachedContentTokenCount ?? um.cached_content_token_count;
-      const ct = rawCt !== undefined ? safeNum(rawCt, null) : null;
+      const pt = readTokenCounter(acc, 'input', um.promptTokenCount, um.prompt_token_count);
+      const ct = readTokenCounter(acc, 'read', um.cachedContentTokenCount, um.cached_content_token_count);
+      if (ct !== null) acc.cachedTokens = Math.max(acc.cachedTokens, ct);
       const ot = safeNum(um.candidatesTokenCount ?? um.candidates_token_count, null);
       const tt = safeNum(um.thoughtsTokenCount ?? um.thoughts_token_count, null);
       if ((pt != null && pt > 0) || (ct != null && ct > 0) || (ot != null && ot > 0)) {
         acc.found = true;
         acc.providerType = 'gemini';
         if (pt != null && pt > 0) acc.promptTokens = pt;
-        // 후속 SSE 청크에서 cachedContentTokenCount가 생략된 경우 기존 적중치를 0으로 덮어쓰지 않음
-        if (ct != null && ct >= 0) acc.cachedTokens = Math.max(acc.cachedTokens, ct);
         if (ot != null && ot > 0) acc.outputTokens = ot;
         if (tt != null && tt > 0) acc.thoughtTokens = tt;
       }
@@ -2371,7 +2412,7 @@
         u.completion_tokens !== undefined ||
         u.input_tokens_details !== undefined ||
         u.output_tokens_details !== undefined ||
-        u.prompt_cache_hit_tokens !== undefined;
+        u.prompt_cache_hit_tokens !== undefined || u.prompt_cache_miss_tokens !== undefined;
       const hasOpenAiShapeFields =
         hasStrictOpenAiShapeFields ||
         (u.total_tokens !== undefined && !hasExplicitAnthropicCacheFields && acc.providerType !== 'anthropic');
@@ -2382,22 +2423,25 @@
         (hasExplicitAnthropicCacheFields || acc.providerType === 'anthropic' || u.input_tokens !== undefined);
 
       if (hasGeminiInteractionsFields) {
-        const pt = safeNum(u.total_input_tokens, null);
-        const ct = u.total_cached_tokens !== undefined ? safeNum(u.total_cached_tokens, null) : null;
+        const pt = readTokenCounter(acc, 'input', u.total_input_tokens);
+        const ct = readTokenCounter(acc, 'read', u.total_cached_tokens);
+        if (ct !== null) acc.cachedTokens = Math.max(acc.cachedTokens, ct);
         const ot = safeNum(u.total_output_tokens, null);
         const tt = safeNum(u.total_thought_tokens, null);
         if ((pt != null && pt > 0) || (ct != null && ct > 0) || (ot != null && ot > 0)) {
           acc.found = true;
           acc.providerType = 'gemini';
           if (pt != null && pt > 0) acc.promptTokens = pt;
-          if (ct != null && ct >= 0) acc.cachedTokens = Math.max(acc.cachedTokens, ct);
           if (ot != null && ot > 0) acc.outputTokens = ot;
           if (tt != null && tt > 0) acc.thoughtTokens = tt;
         }
       } else if (hasAnthropicFields) {
-        const inp = safeNum(u.input_tokens, null);
-        const cRead = safeNum(u.cache_read_input_tokens, null);
-        const cCreate = safeNum(u.cache_creation_input_tokens, null);
+        const inp = readTokenCounter(acc, 'input', u.input_tokens);
+        const cRead = readTokenCounter(acc, 'read', u.cache_read_input_tokens);
+        const cCreate = readTokenCounter(acc, 'write', u.cache_creation_input_tokens);
+        // Anthropic의 input_tokens는 비캐시 부분이다. 누락된 입력에서 읽기만으로 100%를 만들지 않는다.
+        if (acc.cacheEvidence.input === 'reported') acc.cacheEvidence.input = 'derived';
+        if (acc.cacheEvidence.write === 'invalid') acc.cacheEvidence.input = 'invalid';
         const out = safeNum(u.output_tokens, null);
         if ((inp != null && inp > 0) || (cRead != null && cRead > 0) || (cCreate != null && cCreate > 0) || (out != null && out > 0)) {
           acc.found = true;
@@ -2420,26 +2464,24 @@
         }
       } else {
         // OpenAI / Responses / OpenRouter / DeepSeek
-        const rawPt = u.prompt_tokens ?? u.input_tokens;
-        const dsHit = safeNum(u.prompt_cache_hit_tokens, null);
-        const dsMiss = safeNum(u.prompt_cache_miss_tokens, null);
-        let pt = safeNum(rawPt, null);
-        if ((pt == null || pt === 0) && (dsHit != null || dsMiss != null)) {
-          pt = (dsHit || 0) + (dsMiss || 0);
+        let pt = readTokenCounter(acc, 'input', u.prompt_tokens, u.input_tokens);
+        const cached = readTokenCounter(acc, 'read', u.prompt_tokens_details?.cached_tokens,
+          u.input_tokens_details?.cached_tokens, u.prompt_cache_hit_tokens, u.cached_tokens, u.cache_read_input_tokens);
+        const cCreate = readTokenCounter(acc, 'write', u.cache_creation_input_tokens,
+          u.prompt_tokens_details?.cache_write_tokens, u.input_tokens_details?.cache_write_tokens);
+        if (cached !== null) acc.cachedTokens = Math.max(acc.cachedTokens, cached);
+        if (cCreate !== null) acc.cacheCreationTokens = Math.max(acc.cacheCreationTokens, cCreate);
+        if (u.prompt_cache_miss_tokens !== undefined && cached !== null) {
+          const miss = readTokenCounter(acc, 'input', u.prompt_cache_miss_tokens);
+          const reportedPrompt = pt ?? (acc.promptTokens || null);
+          if (miss !== null && reportedPrompt === null && acc.cacheEvidence.input !== 'invalid') {
+            pt = cached + miss;
+            acc.cacheEvidence.input = 'derived';
+          } else if (miss === null || reportedPrompt !== cached + miss) {
+            acc.cacheEvidence.input = 'invalid';
+          }
         }
         const ot = safeNum(u.completion_tokens ?? u.output_tokens, null);
-        const rawCached =
-          u.prompt_tokens_details?.cached_tokens ??
-          u.input_tokens_details?.cached_tokens ??
-          u.prompt_cache_hit_tokens ??
-          u.cached_tokens ??
-          u.cache_read_input_tokens;
-        const cached = rawCached !== undefined ? safeNum(rawCached, null) : null;
-        const rawCreate =
-          u.cache_creation_input_tokens ??
-          u.prompt_tokens_details?.cache_write_tokens ??
-          u.input_tokens_details?.cache_write_tokens;
-        const cCreate = rawCreate !== undefined ? safeNum(rawCreate, null) : null;
         const thought = safeNum(
           u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens,
           null
@@ -2449,8 +2491,6 @@
           acc.found = true;
           acc.providerType = 'openai';
           if (pt != null && pt > 0) acc.promptTokens = pt;
-          if (cached != null && cached >= 0) acc.cachedTokens = Math.max(acc.cachedTokens, cached);
-          if (cCreate != null && cCreate >= 0) acc.cacheCreationTokens = Math.max(acc.cacheCreationTokens, cCreate);
           if (ot != null && ot > 0) acc.outputTokens = ot;
           if (thought != null && thought > 0) acc.thoughtTokens = thought;
         }
@@ -2458,13 +2498,52 @@
     }
   }
 
+  // SSE 본문은 저장하지 않는다. 응답이 바뀐 슬롯만 다시 파싱한다.
+  function usageRevisionKey(response) {
+    const text = normalizeLogBodyString(response);
+    return text.length + ':' + fnv1aHex(text);
+  }
+
+  function hasCacheUpdate(usage) {
+    const e = usage?.cacheEvidence;
+    return Boolean(e && (e.read !== 'missing' || e.write !== 'missing'));
+  }
+
+  function mergeUsageRevision(previous, current) {
+    const merged = { ...current, found: previous.found || current.found,
+      cacheEvidence: { ...current.cacheEvidence } };
+    if (merged.providerType === 'unknown') merged.providerType = previous.providerType;
+    if (!merged.responseModel) merged.responseModel = previous.responseModel;
+    for (const [field, key] of [['read', 'cachedTokens'], ['write', 'cacheCreationTokens'], ['input', 'promptTokens']]) {
+      if (merged.cacheEvidence[field] === 'missing') {
+        merged.cacheEvidence[field] = previous.cacheEvidence[field];
+        merged[key] = previous[key];
+      }
+    }
+    if (merged.providerType === 'anthropic' || previous.providerType === 'anthropic') {
+      merged.providerType = 'anthropic';
+      merged.baseInputTokens = Math.max(previous.baseInputTokens, current.baseInputTokens);
+      merged.promptTokens = merged.baseInputTokens + merged.cachedTokens + merged.cacheCreationTokens;
+    }
+    if (!merged.cacheCreationByTtl && merged.cacheCreationTokens === previous.cacheCreationTokens) {
+      merged.cacheCreationByTtl = previous.cacheCreationByTtl;
+    }
+    merged.reportedCostUsd ??= previous.reportedCostUsd;
+    merged.outputTokens = Math.max(previous.outputTokens, current.outputTokens);
+    merged.thoughtTokens = Math.max(previous.thoughtTokens, current.thoughtTokens);
+    return finalizeUsage(merged, current.found ? current.mode : previous.mode);
+  }
+
   function parseResponseUsage(rawResponse) {
-    if (rawResponse == null) return { mode: 'empty', found: false };
+    const cacheEvidence = emptyCacheEvidence();
+    const pending = (mode, extra) => ({ mode, found: false, cacheEvidence, hitPct: null, ...extra });
+    if (rawResponse == null) return pending('empty');
     const text = typeof rawResponse === 'string' ? rawResponse.trim() : JSON.stringify(rawResponse);
-    if (!text) return { mode: 'empty', found: false };
-    if (isOpaqueStreamMarker(text)) return { mode: 'stream_opaque', found: false };
+    if (!text) return pending('empty');
+    if (isOpaqueStreamMarker(text)) return pending('stream_opaque');
 
     const acc = {
+      cacheEvidence,
       found: false,
       providerType: 'unknown',
       promptTokens: 0,
@@ -2485,12 +2564,11 @@
     }
     if (direct) {
       extractUsageFromObject(direct, acc);
-      if (acc.found) {
-        const hitPct = acc.promptTokens > 0 ? Math.min(100, (acc.cachedTokens / acc.promptTokens) * 100) : null;
-        return { mode: 'measured_json', ...acc, hitPct: hitPct != null ? Number(hitPct.toFixed(1)) : null };
-      }
-      if (acc.errorMessage) return { mode: 'api_error', found: false, responseModel: acc.responseModel, errorMessage: acc.errorMessage };
-      return { mode: 'json_no_usage', found: false, responseModel: acc.responseModel };
+      if (acc.found) return finalizeUsage(acc, 'measured_json');
+      if (acc.errorMessage) return pending('api_error', { responseModel: acc.responseModel, errorMessage: acc.errorMessage });
+      // 일부 프록시는 마지막 조각에 명시적 0만 남긴다. 같은 슬롯의 입력과만 합산한다.
+      if (hasCacheUpdate(acc)) return finalizeUsage(acc, 'json_no_usage');
+      return pending('json_no_usage', { responseModel: acc.responseModel });
     }
 
     if (text.includes('data:')) {
@@ -2503,15 +2581,13 @@
         const obj = safeJsonParse(payload);
         if (obj) extractUsageFromObject(obj, acc);
       }
-      if (acc.found) {
-        const hitPct = acc.promptTokens > 0 ? Math.min(100, (acc.cachedTokens / acc.promptTokens) * 100) : null;
-        return { mode: 'measured_sse', ...acc, hitPct: hitPct != null ? Number(hitPct.toFixed(1)) : null };
-      }
-      if (acc.errorMessage) return { mode: 'api_error', found: false, responseModel: acc.responseModel, errorMessage: acc.errorMessage };
-      return { mode: 'sse_no_usage', found: false, responseModel: acc.responseModel };
+      if (acc.found) return finalizeUsage(acc, 'measured_sse');
+      if (acc.errorMessage) return pending('api_error', { responseModel: acc.responseModel, errorMessage: acc.errorMessage });
+      if (hasCacheUpdate(acc)) return finalizeUsage(acc, 'sse_no_usage');
+      return pending('sse_no_usage', { responseModel: acc.responseModel });
     }
 
-    return { mode: 'unparsed', found: false };
+    return pending('unparsed');
   }
 
   // =========================================================================
@@ -3646,7 +3722,128 @@
     return { name: null, action: null };
   }
 
+  // § A3. 평문 병합 전에 캐시 위치와 도구를 별도로 지문화한다.
+  // 원문·도구 이름·스키마를 진단 데이터에 복사하지 않는다.
+  function buildCacheBoundarySignature(request, options = {}) {
+    if (request?.cacheBoundary && request?.segments && !options.format) return request.cacheBoundary;
+    const raw = typeof request === 'string' ? safeJsonParse(request) : request;
+    const body = unwrapPotentialProxyBody(raw) || raw || {};
+    const format = options.format || body.format || (body.contents ? 'gemini' :
+      body.input !== undefined ? 'openai_responses' : body.system !== undefined || /claude/i.test(body.model) ? 'anthropic' : 'openai');
+    const model = fullHashWithLen(String(options.model || body.model || 'unknown').toLowerCase());
+    const retentionRaw = body.prompt_cache_retention ?? body.promptCacheRetention;
+    const retention = normalizeCacheRetention(retentionRaw);
+    let unknown = Boolean(options.truncated || body.bodyTruncated || body.truncatedRawOnly ||
+      (retentionRaw != null && !retention) || (!body.contents && !body.messages && body.input == null && !body.system));
+    const pins = [];
+    const layout = [];
+    // 지문은 실제 핀이 있는 구간만 계산한다. 핀이 없는 대형 요청을 매번 재직렬화하지 않는다.
+    const throughPin = [];
+    const pinEnds = [];
+    let textChars = 0;
+    let pinnedBlocks = 0;
+    const mark = (block, path) => {
+      const cc = block?.cache_control ?? block?.cacheControl;
+      if (cc == null) return;
+      const ttl = String(cc.ttl ?? '5m').toLowerCase();
+      if (typeof cc !== 'object' || (cc.type && cc.type !== 'ephemeral') ||
+          !['5m', '300s', '1h', '3600s'].includes(ttl)) unknown = true;
+      if (path !== 'auto') {
+        pinnedBlocks = throughPin.length;
+        pinEnds.push(textChars);
+      }
+      pins.push([path, normalizeCacheControlTtl(ttl), fullHashWithLen(String(cc.type || 'ephemeral'))]);
+    };
+    const visit = (val, path, depth = 0) => {
+      if (depth > 16) { unknown = true; return; }
+      const blocks = Array.isArray(val) ? val : [val];
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
+        const pos = path + '.' + i;
+        layout.push(pos + ':' + (block?.type || (typeof block === 'string' || block?.text != null ? 'text' : 'other')));
+        const text = typeof block === 'string' ? block : block?.text ?? block?.content;
+        if (typeof text === 'string') textChars += text.length;
+        throughPin.push(block ?? null);
+        mark(block, pos);
+        if (Array.isArray(block?.content)) visit(block.content, pos, depth + 1);
+      }
+    };
+    mark(body, 'auto');
+    const tools = Array.isArray(body.tools) ? body.tools.map((tool, i) => {
+      throughPin.push(tool ?? null);
+      mark(tool, 'tool.' + i);
+      if (!tool || typeof tool !== 'object') return tool;
+      const { cache_control, cacheControl, ...definition } = tool;
+      return definition;
+    }) : [];
+    const sys = body.system ?? body.systemInstruction ?? body.system_instruction ?? body.instructions;
+    if (sys != null) visit(sys.parts ?? sys, 'system');
+    const msgs = body.messages ?? body.contents ?? body.input;
+    const rows = Array.isArray(msgs) ? msgs : msgs == null ? [] : [msgs];
+    for (let i = 0; i < rows.length; i++) {
+      const msg = rows[i];
+      const path = 'msg.' + i + '.' + String(msg?.role || 'user');
+      visit(msg?.content ?? msg?.parts ?? msg?.text ?? '', path);
+      mark(msg, path);
+    }
+    const hash = (value) => fullHashWithLen(JSON.stringify(value));
+    return {
+      format, model, unknown, retention, count: pins.length, automatic: pins.some(([path]) => path === 'auto'),
+      positions: hash(pins.map(([path]) => path)), ttls: hash(pins.map(([, ttl, type]) => [ttl, type])),
+      pinEnds: pinEnds.length ? hash(pinEnds) : null,
+      pinnedPrefix: pinnedBlocks ? hash(throughPin.slice(0, pinnedBlocks)) : null,
+      layout: hash(layout), blocks: layout.length,
+      tools: hash([tools, body.tool_choice ?? body.toolChoice, body.toolConfig ?? body.tool_config]),
+    };
+  }
+
+  const BOUNDARY_CAUSES = {
+    cache_boundary_moved: '캐시 핀 위치가 바뀌었습니다.',
+    cache_ttl_changed: '캐시 유지 설정이 바뀌었습니다.',
+    tools_changed: '도구 정의 또는 호출 설정이 바뀌었습니다.',
+    cache_boundary_removed: '기존 캐시 핀이 사라졌습니다.',
+    cache_boundary_unknown: '캐시 경계를 확인할 수 없습니다.',
+  };
+
+  function compareCacheBoundarySignatures(previous, current) {
+    if (!previous || !current) return null;
+    if (previous.unknown || current.unknown) return 'cache_boundary_unknown';
+    if (previous.tools !== current.tools) return 'tools_changed';
+    if (previous.count > current.count) return 'cache_boundary_removed';
+    if (previous.positions !== current.positions || previous.automatic !== current.automatic) return 'cache_boundary_moved';
+    if (previous.ttls !== current.ttls || previous.retention !== current.retention) return 'cache_ttl_changed';
+    if ((previous.count || current.count) && (previous.format !== current.format || previous.model !== current.model)) {
+      return 'cache_boundary_unknown';
+    }
+    return null;
+  }
+
   function computePrefixDiff(prevSegs, currSegs, opts) {
+    const diff = computeTextPrefixDiff(prevSegs, currSegs, opts);
+    if (!diff.comparable) return diff;
+    const prev = opts?.prevBoundary || prevSegs?.cacheBoundary;
+    const curr = opts?.currBoundary || currSegs?.cacheBoundary;
+    let code = compareCacheBoundarySignatures(prev, curr);
+    // 블록 인덱스는 그대로여도 핀 양쪽으로 문장을 옮기면 보호 범위가 달라진다.
+    // 앞쪽 평문 자체가 바뀐 경우에는 기존 본문 변경 진단이 우선한다.
+    if (!code && prev?.pinEnds && curr?.pinEnds && prev.pinEnds !== curr.pinEnds &&
+        (diff.afterBreakpoint || diff.samePrefixChars === diff.prevTotalChars)) {
+      code = 'cache_boundary_moved';
+    }
+    // 분할/병합으로 평문은 같은데 보호 구간의 블록 구성이 다르면 안전 판정을 보류한다.
+    if (!code && prev && curr && curr.count && prev.layout !== curr.layout &&
+        diff.prevTotalChars === diff.currTotalChars && diff.samePrefixChars === diff.prevTotalChars) {
+      code = 'cache_boundary_unknown';
+    }
+    if (!code) return diff;
+    // 인수 두 개로 호출하는 평문 비교기는 기존 누적/수정 분류를 유지하되 경계 사건도 제공한다.
+    if (!opts && !diff.afterBreakpoint) return { ...diff, boundaryEvent: code };
+    return { ...diff, causeCode: code, causeLabel: BOUNDARY_CAUSES[code], afterBreakpoint: false,
+      boundaryEvent: code, textCauseCode: diff.causeCode,
+      segmentMap: buildSegmentMapSummary(currSegs, diff.firstDiff?.segIndex ?? -1, opts?.laneKind === 'plugin') };
+  }
+
+  function computeTextPrefixDiff(prevSegs, currSegs, opts) {
     const format = opts?.format || 'unknown';
     const lastBpIdx = typeof opts?.lastBpIdx === 'number' ? opts.lastBpIdx : -1;
     const laneKind = opts?.laneKind || 'main';
@@ -3689,8 +3886,9 @@
         continue;
       }
       diffSegIdx = i;
-      if (a.role !== b.role && a.text === b.text) {
-        roleChangedOnly = true;
+      if (a.role !== b.role) {
+        // 역할 토큰이 본문보다 먼저 달라진다. 같은 문장으로 시작해도 이 구간은 0자다.
+        roleChangedOnly = a.text === b.text;
         diffCharOffset = 0;
         break;
       }
@@ -4020,15 +4218,67 @@
     };
   }
 
+  function isGemini4BudgetModel(entry) {
+    return ['gemini', 'gemini_interactions', 'openai', 'openai_responses'].includes(entry?.format) &&
+      /(?:^|[/:_\- ])gemini[-_. ]?4(?=$|[-_. /])/i.test(String(entry.model || ''));
+  }
+
+  function classifyTailBudget(tokens, entry) {
+    const value = Number.isFinite(tokens) && tokens >= 0 ? Math.round(tokens) : null;
+    const supported = isGemini4BudgetModel(entry);
+    const band = !supported ? 'not_applicable' : value == null ? 'unknown' :
+      value <= GEMINI4_TAIL_SAFE_BUDGET_TOKENS ? 'safe' : value < GEMINI4_DEADZONE_TOKENS ? 'reduced' : 'risk';
+    return { tokens: value, band, supported,
+      safeThrough: GEMINI4_TAIL_SAFE_BUDGET_TOKENS, riskFrom: GEMINI4_DEADZONE_TOKENS };
+  }
+
+  function buildPromptXRay(entry, telemetry, preview) {
+    const diff = entry?.diff;
+    const map = Array.isArray(diff?.segmentMap) ? diff.segmentMap : [];
+    const categories = new Map();
+    let totalChars = 0;
+    let totalTokens = 0;
+    let observedTail = 0;
+    for (const segment of map) {
+      const chars = segment.chars || 0;
+      const tokens = segment.estTokens || 0;
+      totalChars += chars;
+      totalTokens += tokens;
+      observedTail += segment.dynamicTailEstTokens || 0;
+      const name = segment.hasDynamicTail ? '꼬리 포함 메시지' : segment.role === 'system' ? '시스템' :
+        ['user', 'assistant', 'model'].includes(segment.role) ? '대화' : segment.role === 'tools' ? '도구' : '기타';
+      const row = categories.get(name) || { name, chars: 0, tokens: 0 };
+      row.chars += chars;
+      row.tokens += tokens;
+      categories.set(name, row);
+    }
+    const parts = Array.isArray(telemetry?.tailParts) ? telemetry.tailParts : [];
+    const formatted = Number.isFinite(telemetry?.formattedTailTokens) ? telemetry.formattedTailTokens : null;
+    const overhead = formatted == null ? null : Math.max(0, formatted - parts.reduce((sum, p) => sum + p.tokens, 0));
+    const current = formatted == null ? observedTail || null : telemetry.trailingPostEstTokens ?? formatted;
+    const previous = diff?.comparable ? diff.prevTailEstTokens : null;
+    const projected = preview?.available ? preview.after.prevTailEstTokens : null;
+    const model = entry || telemetry;
+    return {
+      totalChars, totalTokens, sources: [...categories.values()], segments: map.length,
+      firstDiff: diff?.firstDiff ? { index: diff.firstDiff.segIndex, offset: diff.firstDiff.charOffset } : null,
+      commonChars: diff?.comparable ? diff.samePrefixChars : null,
+      commonTokens: diff?.comparable ? diff.samePrefixEstTokens : null,
+      charShare: diff?.comparable ? diff.prefixMatchPct : null,
+      tokenShare: diff?.comparable ? diff.samePrefixTokenPct : null,
+      previousChars: diff?.comparable ? diff.prevTotalChars : null,
+      previousTokens: diff?.comparable ? diff.prevTotalEstTokens : null,
+      tailParts: parts, overhead, formatted, post: telemetry?.fixedPostTokens ?? null,
+      observedTail: observedTail || null,
+      previous: classifyTailBudget(previous, model),
+      current: classifyTailBudget(current, telemetry?.model ? telemetry : model),
+      projected: classifyTailBudget(projected, model),
+    };
+  }
+
   function computeGemini4DeadzoneDiag(entry, prevPromptTokens) {
     if (!entry || entry.isError || entry.laneKind !== 'main' || entry.isReroll) return null;
-    const isGemini4Fmt =
-      entry.format === 'gemini' ||
-      entry.format === 'gemini_interactions' ||
-      entry.format === 'openai' ||
-      entry.format === 'openai_responses';
-    const isGemini4Model = /(?:^|[/:_\- ])gemini[-_. ]?4(?=$|[-_. /])/i.test(String(entry.model || ''));
-    if (!isGemini4Fmt || !isGemini4Model) return null;
+    if (!isGemini4BudgetModel(entry)) return null;
 
     const d = entry.diff;
     if (!d || !d.comparable || !d.firstDiff) return null;
@@ -4050,6 +4300,7 @@
     const expectedCheckpoint2Tokens = prevPrompt != null ? prevPrompt - GEMINI4_DEADZONE_TOKENS : null;
 
     const u = entry.usage;
+    if (u?.found && !hasMeasuredCacheRatio(u)) return null;
     if (u && u.found && !entry.usageSuspicious) {
       const promptTokens = Math.max(0, Number(u.promptTokens) || 0);
       const cachedTokens = Math.max(0, Number(u.cachedTokens) || 0);
@@ -4140,7 +4391,8 @@
           : latestMain.cacheControlCount || 0;
     const validUsage = latestMain.usage?.found && !latestMain.usageSuspicious ? latestMain.usage : null;
     const hasMeasuredCacheActivity = Boolean(
-      validUsage && ((validUsage.cachedTokens || 0) > 0 || (validUsage.cacheCreationTokens || 0) > 0)
+      validUsage && ((validUsage.cacheEvidence?.read !== 'invalid' && validUsage.cachedTokens > 0) ||
+        (validUsage.cacheEvidence?.write !== 'invalid' && validUsage.cacheCreationTokens > 0))
     );
     const effTokens =
       validUsage && validUsage.promptTokens > 0
@@ -4185,9 +4437,11 @@
 
     const effNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
     const elapsed = Math.max(0, effNow - latestMain.ts);
-    const timestampUncertain = latestMain.hasRealLogTs === false;
-    const timeHint = timestampUncertain ? ' (요청 시각 미상 · 로그 감지 시간 기준 추정)' : '';
-    if (timestampUncertain && kind === 'strict') kind = 'estimated';
+    const observed = latestMain.timeSource === 'live_observed';
+    const timestampUncertain = latestMain.timeSource === 'uncertain' || (!observed && latestMain.hasRealLogTs === false);
+    const timeHint = observed ? ' (관측 시각 기준 · 실제 만료 시각과 차이 가능)' :
+      timestampUncertain ? ' (요청 시각 미상 · 로그 감지 시간 기준 추정)' : '';
+    if ((timestampUncertain || observed) && kind === 'strict') kind = 'estimated';
     if (isImplicitElapsed) {
       return {
         ttlMs: null,
@@ -4198,7 +4452,8 @@
         kind: 'elapsed',
         countdown: '',
         timestampUncertain,
-        label: `경과 ${formatElapsedCompact(elapsed)}${timestampUncertain ? ' (시간 추정)' : ''}`,
+        timeSource: latestMain.timeSource || (timestampUncertain ? 'uncertain' : 'host'),
+        label: `경과 ${formatElapsedCompact(elapsed)}${observed ? timeHint : timestampUncertain ? ' (시간 추정)' : ''}`,
         chipText: formatElapsedChipText(elapsed),
         tooltip: '마지막 메인 요청 이후 경과 시간 (암시적 캐시는 서버 부하·라우팅에 따라 유지 시간이 변동됩니다)' + timeHint,
         effTokens,
@@ -4212,7 +4467,7 @@
         : typeof alarmLeadSec === 'number' && Number.isFinite(alarmLeadSec)
           ? Math.max(0, alarmLeadSec)
           : 45;
-    const leadMs = leadSec * 1000;
+    const leadMs = leadSec > 0 ? leadSec * 1000 + (observed ? latestMain.observationLeadMs || 0 : 0) : 0;
     const expiringSoon = !timestampUncertain && leadMs > 0 && remainingMs > 0 && remainingMs <= leadMs;
     const countdown = formatCountdown(remainingMs);
     const chipText = formatTtlChipText(remainingMs, kind);
@@ -4240,8 +4495,10 @@
       kind,
       countdown,
       timestampUncertain,
+      alarmLeadMs: leadMs,
       mixedTtl,
-      label: timestampUncertain ? label + ' (시간 추정)' : label,
+      timeSource: latestMain.timeSource || (timestampUncertain ? 'uncertain' : 'host'),
+      label: observed ? label + timeHint : timestampUncertain ? label + ' (시간 추정)' : label,
       chipText,
       tooltip: tooltip + timeHint,
       effTokens,
@@ -4252,6 +4509,13 @@
     const remMs = Math.max(0, Number(ttlInfo?.remainingMs) || 0);
     const remSec = Math.max(5, Math.ceil(remMs / 5000) * 5);
     const tokStr = formatNumber(effTokens);
+    if (ttlInfo?.timeSource === 'live_observed') {
+      return {
+        remSec,
+        shortTitle: `${ttlInfo.kind === 'manual' ? '수동 참고 시간 종료' : '캐시 만료 임박'} (약 ${remSec}초 전 추정)`,
+        bubbleText: `관측 시각 기준 · 실제 만료 시각과 차이 가능 (~${tokStr} tok)`,
+      };
+    }
     if (ttlInfo?.kind === 'manual') {
       return {
         remSec,
@@ -4321,13 +4585,17 @@
     // 2. Main-only chat-scoped turn gate
     const allEligible = (history || []).filter((h) => h && h.isLikelyMain && h.laneKind !== 'plugin' && !h.isError);
     const hasScopedKey = Boolean(activeChatKey && activeChatKey !== 'default');
-    const mainTurns = hasScopedKey ? allEligible.filter((h) => h.chatKey === activeChatKey) : allEligible;
+    const mainTurns = guardStatus?.sessionEntryId
+      ? allEligible.filter((h) => h.id === guardStatus.sessionEntryId && h.timeSource === 'host')
+      : allEligible.filter((h) => hasRoomEvidence(h) && (!hasScopedKey || h.chatKey === activeChatKey));
     const latest = mainTurns[0] || null;
     if (!latest || typeof latest.ts !== 'number' || !Number.isFinite(latest.ts) || latest.ts <= 0) {
       return empty('no_eligible_turn');
     }
     if (latest.truncatedRawOnly === true) return empty('truncated_raw_only', { entryId: latest.id });
-    if (latest.hasRealLogTs === false) return empty('timestamp_uncertain', { entryId: latest.id });
+    if (latest.timeSource === 'uncertain' || (latest.hasRealLogTs === false && latest.timeSource !== 'live_observed')) {
+      return empty('timestamp_uncertain', { entryId: latest.id });
+    }
 
     const evalNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
 
@@ -4390,7 +4658,7 @@
     }
 
     // 6. Lead-window gate
-    if (ttlInfo.remainingMs > alarmSec * 1000) {
+    if (!ttlInfo.expiringSoon) {
       return empty('outside_lead_window', { entryId: latest.id, effTokens, ttlInfo });
     }
 
@@ -4411,6 +4679,7 @@
     }
 
     const copy = buildTtlAlarmCopy(ttlInfo, effTokens, Boolean(cfg.chibiTone));
+    if (guardStatus?.sessionEntryId) copy.shortTitle = '세션 · 방 미확인 · ' + copy.shortTitle;
     return {
       shouldShow: true,
       newlyFired,
@@ -4433,7 +4702,7 @@
     } else if (kind === 'ttl') {
       const allEligible = (history || []).filter((h) => h && h.isLikelyMain && h.laneKind !== 'plugin' && !h.isError);
       const hasScopedKey = Boolean(activeChatKey && activeChatKey !== 'default');
-      const mainTurns = hasScopedKey ? allEligible.filter((h) => h.chatKey === activeChatKey) : allEligible;
+      const mainTurns = allEligible.filter((h) => hasRoomEvidence(h) && (!hasScopedKey || h.chatKey === activeChatKey));
       const latestMain = mainTurns[0] || null;
       const ackId = latestMain?.id || store.ttlAlarmFiredEntryId || null;
       if (ackId) {
@@ -4446,9 +4715,163 @@
     return kind;
   }
 
+  // § 관측 창. 모델/비용 정보도 귀속이 끝난 행에서만 읽는다.
+  function verifiedRoomRows(history, chatKey) {
+    if (!chatKey || chatKey === 'default') return [];
+    return (history || []).filter((row) => row?.isLikelyMain && row.laneKind !== 'plugin' && !row.isError &&
+      row.roomConfidence === 'matched' && row.chatKey === chatKey);
+  }
+
+  function summarizeRoomObservations(history, chatKey) {
+    const main = (history || []).filter((row) => row?.isLikelyMain && row.laneKind !== 'plugin' && !row.isError);
+    const room = verifiedRoomRows(main, chatKey).length;
+    const unattributed = main.filter((row) => row.roomConfidence !== 'matched' || !row.chatKey || row.chatKey === 'default').length;
+    return { session: main.length, room, unattributed, otherRooms: main.length - room - unattributed };
+  }
+
+  function measuredRead(row) {
+    return !row.usageSuspicious && row.usage?.cacheEvidence?.read === 'reported' && hasMeasuredCacheRatio(row.usage);
+  }
+
+  function compatibleWindowRow(row) {
+    return !row.bodyTruncated && !row.truncatedRawOnly && !row.windowSaturated && !row.hasMultimodal &&
+      !row.boundaryEvent && !row.isReroll && !row.diff?.shiftedFront && measuredRead(row);
+  }
+
+  function evaluateRetentionScenarios(history = [], chatKey, options = {}) {
+    const rows = verifiedRoomRows(history, chatKey);
+    const head = rows[0];
+    const scenarios = [
+      { label: '첫 쓰기', short: 1.25, long: 2 },
+      { label: '둘 다 재사용', short: 1.35, long: 2.1 },
+      { label: '5분만 만료', short: 2.5, long: 2.1 },
+      { label: '둘 다 만료', short: 2.5, long: 4 },
+    ];
+    const provider = head?.format === 'anthropic' ? 'anthropic' :
+      /^gemini/.test(head?.format) || /gemini/i.test(head?.model) ? 'gemini' :
+      /^openai/.test(head?.format) ? 'openai' : 'unknown';
+    const retention = normalizeCacheRetention(head?.cacheRetention);
+    const out = { provider, retention, scenarios, intervals: 0, personal: null };
+    if (provider !== 'anthropic' || options.saturated || !head.model || head.model === 'unknown') return out;
+    const valid = (e) => compatibleWindowRow(e) && e.format === head.format && e.model === head.model &&
+      e.timeSource === 'host' && Number.isFinite(e.rawTs) && e.rawTs > 0 &&
+      !e.hasMixedCacheControlTtl && !e.cacheBoundary?.unknown && e.cacheBoundary?.pinnedPrefix &&
+      e.cacheBoundary.pinnedPrefix === head.cacheBoundary?.pinnedPrefix &&
+      e.cacheBoundary.tools === head.cacheBoundary.tools && e.cacheBoundary.positions === head.cacheBoundary.positions &&
+      e.cacheControlTtl === head.cacheControlTtl && ['5m', '1h'].includes(e.cacheControlTtl);
+    if (!valid(head)) return out;
+    let short = 0;
+    let long = 0;
+    const counts = [0, 0, 0];
+    for (let i = 1; i < rows.length; i++) {
+      const curr = rows[i - 1];
+      const prev = rows[i];
+      if (!valid(curr) || !valid(prev)) continue;
+      const interval = curr.rawTs - prev.rawTs;
+      if (interval <= 0) continue;
+      const level = interval < 300000 ? 0 : interval < 3600000 ? 1 : 2;
+      counts[level]++;
+      out.intervals++;
+      short += scenarios[level + 1].short;
+      long += scenarios[level + 1].long;
+    }
+    if (out.intervals >= 5) out.personal = { short: short / out.intervals, long: long / out.intervals, counts };
+    return out;
+  }
+
+  function observedHitTrend(rows) {
+    const head = rows[0];
+    if (!head?.model || head.model === 'unknown') return null;
+    const sample = rows.filter((r) => r.model === head.model && r.format === head.format &&
+      compatibleWindowRow(r) && r.diff?.comparable &&
+      (r.observedAssistOff || r.wireFidelity?.status === 'consistent')).reverse();
+    const split = sample.findIndex((r) => r.wireFidelity?.modules?.length);
+    if (split < 2) return null;
+    const earlier = sample.slice(0, split);
+    const later = sample.slice(split).filter((r) => r.wireFidelity?.modules?.length);
+    if (later.length < 2) return null;
+    const mean = (items) => items.reduce((acc, row) => acc + row.usage.hitPct, 0) / items.length;
+    return { before: mean(earlier), after: mean(later), beforeCount: earlier.length, afterCount: later.length };
+  }
+
+  function buildObservedEconomics(history, chatKey, options = {}) {
+    const rows = verifiedRoomRows(history, chatKey);
+    const out = {
+      eligible: rows.length, measured: 0, priced: 0, spendRows: 0, reported: 0, normalized: 0,
+      readTokens: 0, grossUsd: null, writePremiumUsd: null, netUsd: null, spendUsd: null,
+      netInputEquivalent: null, grossRows: 0, upperBound: false, spendUpperBound: false,
+      partialWindow: Boolean(options.possibleMissingLogs || options.saturated ||
+        rows.some((r) => r.windowSaturated || r.bodyTruncated || r.truncatedRawOnly)),
+      trend: observedHitTrend(rows),
+    };
+    let gross = 0;
+    let premium = 0;
+    let net = 0;
+    let equivalent = 0;
+    let spend = 0;
+    for (const row of rows) {
+      const usage = row.usage;
+      if (!usage?.found || row.usageSuspicious) continue;
+      const reported = Number.isFinite(usage.reportedCostUsd) && usage.reportedCostUsd >= 0;
+      if (reported) {
+        out.reported++;
+        spend += usage.reportedCostUsd;
+        out.spendRows++;
+      }
+      if (!measuredRead(row)) continue;
+      const read = usage.cachedTokens;
+      out.measured++;
+      out.readTokens += read;
+      const price = getPricingForModel(row.model, row.format, row.ts);
+      const anthropic = row.format === 'anthropic' || usage.providerType === 'anthropic';
+      const compatible = !price.isFallback && (!anthropic ||
+        (Math.abs(price.in * 0.1 - price.read) < 1e-8 && Math.abs(price.in * 1.25 - price.write) < 1e-8 &&
+          Math.abs(price.in * 2 - price.write1h) < 1e-8));
+      const readValue = (price.in - price.read) * read / 1e6;
+      if (compatible) {
+        out.grossRows++;
+        gross += readValue;
+      }
+      if (usage.cacheEvidence.write === 'invalid' ||
+          ((anthropic || price.write > price.in) && usage.cacheEvidence.write !== 'reported')) continue;
+      const created = usage.cacheCreationTokens || 0;
+      const split = usage.cacheCreationByTtl;
+      const splitKnown = split && split['5m'] + split['1h'] === created;
+      const unknownMix = created > 0 && row.hasMixedCacheControlTtl && !splitKnown;
+      if (anthropic && created > 0 && !splitKnown && !row.hasMixedCacheControlTtl &&
+          !['5m', '1h'].includes(row.cacheControlTtl)) continue;
+      const long = splitKnown ? split['1h'] : unknownMix || row.cacheControlTtl === '1h' ? created : 0;
+      const short = created - long;
+      if (anthropic) {
+        equivalent += 0.90 * read - 0.25 * short - long;
+        out.normalized++;
+      }
+      if (unknownMix) out.upperBound = true;
+      if (!compatible) continue;
+      const writeValue = ((price.write - price.in) * short + (price.write1h - price.in) * long) / 1e6;
+      out.priced++;
+      premium += writeValue;
+      net += readValue - writeValue;
+      if (!reported) {
+        const cost = estimateTurnCostMetrics(row);
+        spend += cost.totalCostUsd;
+        out.spendRows++;
+        if (unknownMix) out.spendUpperBound = true;
+      }
+    }
+    if (out.grossRows) out.grossUsd = gross;
+    if (out.priced) out.writePremiumUsd = premium;
+    if (out.priced && out.priced === out.measured && !out.upperBound) out.netUsd = net;
+    if (out.normalized) out.netInputEquivalent = equivalent;
+    if (out.spendRows) out.spendUsd = spend;
+    return out;
+  }
+
   function aggregateSpendLabel(status, useChatScope) {
     const upperBound = useChatScope ? status.chatSpendIsUpperBound : status.totalSpendIsUpperBound;
-    return upperBound ? '추정 요금 상한' : '실측';
+    if (upperBound) return '추정 요금 상한';
+    return (useChatScope ? status.chatEstimatedWithoutRead : status.totalEstimatedWithoutRead)
+      ? '캐시 내역 미확인 추정 요금' : '실측';
   }
 
   function evaluateGuardStatus(history, config, activeChatKey, opts) {
@@ -4459,13 +4882,14 @@
       : (history || []).filter((h) => h.isLikelyMain && !h.isError);
     // 명시된 활성 채팅방(default 제외)이 있으면 메인 레인은 해당 방만 엄격 격리 -> 새 빈 방으로 옮겼을 때 이전 방 경보 누출 차단
     const hasScopedKey = Boolean(activeChatKey && activeChatKey !== 'default');
-    let mainTurns = hasScopedKey ? allEligible.filter((h) => h.chatKey === activeChatKey) : allEligible;
+    let mainTurns = allEligible.filter((h) => (isPluginScope || scope === 'session' || hasRoomEvidence(h)) &&
+      (!hasScopedKey || h.chatKey === activeChatKey));
     if (isPluginScope && mainTurns.length === 0 && allEligible.length > 0 && !opts?.strictChatScope) {
       mainTurns = allEligible;
     }
 
     const validMeasuredMain = allEligible.filter((t) => t.usage?.found && !t.usageSuspicious);
-    const totalSavedTokens = validMeasuredMain.reduce((sum, t) => sum + (t.usage.cachedTokens || 0), 0);
+    const totalSavedTokens = validMeasuredMain.reduce((sum, t) => sum + (hasMeasuredCacheRatio(t.usage) ? t.usage.cachedTokens || 0 : 0), 0);
     let totalSavedUsd = 0;
     let totalNetSavedUsd = 0;
     let totalWriteExtraUsd = 0;
@@ -4487,8 +4911,9 @@
     }
 
     const validMeasuredChat = mainTurns.filter((t) => t.usage?.found && !t.usageSuspicious);
-    const chatMeasuredCount = validMeasuredChat.length;
-    const chatSavedTokens = validMeasuredChat.reduce((sum, t) => sum + (t.usage.cachedTokens || 0), 0);
+    const chatRatios = validMeasuredChat.filter((t) => hasMeasuredCacheRatio(t.usage));
+    const chatMeasuredCount = chatRatios.length;
+    const chatSavedTokens = chatRatios.reduce((sum, t) => sum + (t.usage.cachedTokens || 0), 0);
     let chatSavedUsd = 0;
     let chatNetSavedUsd = 0;
     let chatWriteExtraUsd = 0;
@@ -4518,6 +4943,10 @@
       totalSpendIsUpperBound,
       totalUncachedSpendUsd,
       chatMeasuredCount,
+      chatUsageCount: validMeasuredChat.length,
+      chatEstimatedWithoutRead: validMeasuredChat.some((t) => !hasMeasuredCacheRatio(t.usage) && t.usage.reportedCostUsd == null),
+      totalEstimatedWithoutRead: validMeasuredMain.some((t) => !hasMeasuredCacheRatio(t.usage) && t.usage.reportedCostUsd == null),
+      totalMeasuredCount: validMeasuredMain.filter((t) => hasMeasuredCacheRatio(t.usage)).length,
       chatSavedTokens,
       chatSavedUsd,
       chatNetSavedUsd,
@@ -4563,7 +4992,7 @@
     for (const t of mainTurns) {
       if (measuredEligible.length >= 5) break;
       if (t.diff?.causeCode === 'baseline') break;
-      if (!t.usage || !t.usage.found || t.usageSuspicious) continue;
+      if (!hasMeasuredCacheRatio(t.usage) || t.usageSuspicious || (!isPluginScope && !hasRoomEvidence(t))) break;
       const minTok = getMinCacheTokensForModel(t.model, t.format);
       if (t.usage.promptTokens < minTok) continue;
       if (
@@ -4580,9 +5009,9 @@
     let lowStreak = 0;
     let streakSum = 0;
     for (const t of measuredEligible) {
-      if ((t.usage.hitPct ?? 0) < warnPct) {
+      if (t.usage.hitPct < warnPct) {
         lowStreak++;
-        streakSum += t.usage.hitPct ?? 0;
+        streakSum += t.usage.hitPct;
       } else {
         break;
       }
@@ -4591,9 +5020,9 @@
     // Anthropic 반복 캐시 쓰기(1.25x~2x 과금 낭비) 감지: 최근 2턴 연속 대량 write + 낮은 read
     const repeatedWriteWarn =
       measuredEligible.length >= 2 &&
-      measuredEligible.slice(0, 2).every((t) => t.usage.cacheCreationTokens >= 1500 && (t.usage.hitPct ?? 0) < 30);
+      measuredEligible.slice(0, 2).every((t) => t.usage.cacheEvidence?.write !== 'invalid' &&
+        t.usage.cacheCreationTokens >= 1500 && t.usage.hitPct < 30);
 
-    const latestMeasured = mainTurns.find((t) => t.usage && t.usage.found && !t.usageSuspicious);
     const hasOpaqueStream = Boolean(
       latest.usage && (latest.usage.mode === 'stream_opaque' || latest.usage.mode === 'sse_no_usage')
     );
@@ -4620,9 +5049,9 @@
       latest.diff && latest.diff.comparable && typeof latest.diff.samePrefixTokenPct === 'number'
         ? latest.diff.samePrefixTokenPct
         : null;
-    const latestMeasuredHit = latest.usage && latest.usage.found && !latest.usageSuspicious ? latest.usage.hitPct : null;
+    const latestMeasuredHit = hasMeasuredCacheRatio(latest.usage) && !latest.usageSuspicious ? latest.usage.hitPct : null;
     const isWarmupTurn =
-      latest.usage?.found &&
+      latestMeasuredHit !== null && latest.usage.cacheEvidence?.write !== 'invalid' &&
       latest.usage.cacheCreationTokens > 0 &&
       latest.usage.cachedTokens === 0 &&
       (latest.diff?.causeCode === 'baseline' || mainTurns.length <= 1);
@@ -4660,7 +5089,6 @@
         bubbleText: config.chibiTone
           ? `삐삐! 프리픽스가 ${lastPrefixPct}%로 쪼개졌슴니다!${loreHint} 원인: ${latest.diff.causeLabel}`
           : `직전 턴 대비 프리픽스 일치율 ${lastPrefixPct}%${loreHint} — ${latest.diff.causeLabel}`,
-        measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
       });
     }
 
@@ -4678,8 +5106,7 @@
         mood: 'angry',
         severity: 'warn',
         pillText: `${Math.round(latestMeasuredHit)}%`,
-        // alertId를 실제 원인 턴(latestMeasured.id)에 고정 -> 닫기 래치 영구 보장
-        alertId: `kv_drop:${latestMeasured.id}`,
+        alertId: `kv_drop:${latest.id}`,
         shortTitle: deadzoneWarn
           ? config.chibiTone
             ? `꼬리 2,049 데드존 초과! system만 적중 (${avgPct}%, ${lowStreak}연속)`
@@ -4706,7 +5133,6 @@
         bubbleText: config.chibiTone
           ? '삐삐! 클로드 요청인데 cache_control 핀이 하나도 없슴니다! 캐시 포인트 설정을 확인해 주십쇼!'
           : 'Anthropic 요청에 cache_control이 0개입니다. 프롬프트 캐싱 설정을 확인해 주세요.',
-        measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
       });
     }
 
@@ -4829,13 +5255,22 @@
               ? 'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)'
               : '기준 턴 등록됨',
       bubbleText: '',
-      measuredHitPct: latestMeasuredHit ?? (latestMeasured ? latestMeasured.usage.hitPct : null),
     });
   }
 
-  function computePluginSummaryMetrics(store) {
+  // 레인은 방을 넘나들며 재사용된다. 최초 요청의 Task·스키마·제목 대신
+  // 고정된 제품명과 레인 식별자만 표시해 다른 방의 본문이 섞이지 않도록 한다.
+  function safePluginLaneName(lane) {
+    const family = KNOWN_PLUGIN_FAMILIES.find(f => f.slug === lane?.familySlug)?.label || '플러그인';
+    const id = /:([a-f0-9]{8}(?:_\d+)?)$/i.exec(lane?.laneId || '');
+    return id ? family + ' · ' + id[1] : family;
+  }
+
+  function computePluginSummaryMetrics(store, activeChatKey) {
+    const scoped = activeChatKey !== undefined;
     const lanes = store?.pluginLanes instanceof Map ? [...store.pluginLanes.values()] : [];
     let totalCalls = 0;
+    let totalMeasuredPrompt = 0;
     let totalPromptTokens = 0;
     let totalCachedTokens = 0;
     let totalSpendUsd = 0;
@@ -4849,17 +5284,23 @@
     const rows = [];
 
     for (const lane of lanes) {
-      const turns = Array.isArray(lane.history) ? lane.history : [];
+      const history = Array.isArray(lane.history) ? lane.history : [];
+      const turns = scoped ? roomExportRows(history, activeChatKey) : history;
+      if (scoped && !turns.length) continue;
       const nonErr = turns.filter((t) => !t.isError);
       let lanePrompt = 0;
       let laneCached = 0;
+      let laneMeasuredPrompt = 0;
       let laneSpend = 0;
       let laneUncached = 0;
       let laneSaved = 0;
       for (const t of nonErr) {
         if (t.usage?.found && !t.usageSuspicious) {
           lanePrompt += Math.max(0, t.usage.promptTokens || 0);
-          laneCached += Math.max(0, t.usage.cachedTokens || 0);
+          if (hasMeasuredCacheRatio(t.usage)) {
+            laneMeasuredPrompt += Math.max(0, t.usage.promptTokens || 0);
+            laneCached += Math.max(0, t.usage.cachedTokens || 0);
+          }
           const cm = estimateTurnCostMetrics(t);
           laneSpend += cm.totalCostUsd;
           laneUncached += cm.uncachedInputCostUsd + cm.outputCostUsd;
@@ -4870,13 +5311,14 @@
       }
       totalCalls += turns.length;
       totalPromptTokens += lanePrompt;
+      totalMeasuredPrompt += laneMeasuredPrompt;
       totalCachedTokens += laneCached;
       totalSpendUsd += laneSpend;
       totalUncachedSpendUsd += laneUncached;
       totalSavedUsd += laneSaved;
 
       const latest = nonErr[0] || turns[0] || null;
-      const latestMeasured = nonErr.find((t) => t.usage?.found && !t.usageSuspicious) || null;
+      const latestMeasured = hasMeasuredCacheRatio(latest?.usage) && !latest.usageSuspicious ? latest : null;
       const belowMin = Boolean(latest?.pluginDiag?.belowMinCacheTokens);
       if (belowMin) belowMinTokenLanes++;
 
@@ -4910,13 +5352,13 @@
 
       rows.push({
         laneId: lane.laneId,
-        displayName: lane.displayName,
+        displayName: scoped || turns.some(t => t.roomConfidence != null) ? safePluginLaneName(lane) : lane.displayName,
         familyLabel: lane.familyLabel,
-        model: lane.model || latest?.model || 'unknown',
-        format: lane.format || latest?.format || 'unknown',
+        model: latest?.model || lane.model || 'unknown',
+        format: latest?.format || lane.format || 'unknown',
         callCount: turns.length,
         latestHitPct: latestMeasured ? latestMeasured.usage.hitPct : null,
-        weightedHitPct: lanePrompt > 0 ? Number(((laneCached / lanePrompt) * 100).toFixed(1)) : null,
+        weightedHitPct: laneMeasuredPrompt > 0 ? Number(((laneCached / laneMeasuredPrompt) * 100).toFixed(1)) : null,
         latestPrefixPct: latest?.diff?.comparable ? latest.diff.prefixMatchPct : null,
         spendUsd: laneSpend,
         savedUsd: laneSaved,
@@ -4931,12 +5373,13 @@
 
     rows.sort((a, b) => b.latestSeq - a.latestSeq);
     const weightedHitPct =
-      totalPromptTokens > 0 ? Number(Math.min(100, (totalCachedTokens / totalPromptTokens) * 100).toFixed(1)) : null;
+      totalMeasuredPrompt > 0 ? Number(Math.min(100, (totalCachedTokens / totalMeasuredPrompt) * 100).toFixed(1)) : null;
 
     return {
-      laneCount: lanes.length,
+      laneCount: rows.length,
       totalCalls,
       totalPromptTokens,
+      totalMeasuredPrompt,
       totalCachedTokens,
       weightedHitPct,
       totalSpendUsd,
@@ -4965,6 +5408,7 @@
       rescuedSlotIds: new Set(), // pipeFetchLog 밀림 복구가 완료된 LLM slotId LRU 집합
       clearedOrphanKeys: new Set(), // Clear 워터마크 시점에 이미 존재하던 고아 응답 키 집합 (초기화 후 새 턴 부착 차단)
       lastMainByChat: new Map(), // LRU Map<chatKey, Array<LaneSignature>>
+      slotModelHints: {}, // 기기 로컬 불투명 커스텀 슬롯(xcustom:::...) -> { model, format, ts } 캐시 (최대 MAX_SLOT_MODEL_HINTS)
       mainTurnSeq: 0,
       _entrySeq: 0,
       fastParseCache: new Map(), // LRU Map<fastFp, { kind: 'llm', req } | { kind: 'ignored_media', mediaType }>
@@ -5066,7 +5510,21 @@
     return '';
   }
 
-  function collapseAdjacentDuplicateLogs(rawLogs, statsOut) {
+  // § 원시 20행 창은 미디어와 빈 행을 포함한다. 응답 변경은 신규 요청이 아니다.
+  function prepareLogWindow(logs) {
+    const counts = new Map();
+    return logs.slice(0, 60).reverse().map((raw, rawOrderIdx) => {
+      const rawTs = parseLogTimestampMs(raw?.timestamp) ?? parseLogTimestampMs(raw?.date);
+      const bodyStr = normalizeLogBodyString(raw?.body);
+      const fp = makeFastBodyKey(raw?.url, bodyStr);
+      const eventKey = rawTs === null ? fp : `${fp}@${rawTs}`;
+      const occurrence = (counts.get(eventKey) || 0) + 1;
+      counts.set(eventKey, occurrence);
+      return { raw, rawOrderIdx, bodyStr, fp, rawTs, eventKey, rowId: `${eventKey}#${occurrence}` };
+    });
+  }
+
+  function collapseAdjacentDuplicateLogs(rawLogs, statsOut, prepared) {
     // RisuAI가 동일 1턴 요청을 fetchNative(status 없음, Streamed Fetch)와
     // 요청기(status 200, Streaming/JSON)로 연달아 2회 addFetchLog 하는 1쌍만 병합.
     // mergedPair 플래그로 이미 완료된 스트리밍 턴 뒤에 오는 동일 프롬프트 리롤을 절대 삼키지 않음!
@@ -5075,12 +5533,11 @@
       statsOut.emptyBodySkippedCount = 0;
       statsOut.emptyBodyOrphans = [];
     }
-    const ordered = rawLogs.slice(0, 60).reverse(); // 오래된 것 -> 최신 순
+    const ordered = prepared || prepareLogWindow(rawLogs);
     const merged = [];
-    for (let rawOrderIdx = 0; rawOrderIdx < ordered.length; rawOrderIdx++) {
-      const raw = ordered[rawOrderIdx];
+    const ordinals = new Map();
+    for (const { raw, rawOrderIdx, bodyStr, fp, rawTs, eventKey } of ordered) {
       if (!raw) continue;
-      const bodyStr = normalizeLogBodyString(raw.body);
       if (!bodyStr || !bodyStr.trim()) {
         if (statsOut && typeof statsOut === 'object') {
           statsOut.emptyBodySkippedCount++;
@@ -5091,15 +5548,21 @@
         continue;
       }
       const log = bodyStr === raw.body ? raw : { ...raw, body: bodyStr };
-      const fp = makeFastBodyKey(log.url, bodyStr);
       const prev = merged[merged.length - 1];
       if (prev && prev.fp === fp && !prev.mergedPair) {
+        // Tauri의 밀린 고아 응답 양편에 남은 두 표식의 date는 각각 로그 기록 시각이다.
+        // 요청 timestamp가 있거나 실제 응답 두 건이면 이 예외를 적용하지 않는다.
+        const shiftedMarkers = prev.log.timestamp == null && log.timestamp == null &&
+          prev.log.response === 'Streamed Fetch' && log.response === 'Streaming' &&
+          prev.rawOrderIdx + 2 === rawOrderIdx && rawTs > prev.rawTs && rawTs - prev.rawTs <= 5000 &&
+          statsOut?.emptyBodyOrphans?.some((o) => o.rawOrderIdx === rawOrderIdx - 1);
+        const sameEvent = prev.rawTs === rawTs || shiftedMarkers;
         const prevOpaque = !prev.log.response || isOpaqueStreamMarker(prev.log.response);
         const currOpaque = !log.response || isOpaqueStreamMarker(log.response);
         const prevHasStatus = prev.log.status != null;
         const currHasStatus = log.status != null;
         // 1차 미완성 로그(status 없음 + 스트림 마커)와 바로 뒤 2차 로그(status 있음 또는 실응답) 1쌍만 병합
-        if (!prevHasStatus && prevOpaque && (currHasStatus || !currOpaque)) {
+        if (sameEvent && !prevHasStatus && prevOpaque && (currHasStatus || !currOpaque)) {
           prev.log = {
             ...prev.log,
             status: log.status ?? prev.log.status,
@@ -5109,7 +5572,9 @@
           continue;
         }
       }
-      merged.push({ fp, log, mergedPair: false, rawOrderIdx });
+      const ordinal = (ordinals.get(eventKey) || 0) + 1;
+      ordinals.set(eventKey, ordinal);
+      merged.push({ fp, log, rawTs, eventKey, ordinal, slotId: `${eventKey}#${ordinal}`, mergedPair: false, rawOrderIdx });
     }
     return merged;
   }
@@ -5120,9 +5585,17 @@
     const collapsed = collapseAdjacentDuplicateLogs(safeRaw, clearStats);
     const counts = {};
     for (const item of collapsed) {
-      counts[item.fp] = (counts[item.fp] || 0) + 1;
+      counts[item.eventKey] = item.ordinal;
     }
     store.clearWatermarkCounts = counts;
+    genericWireBySession.delete(store);
+    store.observation = null;
+    store.inputAnchor = null;
+    store.fastParseCache.clear();
+    store.diagnostics.saturated = false;
+    store.diagnostics.possibleMissingLogs = false;
+    if (store.hostCaps?.logs) store.hostCaps.logs.saturated = false;
+    store.sessionWindow = null;
     store.history = [];
     store.mainHistory = [];
     if (store.pluginLanes instanceof Map) store.pluginLanes.clear();
@@ -5308,23 +5781,16 @@
   }
 
   function parseLogTimestampMs(val) {
-    if (typeof val === 'number') {
-      return Number.isFinite(val) && val > 0 ? val : null;
+    const s = typeof val === 'string' ? val.trim() : '';
+    let ms;
+    if (typeof val === 'number' || /^\d{10}(?:\.\d+)?$|^\d{13}$/.test(s)) {
+      const n = Number(val);
+      ms = n < 1e10 ? Math.round(n * 1000) : n;
+    } else if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) {
+      ms = Date.parse(s);
     }
-    if (typeof val === 'string') {
-      const s = val.trim();
-      if (!s) return null;
-      if (/^\d{10,13}$/.test(s)) {
-        const n = Number(s);
-        return Number.isFinite(n) && n > 0 ? n : null;
-      }
-      // ISO/날짜 포함 문자열만 허용 (시간만 있는 toLocaleTimeString 문자열 거부)
-      if (s.length >= 10 && /\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) {
-        const ms = Date.parse(s);
-        return Number.isFinite(ms) && ms > 0 ? ms : null;
-      }
-    }
-    return null;
+    // 시각만 있는 문자열, 상대 tick, 마이크로초 등은 요청 시각으로 사용하지 않는다.
+    return Number.isSafeInteger(ms) && ms >= 946684800000 && ms < 4102444800000 ? ms : null;
   }
 
   function formatsCompatible(fmtA, fmtB) {
@@ -5342,7 +5808,7 @@
     return `${s.slice(0, lim)}\n${s.slice(-lim)}`;
   }
 
-  // 선형 O(n) 스캐너로 CoT(<Thoughts>/<thinking>/<thought>/<think>/<reasoning>), <style>, <!-- ... --> 제거
+  // 선형 O(n) 스캐너로 CoT(<Thoughts>/<thinking>/<thought>/<think>/<reasoning>), <style>, HTML 주석 제거
   // (ReDoS 0%, 선두 미닫힘 CoT·선두 고아 닫는 태그 안전 제거, 본문 중간 미닫힘 일반 태그 오탐 제거 차단)
   function stripNonDialogueMarkupForProbe(raw) {
     const s = String(raw || '');
@@ -5369,8 +5835,8 @@
         out.push(s.slice(pos));
         break;
       }
-      // 1) HTML 주석 <!-- ... -->
-      if (lower.startsWith('<!--', lt)) {
+      // 1) HTML 주석
+      if (lower.startsWith('\x3c!--', lt)) {
         if (!noCloseComment) {
           const endCmt = s.indexOf('-->', lt + 4);
           if (endCmt !== -1) {
@@ -5744,6 +6210,11 @@
       totalChars,
       msgCount: msgs.length,
       sysHashes,
+      firstSystemHash: msgs[0]?.role === 'system' && typeof msgs[0].content === 'string' ? fullHashWithLen(msgs[0].content) : '',
+      lastUserHash: lastUserText ? fullHashWithLen(lastUserText) : '',
+      lastUserLength: lastUserText.length,
+      lastDialogueHashes: chatItems.slice(-4).map((m) => emitSegmentKey(m.role, m.text)),
+      leadingHashes: msgs.slice(0, 8).map((m) => emitSegmentKey(m?.role, typeof m?.content === 'string' ? m.content : '')),
       lastUserHashes,
       recentChatBuckets,
       usableChatBuckets: recentChatBuckets.length,
@@ -5848,30 +6319,167 @@
     };
   }
 
+  // § 방 귀속은 레인 판정과 분리한다. 서로 공유하는 상용구는 독립 증거에서 제거한다.
+  function independentDialogueBuckets(buckets) {
+    const lineCounts = new Map();
+    const shingleCounts = new Map();
+    for (const b of buckets) {
+      for (const h of b.lineHashes) lineCounts.set(h, (lineCounts.get(h) || 0) + 1);
+      for (const h of b.shingleHashes) shingleCounts.set(h, (shingleCounts.get(h) || 0) + 1);
+    }
+    return buckets.map((b) => {
+      const lineHashes = new Set([...b.lineHashes].filter((h) => lineCounts.get(h) === 1));
+      const shingleHashes = new Set([...b.shingleHashes].filter((h) => shingleCounts.get(h) === 1));
+      if (shingleHashes.size < 2) shingleHashes.clear();
+      return { lineHashes, shingleHashes };
+    });
+  }
+
+  // Gemini는 마지막 사용자 대화와 후행 보정 꼬리를 한 user로 합칠 수 있다.
+  function wireDialogueText(segment) {
+    const text = segment.text || '';
+    const tailIndex = segment.role === 'user' ? text.search(ANCHAN_DYNAMIC_TAIL_LINE_RE) : -1;
+    const dialogue = tailIndex >= 0 ? text.slice(0, tailIndex).trimEnd() : text;
+    return dialogue.trim() === 'Continue.' ? '' : dialogue;
+  }
+
+  function matchesVerifiedEmit(req, record, rawTs, nowMs, batchClockSkew) {
+    const sig = record?.emitSig;
+    if (!sig?.lastUserHash || record.consumedSlotId || !Number.isFinite(record.ts) || req.truncatedRawOnly) return false;
+    const age = (rawTs !== null && !batchClockSkew ? rawTs : nowMs) - record.ts;
+    if (age < -5000 || age > 600000) return false;
+    const segments = req.segments.filter((s) => s.role !== 'tools' && s.text);
+    const dialogue = [];
+    for (const segment of segments) {
+      if (!/^(?:user|assistant|model)$/.test(segment.role)) continue;
+      const text = wireDialogueText(segment);
+      if (text) dialogue.push({ role: segment.role, text });
+    }
+    const user = dialogue.findLast((s) => s.role === 'user');
+    const userStart = (user?.text.length || 0) - sig.lastUserLength;
+    const userMatched = user && (userStart === 0 || (userStart > 0 && user.text[userStart - 1] === '\n')) &&
+      fullHashWithLen(user.text.slice(userStart)) === sig.lastUserHash;
+    const firstMatches = sig.firstSystemHash && segments[0]?.role === 'system' &&
+      fullHashWithLen(segments[0].text) === sig.firstSystemHash;
+    if (userMatched) {
+      if (dialogue.length > 4) dialogue.splice(0, dialogue.length - 4);
+      const sameDialogue = sig.lastDialogueHashes?.length >= 2 && dialogue.length === sig.lastDialogueHashes.length &&
+        dialogue.every((s, i) => emitSegmentKey(s.role, s.text) === sig.lastDialogueHashes[i]);
+      if (firstMatches || sameDialogue || matchFetchReqAgainstBeforeRequestSig(req, sig).status === 'matched') return true;
+    }
+    // 일부 호스트는 뒤쪽 대화를 잘라낸다. 선두 system과 연속 대화 전체가 emit의 정확한 접두일 때만 인정한다.
+    return Boolean(firstMatches && segments.length >= 2 && segments.length <= sig.leadingHashes.length &&
+      (age <= 15000 || segments.some((s) => s.role === 'assistant' || s.role === 'model')) &&
+      segments.some((s) => s.role === 'user') &&
+      segments.every((s, i) => emitSegmentKey(s.role, s.text) === sig.leadingHashes[i]));
+  }
+
+  function emitSegmentKey(role, text) {
+    return (role === 'model' ? 'assistant' : role) + ':' + fullHashWithLen(text);
+  }
+
+  // A → B → A 백필에서 앞선 타 방의 실제 대화 쌍만 재인식한다.
+  // 이 값은 한 창 내 메인 분류에만 사용하고 방 귀속·기준선으로 사용하지 않는다.
+  function backfillDialogueKey(req) {
+    const user = req.segments.find((s) => s.role === 'user' && s.text?.trim().length >= 16);
+    const reply = req.segments.find((s) => (s.role === 'assistant' || s.role === 'model') && s.text?.trim().length >= 16);
+    if (!user || !reply || user.text === reply.text) return '';
+    return fullHashWithLen(user.text) + '/' + fullHashWithLen(reply.text);
+  }
+
+  function hasRoomEvidence(entry) {
+    // 이전 CoreAPI의 방별로 분리된 입력에는 roomConfidence가 없다.
+    return entry?.roomConfidence == null || entry.roomConfidence === 'matched';
+  }
+
+  // 대화 형식을 알아보는 단서는 방 소유권보다 넓다. 이어 쓰기 문구와 공통 표식은
+  // 정확히 일치하더라도 방별 통계의 독립 근거로 쓰지 않는다.
+  function roomDialogueAnchorKey(line) {
+    const text = line.trim();
+    if (text.length < 12 || /^\[(?:An-chan\s+Context\s+Reference|Lorebook\s+Reference|Static\s+Context|Session\s+Start)\b/i.test(text)) return '';
+    const words = text.normalize('NFKC').toLowerCase().replace(/^(?:user|assistant|model|char)\s*:\s*/, '')
+      .replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const letters = words.replaceAll(' ', '');
+    if (letters.length < 12 || new Set(letters).size < 5) return '';
+
+    // 이어 쓰기 요청 전체가 상투어일 때만 제외한다. 장소·인물 등 구체적인 단서는 보존한다.
+    const intent = words.replace(/^(?:(?:please|now|just|and|so|then|lets|let us|(?:can|could|would|shall) (?:you|we)) )+/, '')
+      .replace(/ (?:please|now)$/, '');
+    if (/^(?:continue|proceed|go ahead|go on|keep going|keep writing|to be continued)(?: (?:with |to )?(?:the |this )?(?:next )?(?:story|scene|narrative|conversation|roleplay|response|writing|from here))?$/.test(intent) ||
+        /^(?:(?:tell|show) me )?what (?:happens|comes|will happen) (?:next|then|after that)$/.test(intent)) return '';
+    if (/^(?:다음|계속|이어(?:서|가)?|장면|이야기|스토리|대화|내용|진행|으로|넘어가|을|를|해(?:서)?|주세요|줘|써|작성|부탁해|부탁드립니다)+$/.test(letters) ||
+        /^(?:그)?다음(?:은|에는?|엔)?(?:무슨일이|어떤일이|어떻게)(?:일어나|일어날|벌어지|벌어질|되|될|돼)(?:요|죠|나요|니|까|까요|는지알려(?:줘|주세요))?$/.test(letters)) return '';
+    return fullHashWithLen(letters);
+  }
+
   function buildChatObjDialogueFingerprint(chatObj) {
     if (!chatObj || typeof chatObj !== 'object' || chatObj._placeholder === true) return null;
     const msgs = Array.isArray(chatObj.message) ? chatObj.message : [];
     if (msgs.length === 0) return null;
     const buckets = [];
     // 최신 16개 메시지 창 내부만 스캔: 슬라이딩 윈도우 밖 고대 장문 메시지로 버킷이 채워져 최근 짧은 대화방이 mismatch 오탐 나는 현상 원천 차단!
+    const limits = { maxLines: 14, maxShingles: 24 };
+    const samples = [];
+    const anchorCounts = new Map();
     const minIdx = Math.max(0, msgs.length - 16);
     for (let i = msgs.length - 1; i >= minIdx && buckets.length < 10; i--) {
       const m = msgs[i];
-      if (!m || m.disabled || typeof m.data !== 'string') continue;
+      if (!m || m.disabled || m.isComment || typeof m.data !== 'string') continue;
       // sliceHeadTailForProbe(1200) 이전에 CoT(<Thoughts>/<thinking>)/<style>/HTML 주석을 선행 제거해 실제 대사 유실 방지!
       const cleaned = stripNonDialogueMarkupForProbe(m.data).trim();
-      if (cleaned.length < 16) continue;
-      const b = extractDialogueProbeHashes(sliceHeadTailForProbe(cleaned, 1200), { maxLines: 14, maxShingles: 24 });
-      if (b.lineHashes.size >= 1 || b.shingleHashes.size >= 2) {
-        buckets.push(b);
+      const sample = sliceHeadTailForProbe(cleaned, 1200);
+      const probe = cleaned.length >= 16 ? extractDialogueProbeHashes(sample, limits) : null;
+      const bucket = probe && (probe.lineHashes.size || probe.shingleHashes.size >= 2) ? probe : null;
+      if (bucket) buckets.push(bucket);
+      const anchors = [];
+      for (const line of sample.split(/\r?\n/)) {
+        const key = roomDialogueAnchorKey(line);
+        if (!key) continue;
+        anchorCounts.set(key, (anchorCounts.get(key) || 0) + 1);
+        anchors.push({ line, key });
       }
+      if (anchors.length) {
+        const role = m.role === 'char' ? 'assistant' : m.role;
+        const exactRole = cleaned.length <= 1200 && !cleaned.includes('\n') ? role : null;
+        samples.push({ sample, bucket, anchors, exactRole });
+      }
+    }
+
+    // 대소문자·문장부호·공백만 다른 반복문은 정확 일치와 부분 일치에서 함께 제외한다.
+    // 정규화는 중복 판정에만 쓰고 실제 대조에는 원문과 역할을 유지한다.
+    const exactLines = new Map();
+    const roomBuckets = [];
+    for (const { sample, bucket, anchors, exactRole } of samples) {
+      const qualified = anchors.filter(a => anchorCounts.get(a.key) === 1).map(a => a.line).join('\n');
+      if (!qualified) continue;
+      if (exactRole) exactLines.set(fullHashWithLen(sample), exactRole);
+      if (bucket) roomBuckets.push(qualified === sample ? bucket : extractDialogueProbeHashes(qualified, limits));
     }
     return {
       chatId: typeof chatObj.id === 'string' ? chatObj.id : '',
       msgCount: msgs.length,
       buckets,
+      independentBuckets: independentDialogueBuckets(roomBuckets),
+      exactLines,
       usableCount: buckets.length,
     };
+  }
+
+  function matchesExactDialogue(req, sig) {
+    if (!sig?.exactLines || sig.exactLines.size < 2) return false;
+    const matched = new Set();
+    for (const segment of req.segments.slice(-160).reverse()) {
+      const role = segment.role === 'model' ? 'assistant' : segment.role;
+      if (role !== 'user' && role !== 'assistant') continue;
+      for (const line of sliceHeadTailForProbe(segment.text, 3000).split(/\r?\n/)) {
+        const text = line.trim();
+        if (text.length < 12 || text.length > 1200) continue;
+        const hash = fullHashWithLen(text);
+        if (sig.exactLines.get(hash) === role) matched.add(hash);
+        if (matched.size >= 2) return true;
+      }
+    }
+    return false;
   }
 
   function matchFetchReqAgainstChatObjSig(req, chatSig) {
@@ -5925,6 +6533,10 @@
     return {
       status,
       matchedCount,
+      independentCount: matchedCount >= 2
+        ? countMatchedBucketsInTexts(chatSig.independentBuckets || independentDialogueBuckets(chatSig.buckets),
+          targetTextsNewestFirst, { baseScanCount: 24, stopAtAfterBase: 2 })
+        : 0,
       usableCount: chatSig.usableCount,
     };
   }
@@ -6114,7 +6726,7 @@
     const u = entry.usage;
     if (!u || !u.found || !u.promptTokens) return;
     const minTok = getMinCacheTokensForModel(entry.model, entry.format);
-    if (u.promptTokens < minTok && (u.hitPct ?? 0) === 0) {
+    if (u.promptTokens < minTok && hasMeasuredCacheRatio(u) && u.hitPct === 0) {
       entry.pluginDiag = {
         ...(entry.pluginDiag || {}),
         belowMinCacheTokens: true,
@@ -6241,7 +6853,7 @@
 
   function rebuildMainLanesForChat(store, chatKey) {
     const remaining = (store.mainHistory || [])
-      .filter((h) => !h.isError && h.chatKey === chatKey && h._mainLaneSig)
+      .filter((h) => !h.isError && hasRoomEvidence(h) && h.chatKey === chatKey && h._mainLaneSig)
       .sort((a, b) => (a._seq || 0) - (b._seq || 0));
     store.lastMainByChat.delete(chatKey);
     for (const h of remaining) {
@@ -6361,6 +6973,7 @@
             if (!e.isError) {
               e.diff = buildNeutralCrossLaneDiff(e, false);
             }
+            if (!hasRoomEvidence(e)) e.chatKey = null;
             store.mainHistory.unshift(e);
             affectedMainChats.add(e.chatKey);
           } else if (isIgnored) {
@@ -6413,6 +7026,7 @@
         if (!e.isError) {
           e.diff = buildNeutralCrossLaneDiff(e, false);
         }
+        if (!hasRoomEvidence(e)) e.chatKey = null;
         store.mainHistory.unshift(e);
         affectedMainChats.add(e.chatKey);
       } else {
@@ -6465,7 +7079,7 @@
     // 영향받은 채팅방의 lastMainByChat을 잔여 mainHistory 기준으로 정합 복구 (확정 턴 강등 시 메인 기준선 유실 방지!)
     for (const ck of affectedMainChats) {
       const lanes = store.lastMainByChat.get(ck);
-      const hasMainLeft = store.mainHistory.some((h) => !h.isError && h.chatKey === ck);
+      const hasMainLeft = store.mainHistory.some((h) => !h.isError && hasRoomEvidence(h) && h.chatKey === ck);
       if (hasMainLeft && (!Array.isArray(lanes) || lanes.length === 0)) {
         rebuildMainLanesForChat(store, ck);
       }
@@ -6800,12 +7414,159 @@
     return matchesBySlotId;
   }
 
+  // § 호스트 능력은 공개 API 존재 여부와 관측한 증거만으로 판정한다.
+  function deriveHostCaps(evidence = {}) {
+    const rows = Array.isArray(evidence.logs) ? evidence.logs : [];
+    const messages = Array.isArray(evidence.messages) ? evidence.messages : [];
+    const observed = Array.isArray(evidence.messages) ? null : evidence.observedPrompt;
+    const firstSystemIndex = observed?.firstSystemIndex ?? messages.findIndex((m) => m?.role === 'system');
+    const hasDialogueBeforeFirstSystem = firstSystemIndex > 0 && (observed
+      ? Boolean(observed.hasDialogueBeforeFirstSystem)
+      : messages.slice(0, firstSystemIndex).some((m) => /^(?:user|assistant|model)$/.test(m?.role)));
+    const hasEpoch = rows.some((r) => parseLogTimestampMs(r?.timestamp) !== null || parseLogTimestampMs(r?.date) !== null);
+    const perm = evidence.permissionState || {};
+    const storage = evidence.pluginStorage;
+    return {
+      logs: {
+        available: evidence.hasFetchLogs ?? (Array.isArray(evidence.logs) ||
+          ['granted', 'denied', 'error'].includes(perm.fetchLogs)),
+        ts: hasEpoch ? 'epoch' : rows.length ? 'none' : 'unknown',
+        truncation: Boolean(evidence.truncation || rows.some((r) =>
+          typeof r?.body === 'string' && hasPocketRisuOmittedMarker(r.body))),
+        nonHttpUrlBreaks: Boolean(evidence.nonHttpUrlBreaks),
+        pipeOrphansPossible: Boolean(evidence.pipeOrphansPossible),
+        capacity: 20,
+        saturated: Boolean(evidence.saturated),
+        continuous: Boolean(evidence.continuous),
+        clockSkew: Boolean(evidence.clockSkew),
+      },
+      storage: {
+        available: typeof storage?.getItem === 'function' && typeof storage?.setItem === 'function',
+        failMode: ['returnsFalse', 'throws'].includes(evidence.failMode) ? evidence.failMode : 'unknown',
+      },
+      perm: {
+        denialSticky: Boolean(evidence.denialSticky),
+        fetchLogs: evidence.hasFetchLogs === false ? 'unavailable' : perm.fetchLogs || 'unknown',
+        replacer: perm.replacer === 'denied' ? 'denied' :
+          (evidence.replacerObserved || observed) ? 'observed' : perm.replacer || 'not_requested',
+      },
+      prompt: {
+        hostContextCut: Boolean(evidence.hostContextCut || observed?.hostContextCut),
+        firstSystemIndex,
+        hasDialogueBeforeFirstSystem,
+        firstSystemHoisted: Boolean(evidence.firstSystemHoisted || observed?.firstSystemHoisted || hasDialogueBeforeFirstSystem),
+      },
+    };
+  }
+
+  function interruptLogObservation(store, reason) {
+    store.observation = null;
+    store.inputAnchor = null;
+    store.diagnostics.observationInterrupted = reason;
+    if (reason !== 'hidden') store.sessionWindow = null;
+    for (const entry of store.mainHistory) {
+      if (entry.timeSource === 'live_observed' || reason === 'clock_jump') entry.timeSource = 'uncertain';
+    }
+  }
+
+  function observeLogWindow(store, prepared, nowMs, opts, valid) {
+    const prev = store.observation;
+    const intervalMs = prev ? nowMs - prev.at : null;
+    const monotonicMs = opts?.monotonicMs;
+    const clockJump = Boolean(opts?.clockJump || (prev && (intervalMs < 0 ||
+      (Number.isFinite(monotonicMs) && Number.isFinite(prev.monotonicMs) &&
+        Math.abs(intervalMs - (monotonicMs - prev.monotonicMs)) > 2000))));
+    const hidden = Boolean(opts?.hidden);
+    const authorized = valid && opts?.authorized !== false && !opts?.scanFailed;
+    const fresh = prepared.filter((r) => !prev?.rowIds.has(r.rowId));
+    const saturated = prepared.length >= 20 && fresh.length === prepared.length;
+    const leadSec = Number.isFinite(opts?.alarmLeadSec) ? opts.alarmLeadSec : 45;
+    const withinBand = prev && intervalMs >= 0 && intervalMs <= Math.min(15000, leadSec * 500);
+    const continuous = Boolean(withinBand && authorized && !hidden && !clockJump && !saturated);
+    const visibleSince = opts?.visibleSince ?? store.visibleSince;
+    const waking = Number.isFinite(visibleSince) && nowMs - visibleSince < 60000;
+    // 과거 백필이나 유휴 재스캔을 서버 시계 오차 표본으로 쓰지 않는다.
+    const offsets = continuous ? fresh.filter((r) => r.rawTs !== null).map((r) => nowMs - r.rawTs) : [];
+    const samples = [...(prev?.offsets || []), ...offsets].slice(-5);
+    const sorted = samples.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    const median = !sorted.length ? null : (sorted[mid] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2;
+    const clockSkew = median !== null && (median < -5000 || median > 120000);
+    const diag = store.diagnostics;
+    diag.saturated = saturated;
+    diag.possibleMissingLogs = Boolean(diag.possibleMissingLogs || (prev && saturated));
+    diag.clockSkew = clockSkew;
+    diag.clockOffsetMs = median;
+    diag.observationInterrupted = '';
+    if (!authorized || hidden || clockJump) {
+      interruptLogObservation(store, clockJump ? 'clock_jump' : hidden ? 'hidden' : 'scan_failed');
+    } else {
+      if (saturated) interruptLogObservation(store, 'saturated');
+      store.observation = { at: nowMs, monotonicMs, rowIds: new Set(prepared.map((r) => r.rowId)), offsets: samples };
+      store.lastScanAt = nowMs;
+    }
+    store.hostCaps = deriveHostCaps({ logs: prepared.map((r) => r.raw), permissionState: store.permissionState,
+      saturated, continuous, clockSkew, failMode: store.storageFailMode, pluginStorage: opts?.pluginStorage,
+      observedPrompt: opts?.observedPrompt,
+      pipeOrphansPossible: diag.pipeFetchLogShiftSuspectCount || diag.pipeFetchLogRescuedCount });
+    return { continuous, intervalMs, waking, hidden, clockJump, clockSkew, saturated, authorized,
+      inputAnchor: opts?.inputAnchor || store.inputAnchor };
+  }
+
+  function resolveLogTimeSource(observation, event) {
+    const { rawTs, firstSeenBodyTs, chatKey } = event;
+    const fallbackTs = rawTs ?? (event.isBackfill ? null : firstSeenBodyTs);
+    const uncertain = { ts: fallbackTs, firstSeenBodyTs, timeSource: 'uncertain', observationLeadMs: 0 };
+    if (!observation.authorized || observation.clockJump || observation.hidden || observation.saturated) return uncertain;
+    if (rawTs != null) {
+      return observation.clockSkew || rawTs > firstSeenBodyTs + 5000 ? uncertain : { ...uncertain, timeSource: 'host' };
+    }
+    if (!observation.continuous || event.isBackfill || !event.isMain || !event.roomMatched || event.truncated) return uncertain;
+    const anchor = observation.inputAnchor;
+    const anchored = anchor?.chatKey === chatKey && Number.isFinite(anchor.ts) &&
+      anchor.ts <= firstSeenBodyTs && firstSeenBodyTs - anchor.ts <= 900000;
+    if (!anchored && observation.waking) return uncertain;
+    return {
+      firstSeenBodyTs, timeSource: 'live_observed',
+      ts: anchored ? Math.min(anchor.ts, firstSeenBodyTs) : firstSeenBodyTs,
+      observationLeadMs: anchored ? 0 : observation.intervalMs,
+    };
+  }
+
+  // 기존 스캔의 최초 관측 시각과 마지막 지연 스윕(약 22초)만 이용한다.
+  const USAGE_WAIT_MS = 25000;
+  function deriveUsageArrival(entry, nowMs = Date.now()) {
+    if (!entry || entry.isError) return { state: 'unknown', label: '집계 대상 없음' };
+    const usage = entry.usage;
+    const first = entry.firstSeenBodyTs;
+    if (hasMeasuredCacheRatio(usage) && !entry.usageSuspicious) {
+      const delayMs = Math.max(0, (entry.counterArrivedAt ?? first) - first) || 0;
+      return { state: 'measured', label: delayMs ? '지연 집계 완료' : '실측', delayMs };
+    }
+    if (entry.usageSuspicious) return { state: 'suspect', label: '카운터 확인 필요' };
+    const inFlight = !usage?.found && (entry.streamRequested || ['empty', 'stream_opaque', 'sse_no_usage'].includes(usage?.mode)) ||
+      (entry.streamRequested && !usage?.outputTokens && usage?.mode === 'measured_sse');
+    const hasStart = Number.isFinite(entry.rawTs);
+    const until = Math.min(first, hasStart ? entry.rawTs : first) + USAGE_WAIT_MS;
+    if (inFlight && nowMs >= first && nowMs < until &&
+        (!entry.isBackfill || hasStart && entry.rawTs <= first + 5000)) {
+      return { state: 'pending', label: '집계 대기 중', until };
+    }
+    return { state: 'unavailable', label: '카운터 미제공' };
+  }
+
   function ingestFetchLogs(store, logs, chatKey, opts) {
+    const previousSeq = store._entrySeq;
     const diag = store.diagnostics || (store.diagnostics = {});
     if (!(store.rescuedOrphanKeys instanceof Set)) store.rescuedOrphanKeys = new Set();
     if (!(store.rescuedSlotIds instanceof Set)) store.rescuedSlotIds = new Set();
     if (!(store.clearedOrphanKeys instanceof Set)) store.clearedOrphanKeys = new Set();
+    const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
+    const prepared = prepareLogWindow(Array.isArray(logs) ? logs : []);
+    const observation = observeLogWindow(store, prepared, nowMs, opts, Array.isArray(logs));
     if (!Array.isArray(logs) || logs.length === 0) {
+      if (observation.authorized && !observation.hidden) store.hasInitialBackfill = true;
+      store.sessionWindow = null;
       diag.rawLogCount = 0;
       diag.collapsedCount = 0;
       diag.emptyBodySkippedCount = 0;
@@ -6827,6 +7588,7 @@
     let added = 0;
     let addedMain = 0;
     let updated = 0;
+    let slotModelHintsDirty = false;
     let recognizedCount = 0;
     let ignoredMediaCount = 0;
     let skippedPluginCount = 0;
@@ -6834,8 +7596,7 @@
     const unrecognizedSamples = [];
 
     const collapseStats = { emptyBodySkippedCount: 0, emptyBodyOrphans: [] };
-    const collapsed = collapseAdjacentDuplicateLogs(logs, collapseStats);
-    const nowMs = Number.isFinite(Number(opts?.nowMs)) ? Number(opts.nowMs) : Date.now();
+    const collapsed = collapseAdjacentDuplicateLogs(logs, collapseStats, prepared);
     const chatDialogueSig =
       opts?.chatDialogueSig && typeof opts.chatDialogueSig === 'object'
         ? opts.chatDialogueSig
@@ -6846,7 +7607,7 @@
     // 배치 전체 타임스탬프 분포로 진짜 시계 오차(batchClockSkew) vs 단순 과거 1건 정확 분리!
     let batchMaxRawTs = null;
     for (const item of collapsed) {
-      const tsCand = parseLogTimestampMs(item?.log?.timestamp ?? item?.log?.date);
+      const tsCand = item.rawTs;
       if (tsCand != null && tsCand > 0 && (batchMaxRawTs == null || tsCand > batchMaxRawTs)) {
         batchMaxRawTs = tsCand;
       }
@@ -6880,7 +7641,14 @@
     const batchClockSkew = Boolean(
       batchMaxRawTs != null && Math.abs(nowMs - batchMaxRawTs) > 3600000 && !storeHasHealthyClock
     );
+    // 공개 호스트 창은 빈 방/placeholder에서도 항상 chatDialogueSig(없으면 null)를 전달한다.
+    // 방별로 이미 분리된 구 CoreAPI 입력은 기존 계약을 유지한다.
+    const sharedWindow = Boolean(opts && ('chatDialogueSig' in opts || 'chatObj' in opts || opts.sharedWindow));
+    const scopedChatId = !opts?.sharedWindow && !safeChatKey.includes(':') && opts?.chatObj?.id === safeChatKey;
     const hintRecMap = opts?.observedModelHintRecMap instanceof Map ? opts.observedModelHintRecMap : null;
+    const emitCandidates = [];
+    const foreignBackfillPairs = new Set();
+    let previousUnowned = null;
     const releaseExistingHint = (entry) => {
       if (!entry) return;
       const rec = (hintRecMap ? hintRecMap.get(entry.chatKey) : null) || opts?.observedModelHintRec || null;
@@ -6912,7 +7680,7 @@
           if (mPre.status === 'matched') {
             hasChatObjMatchedInBatch = true;
             firstMatchedChatObjIdx = preIdx;
-            const tsPre = parseLogTimestampMs(log.timestamp ?? log.date);
+            const tsPre = collapsed[preIdx].rawTs;
             firstMatchedChatObjTs = tsPre != null && tsPre > 0 ? tsPre : null;
             break;
           }
@@ -6921,6 +7689,7 @@
     }
 
     const seenOrdinal = {};
+    const seenBodies = new Set((store.history || []).map((entry) => entry.bodyFingerprint));
     const existingBySlotId = new Map();
     for (const h of store.mainHistory || []) {
       if (h.slotId) existingBySlotId.set(h.slotId, { entry: h, container: 'main', lane: null });
@@ -6957,15 +7726,10 @@
       });
     }
 
-    const preSeenOrdinal = {};
-    for (let preIdx = 0; preIdx < collapsed.length; preIdx++) {
-      const { fp, log, rawOrderIdx } = collapsed[preIdx];
-      const ord = (preSeenOrdinal[fp] = (preSeenOrdinal[fp] || 0) + 1);
-      if ((store.clearWatermarkCounts[fp] || 0) >= ord) continue;
-      const slotId = `${fp}#${ord}`;
+    for (const { fp, log, rawOrderIdx, eventKey, ordinal, slotId, rawTs: logTs } of collapsed) {
+      if ((store.clearWatermarkCounts[eventKey] || 0) >= ordinal) continue;
       const existingRef = existingBySlotId.get(slotId);
-      const logTs = parseLogTimestampMs(log.timestamp ?? log.date);
-      const logHasRealTs = logTs != null && logTs > 0;
+      const logHasRealTs = logTs !== null;
 
       if (existingRef) {
         const ex = existingRef.entry;
@@ -7030,6 +7794,12 @@
         const isDirectHttpErr = typeof log.status === 'number' && log.status >= 400;
         const isResolved = Boolean(directU.found || directU.mode === 'api_error' || isDirectHttpErr);
         const isTrunc = Boolean(cePre.req.truncatedRawOnly);
+        if (sharedWindow && !isBackfill && !isDirectHttpErr && directU.mode !== 'api_error' &&
+            matchesVerifiedEmit(cePre.req, opts?.observedModelHintRec, logTs, nowMs, batchClockSkew)) {
+          const conflict = hintRecMap && [...hintRecMap].some(([key, rec]) =>
+            key !== safeChatKey && matchesVerifiedEmit(cePre.req, rec, logTs, nowMs, batchClockSkew));
+          if (!conflict) emitCandidates.push(slotId);
+        }
         const hasMm =
           isTrunc ||
           cePre.req.segments.some((s) => s.role === 'explicit_cache' || /\[(?:inlineData|image_url|image|document):/.test(s.text));
@@ -7080,19 +7850,36 @@
     let needsHistoryRebuild = false;
 
     for (let itemIdx = 0; itemIdx < collapsed.length; itemIdx++) {
-      const { fp, log } = collapsed[itemIdx];
-      const ord = (seenOrdinal[fp] = (seenOrdinal[fp] || 0) + 1);
-      // Clear 워터마크 이하의 과거 로그는 영구 스킵 (초기화 후 부활 차단)
-      if ((store.clearWatermarkCounts[fp] || 0) >= ord) continue;
+      const { fp, log, eventKey, ordinal, slotId, rawTs } = collapsed[itemIdx];
+      const isReroll = seenBodies.has(fp);
+      seenBodies.add(fp);
+      seenOrdinal[eventKey] = ordinal;
+      if ((store.clearWatermarkCounts[eventKey] || 0) >= ordinal) continue;
 
-      const slotId = `${fp}#${ord}`;
       const existingRef = existingBySlotId.get(slotId);
       if (existingRef) {
         const existing = existingRef.entry;
         recognizedCount++;
-        // 이미 usage.found === true 또는 에러로 종결된 엔트리는 JSON/SSE 재파싱 0ms 스킵!
-        if (existing.usage?.found || existing.isError) continue;
+        if (existing.isLikelyMain) {
+          const request = store.fastParseCache.get(fp)?.req;
+          previousUnowned = existing.roomConfidence === 'unresolved' && request && !existing.isError && !request.truncatedRawOnly
+            ? { ...buildLaneSignature(request), slotId } : null;
+        }
+        if (existing.isError) continue;
+        // 이미 입력만 보고된 SSE 슬롯에도 최종 read/비용이 도착할 수 있다.
+        const responseKey = usageRevisionKey(log.response);
+        const httpFailed = typeof log.status === 'number' && log.status >= 400;
+        if (!httpFailed && existing.usage?.found && existing._usageRevision === responseKey) continue;
         let usage = parseResponseUsage(log.response);
+        existing._usageRevision = responseKey;
+        if (!httpFailed && usage.mode !== 'api_error') {
+          if ((existing.usage?.found && (usage.found || hasCacheUpdate(usage))) ||
+              (usage.found && hasCacheUpdate(existing.usage))) {
+            usage = mergeUsageRevision(existing.usage, usage);
+          } else if (existing.usage?.found) {
+            continue;
+          }
+        }
         let rescuedHitForExisting = null;
         if (
           !usage.found &&
@@ -7245,6 +8032,8 @@
         }
 
         if (usage.found) {
+          if (!Number.isFinite(existing.usageObservedAt)) existing.usageObservedAt = nowMs;
+          if (!Number.isFinite(existing.counterArrivedAt) && hasMeasuredCacheRatio(usage)) existing.counterArrivedAt = nowMs;
           existing.usage = usage;
           if (rescuedHitForExisting) {
             existing.usageRescued = true;
@@ -7344,16 +8133,13 @@
 
       const isHttpError = typeof log.status === 'number' && log.status >= 400;
       const isError = isHttpError || usage.mode === 'api_error';
-      const isReroll = ord > 1;
       const isTruncatedRawOnly = Boolean(req.truncatedRawOnly);
       const hasMultimodal =
         isTruncatedRawOnly ||
         req.segments.some((s) => s.role === 'explicit_cache' || /\[(?:inlineData|image_url|image|document):/.test(s.text));
       const usageSuspicious = checkUsageSuspicious(usage, req.estTokens, hasMultimodal);
 
-      const rawTs = parseLogTimestampMs(log.timestamp ?? log.date);
-      const hasRealLogTs = rawTs != null && rawTs > 0;
-      const entryTs = hasRealLogTs ? rawTs : isBackfill ? null : Date.now();
+      const hasRealLogTs = rawTs !== null;
 
       // Main 후보일 경우 기존 메인 레인 매칭 + 화이트리스트 2중 판별 + Tier 5 격리 판별 (에러 요청도 보조 플러그인 여부는 정확히 분리!)
       let prevMain = null;
@@ -7453,7 +8239,10 @@
           !isTruncatedRawOnly &&
           chatMatch.status === 'mismatch' &&
           (!isBackfill || (hasChatObjMatchedInBatch && !isPriorForeignRoomBackfill));
-        const isWhitelistedMain = isBeforeReqWhitelisted || isChatObjWhitelisted;
+        const foreignPair = isBackfill && chatMatch.status === 'mismatch' && !isTruncatedRawOnly
+          ? backfillDialogueKey(req) : '';
+        if (foreignPair && isPriorForeignRoomBackfill && !isError) foreignBackfillPairs.add(foreignPair);
+        const isWhitelistedMain = isBeforeReqWhitelisted || isChatObjWhitelisted || foreignBackfillPairs.has(foreignPair);
 
         // Tier 5A-Exact (최우선 플러그인 귀속): 이미 플러그인 레인으로 식별된 정확한 normInstFullHash는
         // 최근 RP 대화를 일부 인용하더라도 2차 chatObj 화이트리스트에 가로채이지 않도록 선행 평가!
@@ -7566,7 +8355,7 @@
         if (!isTruncatedRawOnly && req.laneKind === 'main' && !isWhitelistedMain && matchedLaneIdx === -1 && !req.overrideRole && !req.hasPrevResp) {
           const hasActiveMultiTurnMain =
             Array.isArray(lanes) && lanes.some((ln) => (ln.assistantTurns || 0) >= 1 || (ln.segmentCount || 0) >= 4);
-          const latestMainEntry = (store.mainHistory || []).find((h) => !h.isError && h.chatKey === safeChatKey);
+          const latestMainEntry = (store.mainHistory || []).find((h) => !h.isError && hasRoomEvidence(h) && h.chatKey === safeChatKey);
           if (
             hasActiveMultiTurnMain &&
             hasRealLogTs &&
@@ -7620,6 +8409,28 @@
         continue;
       }
 
+      const uniqueEmit = emitCandidates.length === 1 && emitCandidates[0] === slotId;
+      const explicitConflict = Boolean(chatDialogueSig?.chatId && safeChatKey.includes(':') &&
+        !safeChatKey.endsWith(':' + chatDialogueSig.chatId));
+      const evidence = !explicitConflict && safeChatKey !== 'default' &&
+        (uniqueEmit || (chatMatch.independentCount || 0) >= 2 ||
+          (req.laneKind === 'main' && matchesExactDialogue(req, chatDialogueSig)));
+      // 구 단일 chat.id 입력에서 구조가 잘린 응답은 기존 실측 전용 경로만 보존한다.
+      const roomConfidence = !sharedWindow || (scopedChatId && isTruncatedRawOnly) ? undefined : evidence ? 'matched' :
+        explicitConflict || chatMatch.status === 'mismatch' ? 'conflicting' : 'unresolved';
+      const roomOwned = roomConfidence == null || roomConfidence === 'matched';
+      const unownedMain = req.laneKind === 'main' && !roomOwned;
+      if (unownedMain) {
+        // 미귀속 요청은 같은 배치의 인접한 동일 레인끼리만 세션 표시용으로 비교한다.
+        // 방별 기준선·로어·보정·경보에는 절대 연결하지 않는다.
+        const prior = previousUnowned;
+        previousUnowned = roomConfidence === 'unresolved' ? laneSig : null;
+        prevMain = prior && previousUnowned && findMatchingMainLane([prior], laneSig) === 0 ? prior : null;
+        laneSig = null;
+      } else if (req.laneKind === 'main') {
+        previousUnowned = null;
+      }
+
       let diff = null;
       let rawMetaDiag = null;
       let pluginLaneObj = null;
@@ -7665,7 +8476,7 @@
         diff = computePrefixDiff(prevMain ? prevMain.segments : null, req.segments, {
           format: req.format,
           lastBpIdx: req.lastBpIdx,
-          lorebookEntries,
+          lorebookEntries: roomOwned ? lorebookEntries : null,
           laneKind: 'main',
           customLtmRules: opts?.customLtmRules || null,
         });
@@ -7682,7 +8493,9 @@
         burstGroupId = matchRes.burstGroupId;
         const prevBase = pluginLaneObj.baselineByChat.get(safeChatKey) || null;
         displacedPluginBaseline = prevBase;
-        diff = computePrefixDiff(prevBase ? prevBase.segments : null, req.segments, {
+        // 미귀속 기준선의 직전 스니펫을 같은 키의 확인된 요청으로 넘기지 않는다.
+        const comparableBase = prevBase && prevBase.roomOwned === roomOwned ? prevBase.segments : null;
+        diff = computePrefixDiff(comparableBase, req.segments, {
           format: req.format,
           lastBpIdx: req.lastBpIdx,
           lorebookEntries: null,
@@ -7694,7 +8507,7 @@
       }
 
       let resolvedObservedModelHint = '';
-      if (!isError && !isBackfill && req.laneKind === 'main') {
+      if (roomOwned && !isError && !isBackfill && req.laneKind === 'main') {
         const hintRec = opts?.observedModelHintRec;
         if (hintRec && typeof hintRec === 'object' && !hintRec.consumedSlotId && Number.isFinite(Number(hintRec.ts))) {
           const recTs = Number(hintRec.ts);
@@ -7738,14 +8551,23 @@
 
       const seq = ++store._entrySeq;
       const entry = {
-        id: `${Date.now().toString(36)}_${fnv1aHex(slotId + Math.random())}`,
+        id: slotId,
         _seq: seq,
         slotId,
+        bodyFingerprint: fp,
+        _usageRevision: usageRevisionKey(log.response),
         logKey: req.bodyHash,
-        ts: entryTs,
+        isBackfill,
+        usageObservedAt: usage.found ? nowMs : null,
+        counterArrivedAt: hasMeasuredCacheRatio(usage) ? nowMs : null,
+        ...resolveLogTimeSource(observation, { rawTs, isBackfill, firstSeenBodyTs: nowMs,
+          isMain: req.laneKind === 'main' && !isError, roomMatched: roomConfidence === 'matched',
+          chatKey: safeChatKey, truncated: isTruncatedRawOnly }),
         rawTs: hasRealLogTs ? rawTs : null,
         hasRealLogTs,
-        chatKey: safeChatKey,
+        chatKey: unownedMain ? null : safeChatKey,
+        roomConfidence,
+        mutationEligible: false,
         urlHost: (() => {
           try {
             return new URL(log.url).host;
@@ -7767,6 +8589,11 @@
         cacheBreakpointCount: req.cacheBreakpointCount,
         hasExplicitCache: Boolean(req.hasExplicitCache),
         cacheRetention: req.cacheRetention || null,
+        cacheBoundary: req.cacheBoundary || null,
+        boundaryEvent: isTruncatedRawOnly || req.cacheBoundary?.unknown ? 'cache_boundary_unknown' : diff?.boundaryEvent || null,
+        windowSaturated: observation.saturated,
+        observedAssistOff: Boolean(!isBackfill && observation.continuous && opts?.assistConfig?.enabled === false &&
+          roomConfidence === 'matched'),
         cacheControlTtl: req.cacheControlTtl,
         hasTopLevelCacheControl: Boolean(req.hasTopLevelCacheControl),
         hasMixedCacheControlTtl: Boolean(req.hasMixedCacheControlTtl),
@@ -7806,8 +8633,12 @@
         diff,
       };
 
+      if (entry.isLikelyMain && !isError && roomOwned && observation.inputAnchor?.chatKey === safeChatKey) {
+        observation.inputAnchor = null;
+        store.inputAnchor = null;
+      }
       if (!isError && !isTruncatedRawOnly && req.laneKind === 'main' && prevMain) {
-        entry._displacedLane = prevMain;
+        if (roomOwned) entry._displacedLane = prevMain;
         const prevEntry = prevMain.slotId
           ? (store.mainHistory || []).find((h) => h && h.slotId === prevMain.slotId)
           : null;
@@ -7828,7 +8659,7 @@
         }
         if (!isError) {
           if (!isTruncatedRawOnly) {
-            setLru(pluginLaneObj.baselineByChat, safeChatKey, { slotId, segments: req.segments }, MAX_PLUGIN_CHATS_LRU);
+            setLru(pluginLaneObj.baselineByChat, safeChatKey, { slotId, segments: req.segments, roomOwned }, MAX_PLUGIN_CHATS_LRU);
           }
           pluginLaneObj.lastMainSeq = store.mainTurnSeq;
           pluginLaneObj.lastUserContextHash = req.pluginSig?.userContextHash || '';
@@ -7858,6 +8689,13 @@
           store.mainHistory.length = MAX_HISTORY_ITEMS;
         }
         if (!isError && entry.isLikelyMain && entry.laneKind !== 'plugin') {
+          if (recordSlotModelHint(store, entry, nowMs)) {
+            slotModelHintsDirty = true;
+          }
+          if (roomConfidence === 'matched' && isTrustedRamChatKey(safeChatKey)) {
+            entry.bardWiki = req.segments.some((s) => containsBardWikiMaterial(s.text));
+            entry.genericPre = observeGenericWire(store, safeChatKey, entry, req, opts);
+          }
           addedMain++;
         }
         if (!isError && laneSig && !isTruncatedRawOnly) {
@@ -7900,23 +8738,29 @@
     }
     store.clearWatermarkCounts = nextWm;
 
+    pairFreshWireRows(store, opts?.assistEmit, previousSeq, opts?.customLtmRules);
     store.hasInitialBackfill = true;
-    store.lastScanAt = Date.now();
+    store.lastScanAt = nowMs;
+    if (addedMain > 0) {
+      store.sessionWindow = sharedWindow && !chatDialogueSig?.usableCount && observation.authorized
+        ? { view: safeChatKey, ids: new Set(collapsed.map((r) => r.slotId)) } : null;
+    }
     diag.rawLogCount = logs.length;
     diag.collapsedCount = collapsed.length;
     diag.emptyBodySkippedCount = collapseStats.emptyBodySkippedCount || 0;
     diag.pipeFetchLogShiftSuspectCount = pipeFetchLogShiftSuspectCount;
     diag.pipeFetchLogRescuedCount = pipeFetchLogRescuedCount;
+    store.hostCaps.logs.pipeOrphansPossible = Boolean(pipeFetchLogShiftSuspectCount || pipeFetchLogRescuedCount);
     diag.recognizedCount = recognizedCount;
     diag.ignoredMediaCount = ignoredMediaCount;
     diag.skippedPluginCount = skippedPluginCount;
     diag.unrecognizedCount = unrecognizedCount;
     diag.unrecognizedSamples = unrecognizedSamples;
-    return { added, addedMain, updated };
+    return { added, addedMain, updated, slotModelHintsDirty };
   }
 
   function enrichEntryWithLorebooks(entry, lorebookEntries) {
-    if (!entry || !entry.isLikelyMain || entry.laneKind === 'plugin') {
+    if (!entry || !entry.isLikelyMain || entry.laneKind === 'plugin' || !hasRoomEvidence(entry)) {
       return false;
     }
     if (!entry.diff || !entry.diff.firstDiff || entry.diff.afterBreakpoint || entry.diff.culpritLorebook) {
@@ -8002,6 +8846,8 @@
     const out = [
       `${prefix}: 상태=${diagnostics.lastScanStatus || '-'}, ${rawLabel}=${diagnostics.rawLogCount ?? 0}건, 병합=${diagnostics.collapsedCount ?? 0}건, 빈 바디 스킵=${diagnostics.emptyBodySkippedCount ?? 0}건, LLM인식=${diagnostics.recognizedCount ?? 0}건, 비채팅 제외: ${diagnostics.ignoredMediaCount ?? 0}건, 미인식=${diagnostics.unrecognizedCount ?? 0}건${shiftTxt}${hookTxt}`,
     ];
+    if (diagnostics.possibleMissingLogs) out.push('- 로그 창 포화 · 일부 요청 기록 누락 가능');
+    if (diagnostics.clockSkew) out.push('- 기기와 요청 시각 차이 감지 · 만료 알림 보류');
     if (opts?.includeExtras) {
       if (diagnostics.lastScanError) {
         out.push(`- 마지막 스캔 오류: ${redactSensitiveText(diagnostics.lastScanError)}`);
@@ -8013,20 +8859,62 @@
     return out;
   }
 
+  function formatFlagshipConsultFacts(history, chatKey, diagnostics, opts) {
+    const vm = buildFlagshipViewModel({
+      history, chatKey, diagnostics: diagnostics || {}, nowMs: opts?.nowMs,
+      telemetry: opts?.assistTelemetry, assistConfig: opts?.assistConfig, hostCaps: opts?.store?.hostCaps,
+      promptCaps: {}, // 세션 공용 로그에는 다른 방에서 관측한 보정 정보가 남아 있을 수 있다.
+    });
+    const d = vm.diagnostics;
+    const { room, session, unattributed, otherRooms } = vm.counts;
+    const lines = ['- 요청 귀속 · 세션 ' + session + '건 / 이 방 ' + room + '건 / 다른 방 ' + otherRooms + '건 / 미귀속 ' + unattributed + '건'];
+    if (!vm.hasLatest) return lines;
+    lines.push('- 전송 검증 · ' + d.wireStatus + ' (' + d.wire + ') · ' + vm.counterLabel + ' · ' + vm.timeLabel,
+      '- 적용 내역 · ' + d.applied,
+      '- 앞쪽 구간 · ' + d.shadow + ' / 캐시 경계 · ' + (d.boundaryEvent || d.boundary));
+    if (d.firstSystemHoisted) lines.push('- #416 후행 시스템 승격 위험 · 데이터 보정 차단');
+    if (vm.retention.retention) lines.push('- prompt_cache_retention 요청값 ' + vm.retention.retention + ' · 실제 유지 시간 미확정');
+    const top = vm.preview.top;
+    if (top) {
+      const source = top.channel === 'original' ? '원본' : '전송 근사';
+      lines.push('- What-If (' + source + ') · ' + PREVIEW_MODULES[top.module] + ' · 문자 ' +
+        formatPct(top.before.prefixMatchPct) + ' → ' + formatPct(top.after.prefixMatchPct) +
+        ' / 다음 변동 지점 ' + vm.preview.next + ' / 잔여 ' + flagshipTokens(top.after.prevTailEstTokens));
+    }
+    return lines;
+  }
+
+  function roomExportRows(rows, chatKey) {
+    const selected = chatKey && chatKey !== 'default';
+    return rows.filter((e) => e.roomConfidence == null ? !selected || !e.chatKey || e.chatKey === chatKey :
+      selected && e.roomConfidence === 'matched' && e.chatKey === chatKey);
+  }
+
+  function pluginExclusionNotes(store, lane, chatKey) {
+    // 같은 방 키로 수집됐지만 귀속되지 않은 요청은 건수와 고정된 분류 사유만 공유한다.
+    const skipped = (lane?.history || store?.history || []).filter(row =>
+      row.laneKind === 'plugin' && row.chatKey === chatKey && !hasRoomEvidence(row));
+    if (!skipped.length) return [];
+    const mismatch = skipped.filter(row => row.auxReason === 'chat_context_mismatch').length;
+    return ['- 방을 확인할 수 없는 플러그인 요청 ' + skipped.length + '건 제외' +
+      (mismatch ? ' (chat_context_mismatch ' + mismatch + '건)' : '')];
+  }
+
   function buildSafeDiagnosticReport(history, status, config, activeChatKey, diagnostics, opts) {
     const scope = opts?.scope || 'main';
     const storeRef = opts?.store || null;
     const laneRef = opts?.lane || null;
 
     if (scope === 'plugin_summary' && storeRef) {
-      const sum = computePluginSummaryMetrics(storeRef);
+      const sum = computePluginSummaryMetrics(storeRef, activeChatKey || 'default');
       const lines = [
         `[캐시 감시관 안쨩 v${PLUGIN_VERSION} 플러그인 요약 진단 (본문·사설 주소 마스킹됨)]`,
         `- 활성 플러그인 레인: ${sum.laneCount}개 · 누적 호출: ${sum.totalCalls}회`,
-        `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (${formatNumber(sum.totalCachedTokens)} / ${formatNumber(sum.totalPromptTokens)} tok)`,
-        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}` : ''} · 추정 절감: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
+        `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (${formatNumber(sum.totalCachedTokens)} / ${formatNumber(sum.totalMeasuredPrompt)} tok)`,
+        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}` : ''} · 추정 절감: ${sum.weightedHitPct == null ? '미측정' : formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
       lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: false, includeHook: false, includeExtras: false }));
+      lines.push(...pluginExclusionNotes(storeRef, null, activeChatKey));
       if (sum.parallelPrefixHints.length > 0) {
         lines.push(`- 병렬 캐시 최적화 권고: ${redactSensitiveText(sum.parallelPrefixHints[0].optimizationHint)}`);
       }
@@ -8047,11 +8935,12 @@
         : []
       : (history || []).filter((h) => h.isLikelyMain);
     const hasScopedKey = Boolean(activeChatKey && activeChatKey !== 'default');
-    const scoped = hasScopedKey && !isPluginLaneScope ? sourceTurns.filter((h) => h.chatKey === activeChatKey) : sourceTurns;
+    const scoped = roomExportRows(sourceTurns, activeChatKey);
+    if (isPluginLaneScope) status = evaluateGuardStatus(scoped, config, activeChatKey, { scope: 'plugin' });
     const isCrossChatFallback = hasScopedKey && !isPluginLaneScope && scoped.length === 0 && sourceTurns.length > 0;
-    const mainTurns = (scoped.length > 0 ? scoped : sourceTurns).slice(0, 5);
-    const scopeTitle = isPluginLaneScope ? `플러그인 레인 [${redactSensitiveText(laneRef.displayName)}] 진단 요약` : '진단 요약';
-    const useChatScope = !isPluginLaneScope && (status.chatMeasuredCount || 0) > 0;
+    const mainTurns = scoped.slice(0, 5);
+    const scopeTitle = isPluginLaneScope ? `플러그인 레인 [${safePluginLaneName(laneRef)}] 진단 요약` : '진단 요약';
+    const useChatScope = !isPluginLaneScope && (status.chatUsageCount ?? status.chatMeasuredCount ?? 0) > 0;
     const effSavedUsd = useChatScope ? (status.chatSavedUsd ?? status.totalSavedUsd ?? 0) : (status.totalSavedUsd ?? 0);
     const effNetSavedUsd = useChatScope ? (status.chatNetSavedUsd ?? status.totalNetSavedUsd ?? 0) : (status.totalNetSavedUsd ?? 0);
     const effWriteExtraUsd = useChatScope ? (status.chatWriteExtraUsd ?? status.totalWriteExtraUsd ?? 0) : (status.totalWriteExtraUsd ?? 0);
@@ -8060,11 +8949,13 @@
     const lines = [
       `[캐시 감시관 안쨩 v${PLUGIN_VERSION} ${scopeTitle} (본문·사설 주소 마스킹됨)]`,
       `- 상태: ${redactSensitiveText(status.shortTitle)}`,
-      `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : '미측정(스트리밍)'}`,
+      `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : status.hasOpaqueStream ? '미측정(스트리밍)' : '미측정'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
-      `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${formatUsd(effSavedUsd)}${effWriteExtraUsd > 0.0001 ? ` (순절감 ${formatUsd(effNetSavedUsd)})` : ''}${effUncachedUsd > 0.00001 ? ` · ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
+      `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${(useChatScope ? status.chatMeasuredCount : status.totalMeasuredCount) === 0 ? '미측정' : formatUsd(effSavedUsd)}${effWriteExtraUsd > 0.0001 ? ` (순절감 ${formatUsd(effNetSavedUsd)})` : ''}${effUncachedUsd > 0.00001 ? ` · ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
     ];
     lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: false, includeHook: true, includeExtras: true }));
+    lines.push(...pluginExclusionNotes(storeRef, isPluginLaneScope ? laneRef : null, activeChatKey));
+    if (!isPluginLaneScope) lines.push(...formatFlagshipConsultFacts(sourceTurns, activeChatKey, diagnostics, opts));
     if (!isPluginLaneScope && opts?.assistSummary) {
       lines.push(`- 캐시 보정(안쨩): ${redactSensitiveText(opts.assistSummary)}`);
     }
@@ -8088,14 +8979,16 @@
     }
     lines.push(
       isCrossChatFallback
-        ? `- 최근 ${mainTurns.length}턴 요약 (현재 채팅방 0건 — 다른 채팅방 최근 기록 참고):`
+        ? '- 현재 채팅방 기록 0건 · 다른 방의 상세 기록은 생략합니다.'
         : `- 최근 ${mainTurns.length}턴 요약:`
     );
     for (let i = 0; i < mainTurns.length; i++) {
       const t = mainTurns[i];
       const uTxt = t.isError
         ? `오류(HTTP ${t.status ?? '?'})`
-        : t.usage?.found
+        : t.usage?.found && !hasMeasuredCacheRatio(t.usage)
+          ? '캐시 적중률 미측정'
+          : t.usage?.found
           ? `실측 ${formatPct(t.usage.hitPct)} (토큰 ${formatNumber(t.usage.cachedTokens)}/${formatNumber(t.usage.promptTokens)})${t.usageRescued ? ' [밀림 복구]' : ''}`
           : t.usage?.mode === 'stream_opaque'
             ? '스트리밍(응답 미기록)'
@@ -8128,7 +9021,7 @@
       );
     }
     if (!isPluginLaneScope && storeRef?.pluginLanes instanceof Map && storeRef.pluginLanes.size > 0) {
-      const pSum = computePluginSummaryMetrics(storeRef);
+      const pSum = computePluginSummaryMetrics(storeRef, activeChatKey || 'default');
       lines.push(
         `- 분리된 플러그인 레인: ${pSum.laneCount}개 (${pSum.totalCalls}회, 가중 적중률 ${pSum.weightedHitPct != null ? formatPct(pSum.weightedHitPct) : '미측정'}, 추정 지출 ${formatUsd(pSum.totalSpendUsd)})`
       );
@@ -8136,7 +9029,7 @@
     return lines.join('\n');
   }
 
-  function formatSegmentLayoutForExport(segMap) {
+  function formatSegmentLayoutForExport(segMap, hideFirstSystem = false, hideHeaders = false) {
     if (!Array.isArray(segMap) || segMap.length === 0) return [];
     const out = [];
     let chatRun = null;
@@ -8155,7 +9048,7 @@
       const idx1 = (s.idx ?? 0) + 1;
       const est = s.estTokens ?? Math.max(1, Math.round((s.chars || 0) / 2.5));
       const safeHeaderHint =
-        s.hasDynamicTail && s.role === 'user'
+        hideHeaders || (s.hasDynamicTail && s.role === 'user') || (hideFirstSystem && idx1 === 1)
           ? ''
           : s.headerHint
             ? sanitizeStructuralHeaderHint(s.headerHint, s.role)
@@ -8203,7 +9096,7 @@
       const flagStr = flags.length > 0 ? ` [${flags.join(' · ')}]` : '';
       const hdrStr = safeHeaderHint ? ` | 헤더: ${formatMdInlineCode(safeSlice(safeHeaderHint, 64))}` : '';
       out.push(
-        `  - #${idx1} ${redactSensitiveText(s.label || s.role)} (${s.role}, ~${formatNumber(est)} tok, ${formatNumber(s.chars || 0)}자)${flagStr}${hdrStr}`
+        `  - #${idx1} ${redactSensitiveText(hideHeaders ? s.role : s.label || s.role)} (${s.role}, ~${formatNumber(est)} tok, ${formatNumber(s.chars || 0)}자)${flagStr}${hdrStr}`
       );
     }
     flushChatRun();
@@ -8260,7 +9153,7 @@
 
     // 1) 전체 플러그인 요약 전용 감사 Export
     if (scope === 'plugin_summary' && storeRef) {
-      const sum = computePluginSummaryMetrics(storeRef);
+      const sum = computePluginSummaryMetrics(storeRef, activeChatKey || 'default');
       const pSavePct =
         sum.totalUncachedSpendUsd > 0.00001 && sum.totalNetSavedUsd > 0
           ? Math.round((sum.totalNetSavedUsd / sum.totalUncachedSpendUsd) * 100)
@@ -8275,10 +9168,11 @@
         '',
         '## 1. 플러그인 전체 요약',
         `- 활성 플러그인 레인: ${sum.laneCount}개 · 누적 호출: ${sum.totalCalls}회`,
-        `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (cached ${formatNumber(sum.totalCachedTokens)} / prompt ${formatNumber(sum.totalPromptTokens)} tok)`,
-        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}${pSavePct > 0 ? ` (-${pSavePct}%)` : ''}` : ''} · 추정 절감액: ${formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
+        `- 플러그인 가중 캐시 적중률: ${sum.weightedHitPct != null ? formatPct(sum.weightedHitPct) : '미측정'} (cached ${formatNumber(sum.totalCachedTokens)} / prompt ${formatNumber(sum.totalMeasuredPrompt)} tok)`,
+        `- 플러그인 추정 총지출: ${formatUsd(sum.totalSpendUsd)}${sum.totalUncachedSpendUsd > 0.00001 ? ` / 비캐시 가정 ${formatUsd(sum.totalUncachedSpendUsd)}${pSavePct > 0 ? ` (-${pSavePct}%)` : ''}` : ''} · 추정 절감액: ${sum.weightedHitPct == null ? '미측정' : formatUsd(sum.totalSavedUsd)}${(sum.totalWriteExtraUsd || 0) > 0.0001 ? ` (쓰기 추가 ${formatUsd(sum.totalWriteExtraUsd)} · 순절감 ${formatUsd(sum.totalNetSavedUsd)})` : ''}`,
       ];
       lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: true, includeHook: false, includeExtras: false }));
+      lines.push(...pluginExclusionNotes(storeRef, null, activeChatKey));
       if (sum.parallelPrefixHints.length > 0) {
         lines.push('', '## 2. 병렬 프리픽스 역전 감지 (핵심 최적화 포인트)');
         for (const h of sum.parallelPrefixHints) {
@@ -8309,12 +9203,14 @@
       ? (Array.isArray(laneRef.history) ? laneRef.history : []).filter((h) => !h.isError)
       : allItems.filter((h) => h.isLikelyMain && !h.isError);
     const hasScopedKey = Boolean(activeChatKey && activeChatKey !== 'default');
-    const scoped = hasScopedKey && !isPluginLaneScope ? allEligible.filter((h) => h.chatKey === activeChatKey) : allEligible;
+    const scoped = roomExportRows(allEligible, activeChatKey);
+    if (isPluginLaneScope) status = evaluateGuardStatus(scoped, config, activeChatKey, { scope: 'plugin' });
     const isCrossChatFallback = hasScopedKey && !isPluginLaneScope && scoped.length === 0 && allEligible.length > 0;
-    const mainTurns = (scoped.length > 0 ? scoped : allEligible).slice(0, 5);
-    const auxOrError = isPluginLaneScope ? [] : allItems.filter((h) => !h.isLikelyMain || h.isError).slice(0, 5);
+    const mainTurns = scoped.slice(0, 5);
+    const auxOrError = isPluginLaneScope ? [] : roomExportRows(allItems, activeChatKey).filter((h) => !h.isLikelyMain || h.isError).slice(0, 5);
 
-    const useChatScope = !isPluginLaneScope && (status.chatMeasuredCount || 0) > 0;
+    const useChatScope = !isPluginLaneScope && (status.chatUsageCount ?? status.chatMeasuredCount ?? 0) > 0;
+    const cacheUnknown = (useChatScope ? status.chatMeasuredCount : status.totalMeasuredCount) === 0;
     const effSavedTokens = useChatScope ? (status.chatSavedTokens ?? status.totalSavedTokens ?? 0) : (status.totalSavedTokens ?? 0);
     const effSavedUsd = useChatScope ? (status.chatSavedUsd ?? status.totalSavedUsd ?? 0) : (status.totalSavedUsd ?? 0);
     const effNetSavedUsd = useChatScope ? (status.chatNetSavedUsd ?? status.totalNetSavedUsd ?? 0) : (status.totalNetSavedUsd ?? 0);
@@ -8326,7 +9222,7 @@
 
     const lines = [
       isPluginLaneScope
-        ? `# 캐시 감시관 안쨩 v${PLUGIN_VERSION} — 플러그인 레인 [${redactSensitiveText(laneRef.displayName)}] KV 캐시 프로파일링 로그`
+        ? `# 캐시 감시관 안쨩 v${PLUGIN_VERSION} — 플러그인 레인 [${safePluginLaneName(laneRef)}] KV 캐시 프로파일링 로그`
         : `# 캐시 감시관 안쨩 v${PLUGIN_VERSION} — AI 상담용 프롬프트 캐시 진단 로그`,
       '',
       isPluginLaneScope
@@ -8345,7 +9241,7 @@
       `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : '미측정 (스트리밍 응답 미기록 또는 기준 턴)'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
       `- 연속 저적중 경보: ${status.lowStreak} / ${config.cacheWarnStreak}턴 (기준 ${config.cacheWarnPct}% 미만)`,
-      `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${formatNumber(effSavedTokens)} tok · 추정 절감액: ${formatUsd(effSavedUsd)}${effUncachedUsd > 0.00001 ? ` · 지출: ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}` : ''}${effWriteExtraUsd > 0.0001 ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
+      `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${cacheUnknown ? '미측정' : formatNumber(effSavedTokens) + ' tok'} · 추정 절감액: ${cacheUnknown ? '미측정' : formatUsd(effSavedUsd)}${effUncachedUsd > 0.00001 ? ` · 지출: ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}` : ''}${effWriteExtraUsd > 0.0001 ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
     ];
 
     if (status.noCacheControlWarn) {
@@ -8362,12 +9258,14 @@
     } else if (status.deadzoneDiag?.transitionSuppressed) {
       lines.push(`- 보정 전환 안내: ${redactSensitiveText(status.deadzoneDiag.summary)}`);
     }
-    const latestPluginNonErr = isPluginLaneScope ? (laneRef?.history || []).find((h) => !h.isError) : null;
+    const latestPluginNonErr = isPluginLaneScope ? mainTurns[0] : null;
     if (isPluginLaneScope && latestPluginNonErr?.pluginDiag?.parallelPrefixInverted) {
       lines.push(`- 병렬 프리픽스 최적화 권고: ${redactSensitiveText(latestPluginNonErr.pluginDiag.optimizationHint)}`);
     }
 
     lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: true, includeHook: true, includeExtras: true }));
+    lines.push(...pluginExclusionNotes(storeRef, isPluginLaneScope ? laneRef : null, activeChatKey));
+    if (!isPluginLaneScope) lines.push(...formatFlagshipConsultFacts(allItems, activeChatKey, diagnostics, opts));
     if (!isPluginLaneScope && opts?.assistSummary) {
       lines.push(`- 캐시 보정(안쨩): ${redactSensitiveText(opts.assistSummary)}`);
     }
@@ -8393,17 +9291,14 @@
     lines.push(
       '',
       isPluginLaneScope
-        ? `## 2. 최근 [${redactSensitiveText(laneRef.displayName)}] 호출 상세 (최신순 ${mainTurns.length}회)`
+        ? `## 2. 최근 [${safePluginLaneName(laneRef)}] 호출 상세 (최신순 ${mainTurns.length}회)`
         : isCrossChatFallback
-          ? `## 2. 최근 메인 요청 상세 (현재 채팅방 기록 0건 — 다른 채팅방 최근 ${mainTurns.length}턴 참고 표시)`
+          ? '## 2. 최근 메인 요청 상세 (현재 채팅방 기록 0건 — 다른 채팅방 최근 기록은 보호됨)'
           : `## 2. 최근 메인 요청 상세 (최신순 ${mainTurns.length}턴)`
     );
     if (isCrossChatFallback) {
-      lines.push(
-        '> *(안내: 현재 열려 있는 채팅방에는 아직 메인 요청 기록이 없어 위 세션 상태가 대기 중으로 표시됩니다. 아래 목록은 다른 채팅방의 최근 로그입니다.)*'
-      );
-    }
-    if (mainTurns.length === 0) {
+      lines.push('- 다른 방과 미귀속 요청은 건수만 표시합니다.');
+    } else if (mainTurns.length === 0) {
       lines.push('- 아직 수집된 요청이 없습니다.');
     }
 
@@ -8419,7 +9314,9 @@
       const uncachedTok = u.found
         ? Math.max(0, (u.promptTokens || 0) - (u.cachedTokens || 0) - (u.cacheCreationTokens || 0))
         : 0;
-      const usageLine = u.found
+      const usageLine = u.found && !hasMeasuredCacheRatio(u)
+        ? `캐시 적중률 미측정 (prompt ${formatNumber(u.promptTokens)}, output ${formatNumber(u.outputTokens)})`
+        : u.found
         ? `실측 ${formatPct(u.hitPct)} (토큰 · cached ${formatNumber(u.cachedTokens)} / uncached ${formatNumber(uncachedTok)} / creation ${formatNumber(u.cacheCreationTokens || 0)} / prompt ${formatNumber(u.promptTokens)}, output ${formatNumber(u.outputTokens || 0)}${u.thoughtTokens ? `, thought ${formatNumber(u.thoughtTokens)}` : ''} · provider=${u.providerType || 'unknown'} · 최소캐시토큰=${formatNumber(minTok)})${t.usageRescued ? ' [밀림 복구]' : ''}${t.usageSuspicious ? ' [의심 usage]' : ''}`
         : `미측정 (${u.mode || 'empty'} · 최소캐시토큰=${formatNumber(minTok)})`;
       const prefixTokSuffix =
@@ -8440,13 +9337,12 @@
           costText = `실청구 ${formatUsd(cost.totalCostUsd)} (OpenRouter 실측 · 단가표 미등록 모델)`;
         } else {
           const uncachedTotalUsd = cost.uncachedInputCostUsd + cost.outputCostUsd;
-          const totalLabel = cost.costSource === 'reported' ? '실청구 총요금' : cost.mixedWritePricing === 'upper_bound' ? '추정 총요금 상한' : '실측 총요금';
+          const totalLabel = cost.costSource === 'reported' ? '실청구 총요금' : cost.mixedWritePricing === 'upper_bound' ? '추정 총요금 상한' : hasMeasuredCacheRatio(u) ? '실측 총요금' : '캐시 내역 미확인 추정 요금';
           const costParts = [
             `${totalLabel} ${formatUsd(cost.totalCostUsd)}`,
             `비캐시 가정 ${formatUsd(uncachedTotalUsd)}`,
             `출력·추론 비용 ${formatUsd(cost.outputCostUsd)}`,
-            `절감 ${formatUsd(cost.savedUsd)}`,
-            `순절감 ${formatUsd(cost.netSavedUsd)}`,
+            ...(hasMeasuredCacheRatio(u) ? [`절감 ${formatUsd(cost.savedUsd)}`, `순절감 ${formatUsd(cost.netSavedUsd)}`] : ['절감 미측정']),
           ];
           if (cost.writeExtraUsd > 0) costParts.push(`쓰기 추가 ${formatUsd(cost.writeExtraUsd)}`);
           if (cost.missedExtraUsd > 0) costParts.push(`파손 추정 손실 ~${formatUsd(cost.missedExtraUsd)}`);
@@ -8468,6 +9364,7 @@
       }
 
       const isPluginEntry = t.laneKind === 'plugin' || isPluginLaneScope;
+      const hidePluginHeaders = isPluginEntry && !includePluginDiffSnippets;
       const fd = t.diff?.firstDiff || null;
       // 시스템/비시스템 무관하게 항상 sanitizeCauseLabelForSafeReport 적용해 비-로어북 원시 브래킷 힌트·시크릿 유출 차단
       const safeCauseText = sanitizeCauseLabelForSafeReport(t.diff);
@@ -8519,9 +9416,11 @@
 
       if (fd) {
         lines.push(
-          `- 최초 분기 지점: 세그먼트 #${fd.segIndex + 1} (${redactSensitiveText(fd.label || fd.role)}, role=${fd.role}) · 오프셋 ${formatNumber(fd.charOffset)}자${typeof fd.shiftTo === 'number' && fd.shiftTo >= 0 ? ` · 이동 위치 #${fd.shiftTo + 1}` : ''}`
+          `- 최초 분기 지점: 세그먼트 #${fd.segIndex + 1} (${redactSensitiveText(hidePluginHeaders ? fd.role : fd.label || fd.role)}, role=${fd.role}) · 오프셋 ${formatNumber(fd.charOffset)}자${typeof fd.shiftTo === 'number' && fd.shiftTo >= 0 ? ` · 이동 위치 #${fd.shiftTo + 1}` : ''}`
         );
-        if (t.diff?.causeCode === 'system_appended') {
+        if ((t.genericPre && fd.segIndex === 0) || (!isPluginEntry && !hasRoomEvidence(t))) {
+          lines.push('  - *(앞단 관측 및 미귀속 요청의 원문 보호를 위해 스니펫 생략)*');
+        } else if (t.diff?.causeCode === 'system_appended') {
           lines.push('  - *(시스템 후미 적층 구간 보호를 위해 스니펫 생략)*');
         } else if (isPluginEntry) {
           if (includePluginDiffSnippets && !benignNoSnippetCauses.has(t.diff.causeCode)) {
@@ -8579,7 +9478,8 @@
         (i === 0 || (layoutShownCount < 2 && t.diff?.comparable && (t.diff.prefixMatchPct ?? 100) < 100));
       if (shouldShowLayout) {
         layoutShownCount++;
-        const layoutLines = formatSegmentLayoutForExport(t.diff.segmentMap);
+        const layoutLines = formatSegmentLayoutForExport(t.diff.segmentMap, Boolean(t.genericPre) ||
+          (!isPluginEntry && !hasRoomEvidence(t)), hidePluginHeaders);
         if (layoutLines.length > 0) {
           lines.push('- 프롬프트 세그먼트 배치도:', ...layoutLines);
         }
@@ -8587,7 +9487,7 @@
     }
 
     if (!isPluginLaneScope && storeRef?.pluginLanes instanceof Map && storeRef.pluginLanes.size > 0) {
-      const pSum = computePluginSummaryMetrics(storeRef);
+      const pSum = computePluginSummaryMetrics(storeRef, activeChatKey || 'default');
       lines.push(
         '',
         `## 3. 분리된 플러그인 레인 요약 (${pSum.laneCount}개 레인 · 총 지출 ${formatUsd(pSum.totalSpendUsd)})`
@@ -8598,7 +9498,7 @@
           `- [${redactSensitiveText(r.displayName)}] ${formatMdInlineCode(redactSensitiveText(r.model))} (${r.callCount}회${reasonTag ? ` · 분류=${formatMdInlineCode(reasonTag)}` : ''}) · 실측 ${r.latestHitPct != null ? formatPct(r.latestHitPct) : '-'} · 프리픽스 ${r.latestPrefixPct != null ? formatPct(r.latestPrefixPct) : '-'} · 비용 ${formatUsd(r.spendUsd)} — ${redactSensitiveText(r.keyDiag)}`
         );
       }
-      const recentErrors = allItems.filter((h) => h.isError).slice(0, 5);
+      const recentErrors = roomExportRows(allItems, activeChatKey).filter((h) => h.isError).slice(0, 5);
       if (recentErrors.length > 0) {
         lines.push('', `## 4. 최근 API 오류 요청 (${recentErrors.length}건)`);
         for (const a of recentErrors) {
@@ -8612,7 +9512,7 @@
       lines.push('', `## 3. 최근 보조 모델 · 오류 요청 (${auxOrError.length}건)`);
       for (const a of auxOrError) {
         const tStr = a.ts ? formatTimeLocal(a.ts) : '이전';
-        const kind = a.isError ? `오류(HTTP ${a.status ?? '?'})` : redactSensitiveText(a.laneLabel || '보조');
+        const kind = a.isError ? `오류(HTTP ${a.status ?? '?'})` : a.laneKind === 'plugin' ? safePluginLaneName(a) : redactSensitiveText(a.laneLabel || '보조');
         const reasonTag = formatAuxReasonTag(a.auxReason);
         lines.push(
           `- [${tStr}] ${kind}${reasonTag ? ` · 분류=${formatMdInlineCode(reasonTag)}` : ''} · ${formatMdInlineCode(redactSensitiveText(a.model))} (${a.format}, ${maskHostForShare(a.urlHost)}, ~${formatNumber(a.estTokens)} tok) — ${sanitizeCauseLabelForSafeReport(a.diff)}`
@@ -8663,6 +9563,8 @@
         quantizedWindow: true,  // M4: 무권한 청크 단위 슬라이딩 윈도우
         systemFreeze: false,    // M3: [실험적] 시스템 선두 미세변동 동결 + 꼬리 델타 패치
         promoteStaticToSystem: false, // 체크포인트 #1 안전망 (선택 · 기본 OFF): 대형 #2 user #1 정적 설정 -> systemInstruction 승격
+        genericTailStrip: false, // 독립 상태 데이터 꼬리 분리
+        genericSmartSplit: false, // 끝에만 추가되는 기록의 누적 접미사 분리
       },
       ltmStrategy: 'auto',        // 'auto' | 'tail' | 'smart_split'
       autoDetectUnknownLtm: true, // 미등록 LTM 플러그인 자동 감지 (sys0 후행 추가 · 반복 변동 보조 system)
@@ -8718,6 +9620,8 @@
         quantizedWindow: rawMods.quantizedWindow !== false,
         systemFreeze: Boolean(rawMods.systemFreeze),
         promoteStaticToSystem: Boolean(rawMods.promoteStaticToSystem),
+        genericTailStrip: rawMods.genericTailStrip === true,
+        genericSmartSplit: rawMods.genericSmartSplit === true,
       },
       ltmStrategy,
       autoDetectUnknownLtm: raw.autoDetectUnknownLtm !== false,
@@ -8728,6 +9632,182 @@
       systemFreezeMaxDiffPct,
       roomOverrides: pruneAssistRoomOverrides(raw.roomOverrides),
     };
+  }
+
+  // 주변 문맥에 로어가 보이는 것만으로는 부족하다. 두 요청의 최초 차이가 같은
+  // 매크로의 고정 문구 사이에 있어야 한다. 한쪽만 고정된 경우에는 바로 붙은 값까지만
+  // 인정해 날짜 뒤 같은 줄에 표시한 턴 번호 등 별도 항목을 제외한다.
+  function changedLoreMacro(row, eligible) {
+    const { firstDiff: point, culpritAction, culpritLorebook } = row.diff;
+    const { segIndex, charOffset } = point;
+    const current = row._mainLaneSig?.segments?.[segIndex]?.text;
+    const previous = row._displacedLane?.segments?.[segIndex]?.text;
+    const full = Number.isInteger(charOffset) && typeof current === 'string' && typeof previous === 'string';
+    const offset = full ? charOffset : point.ctxLocalOffset;
+    if (!Number.isInteger(offset)) {
+      // 위치가 없는 구형 진단은 이미 특정된 CBS 변경과 항목이 모두 일치해야 한다.
+      if (culpritAction !== 'mutated_cbs') return null;
+      const hit = identifyLorebookCulpritDetailed(point.currCtxText || point.currSnippet, eligible.map(x => x.lb));
+      return hit && hit.name === culpritLorebook ? eligible.find(x => x.lb === hit.lb) : null;
+    }
+    const texts = full ? [current, previous] : [point.currCtxText, point.prevCtxText];
+    if (texts.some(text => typeof text !== 'string' || offset > text.length) ||
+        texts[0][offset] === texts[1][offset]) return null;
+    const windows = texts.map(text => {
+      const before = text.slice(Math.max(0, offset - 256), offset).replace(/\r\n?/g, '\n');
+      const after = text.slice(offset, offset + 256).replace(/\r\n?/g, '\n');
+      return { before, body: before + after };
+    });
+    return eligible.find(item => item.macros.some(({ left, right }) => windows.every(({ before, body }) => {
+      const anchor = before.lastIndexOf(left);
+      if (anchor < 0) return false;
+      const start = anchor + left.length;
+      if (!right) return !/[\s|·]/u.test(before.slice(start));
+
+      // 두 요청 모두 매크로 시작부터 첫 닫는 문구를 찾는다. 분기 뒤의 다른 문장까지
+      // 범위를 늘리지 않으며 날짜·소수의 숫자 사이 마침표는 값의 일부로 본다.
+      let end = body.indexOf(right, start);
+      while (right === '.' && end > start && /\d/.test(body[end - 1]) && /\d/.test(body[end + 1])) {
+        end = body.indexOf(right, end + 1);
+      }
+      return end >= before.length && (left.length > 0 || !/[\s|·]/u.test(body.slice(start, end)));
+    })));
+  }
+
+  // 확인된 방의 로어 스냅샷만 정적으로 읽는다. 이름·키·본문은 결과에 담지 않는다.
+  function scanLorebookPreflight(entries, history = [], chatKey) {
+    const bands = {
+      confirmed: { label: '반복 변동', action: '앞에서 반복된 값만 꼬리로 분리하세요.' },
+      high: { label: '위험', action: '상시 항목의 난수·시각·변수를 뒤로 옮겨 보세요.' },
+      conditional: { label: '주의', action: '발동 조건과 깊이를 먼저 확인하세요.' },
+      excluded: { label: '제외', action: '비활성 또는 검사 대상이 아닌 항목입니다.' },
+    };
+    for (const b of Object.values(bands)) Object.assign(b, { count: 0, tokens: 0 });
+    const result = { available: Array.isArray(entries), bands, stable: 0, scanned: 0, partial: false };
+    if (!result.available) return result;
+    const active = [];
+    let size = 0;
+    for (const lb of entries) {
+      if (result.scanned >= 512 || size >= 2000000) { result.partial = true; break; }
+      result.scanned++;
+      const content = typeof lb?.content === 'string' ? lb.content.trim() : '';
+      if (!content || lb.disabled || lb.enabled === false || lb.active === false ||
+          ['disabled', 'folder'].includes(lb.mode) || hasDontActivateLoreDecorator(content)) {
+        bands.excluded.count++;
+        continue;
+      }
+      size += content.length;
+      const info = scanCbsTemplate(content);
+      const conditional = !isAlwaysActiveLorebook(lb) || lb.selective || lb.depth != null ||
+        /^@@(?:depth|instruct_depth|reverse_depth|activate_only|additional_keys)\b/im.test(content) ||
+        !info.balanced || info.hasSideEffectOrAbort || /{{\s*#(?:if|each|when|pure|unless|switch)/i.test(content);
+      const volatile = info.hasDynamicCbs || info.hasNonDetCbs || info.hasCtxMacro || !info.balanced;
+      if (!volatile) { result.stable++; continue; }
+      active.push({ lb, conditional, tokens: estimateTokens(content), matches: 0 });
+    }
+    const eligible = active.filter((x) => !x.conditional);
+    for (const item of eligible) {
+      const { nodes } = parseCbsToAst(stripLoreDecorators(item.lb.content));
+      item.macros = [];
+      for (const [i, node] of nodes.entries()) {
+        if (node.type !== 'macro') continue;
+        const left = (nodes[i - 1]?.value || '').slice(-80);
+        const right = (nodes[i + 1]?.value || '').slice(0, 80);
+        if ((left + right).trim().length >= 14) item.macros.push({ left, right });
+      }
+    }
+    const seen = new Set();
+    for (const row of verifiedRoomRows(history, chatKey).slice(0, 32)) {
+      const diff = row.diff;
+      const point = diff?.firstDiff;
+      if (!point || point.segIndex > 1 || !diff.comparable || diff.prefixMatchPct >= 70 ||
+          diff.afterBreakpoint || row.boundaryEvent || row.bodyTruncated || row.truncatedRawOnly || row.isReroll) continue;
+      const id = row.id ?? row.slotId ?? row._seq ?? row.rawTs;
+      if (id == null || seen.has(id)) continue;
+      seen.add(id);
+      const hit = changedLoreMacro(row, eligible);
+      if (hit) hit.matches++;
+    }
+    for (const item of active) {
+      const band = item.conditional ? bands.conditional : item.matches >= 2 ? bands.confirmed : bands.high;
+      band.count++;
+      band.tokens += item.tokens;
+    }
+    return result;
+  }
+
+  // 추천은 전역 설정 중 아래의 방향으로만 허용한다. 적용과 복구는 저장 성공 후 확정한다.
+  const TUNER_TARGETS = {
+    quantizedWindow: false, ltmStrategy: 'auto', tailRelocation: true, systemFreeze: false,
+  };
+
+  function readTunerSetting(config, key) {
+    return key === 'ltmStrategy' ? config.ltmStrategy : config.modules[key];
+  }
+
+  function deriveAssistRecommendations(caps = {}, evidence = {}, config) {
+    const cfg = normalizeAssistConfig(config);
+    const changes = [];
+    const notes = [];
+    const weak = !evidence.roomVerified || !evidence.modelKnown;
+    const limited = Boolean(caps.logs?.saturated || caps.logs?.truncation || caps.logs?.clockSkew ||
+      evidence.partialWindow || evidence.timeUncertain);
+    const propose = (key) => {
+      const before = readTunerSetting(cfg, key);
+      const after = TUNER_TARGETS[key];
+      if (!weak && before !== after && !changes.some((c) => c.key === key)) changes.push({ key, before, after });
+    };
+    if (weak) notes.push('방과 모델이 확인되면 설정을 제안합니다.');
+    if (caps.prompt?.hostContextCut || evidence.bardWiki) {
+      notes.push('앞 대화를 이미 정리하는 환경에서는 청크 윈도우를 끄고 장기기억을 자동으로 두세요.');
+      propose('quantizedWindow');
+      propose('ltmStrategy');
+    }
+    if (caps.prompt?.firstSystemHoisted) notes.push('대화 뒤에 첫 시스템이 있어 앞단 이동을 막았습니다.');
+    if (limited) notes.push('수집 창·시각이 불완전해 적중률 기반 조정을 보류합니다.');
+    if (!evidence.measured) notes.push('읽기 카운터가 확인되지 않아 적중률로 설정을 바꾸지 않습니다.');
+    if (!limited && evidence.measured && evidence.deadzoneCount >= 2) {
+      const recommendation = getAssistFixRecommendation('gemini_deadzone_overflow');
+      notes.push('Gemini 4에서 큰 꼬리와 낮은 적중이 반복됐습니다. 꼬리 구성과 M2를 확인하세요.');
+      if (recommendation?.moduleKey === 'tailRelocation') propose('tailRelocation');
+    }
+    if (evidence.driftCount >= 2) notes.push('전송 전 변경이 반복됐습니다. 요청 처리 순서와 후행 플러그인을 확인하세요.');
+    if (genericCorrectionEnabled(cfg) && cfg.modules.systemFreeze) {
+      notes.push('M3가 우선합니다. 동결을 끄면 선택한 데이터 보정이 다시 탐지합니다.');
+      if (!cfg.modules.promoteStaticToSystem) propose('systemFreeze');
+    }
+    if (genericCorrectionEnabled(cfg) && cfg.modules.promoteStaticToSystem) {
+      notes.push('CP#1이 우선합니다. 데이터 보정을 쓰려면 정적 블록 승격을 직접 꺼 주세요.');
+    }
+    if (!notes.length) notes.push('현재 근거로는 바꿀 설정이 없습니다.');
+    return { changes, notes };
+  }
+
+  function updateTunerSettings(config, record, reverting) {
+    const next = { ...config, modules: { ...config.modules } };
+    const applied = [];
+    let skipped = 0;
+    for (const item of record?.changes || []) {
+      const { key, before, after } = item;
+      if (!Object.hasOwn(TUNER_TARGETS, key) || TUNER_TARGETS[key] !== after || before === after ||
+          readTunerSetting(next, key) !== (reverting ? after : before)) { skipped++; continue; }
+      const value = reverting ? before : after;
+      if (key === 'ltmStrategy') next.ltmStrategy = value;
+      else next.modules[key] = value;
+      applied.push({ key, before, after });
+    }
+    return {
+      config: applied.length ? next : config, changed: applied.length > 0, skipped,
+      undo: !reverting && applied.length ? { changes: applied } : null,
+    };
+  }
+
+  function applyAssistRecommendation(config, recommendation) {
+    return updateTunerSettings(config, recommendation, false);
+  }
+
+  function undoAssistRecommendation(config, undo) {
+    return updateTunerSettings(config, undo, true);
   }
 
   function createEmptyChatAssistState() {
@@ -9507,8 +10587,8 @@
         memo === 'luchan_tail' ||
         memo === 'luchan_turn_sep' ||
         memo === 'luchan_prefill' ||
-        text.includes('<!-- luchan:cast') ||
-        text.includes('<!-- luchan:tail') ||
+        text.includes('\x3c!-- luchan:cast') ||
+        text.includes('\x3c!-- luchan:tail') ||
         text === '[Next speaker turn]' ||
         text.includes('[Knowledge Boundary]')
       ) {
@@ -9602,7 +10682,8 @@
 
   function resolveAssistModelContext(store, chatKey, chatObj, runtimeHints) {
     const safeKey = String(chatKey || 'default');
-    const mainList = Array.isArray(store?.mainHistory) ? store.mainHistory : [];
+    const mainList = (Array.isArray(store?.mainHistory) ? store.mainHistory : [])
+      .filter((h) => h && hasRoomEvidence(h) && (h.roomConfidence == null || h.chatKey === safeKey));
     const chatEntry = mainList.find((h) => h && !h.isError && h.isLikelyMain && h.chatKey === safeKey) || null;
     const globalEntry = mainList.find((h) => h && !h.isError && h.isLikelyMain) || null;
 
@@ -9645,7 +10726,11 @@
     const effectiveHintFormat = hintFormat !== 'unknown' ? hintFormat : hintFormatRaw;
     const hintFam = classifyModelFamilyForAssist(hintModel, effectiveHintFormat);
     const normModelKey = (s) => String(s || '').trim().toLowerCase();
-    const isOpaqueCustomSlotId = /^(?:xcustom|custom|plugin|reverse[_-]?proxy|proxy|openrouter):::\S+$/i.test(hintModel);
+    const isOpaqueCustomSlotId = OPAQUE_CUSTOM_SLOT_ID_RE.test(hintModel);
+    const slotCacheNowMs = Number.isFinite(Number(runtimeHints?.nowMs)) ? Number(runtimeHints.nowMs) : Date.now();
+    const cachedSlotEntry = isOpaqueCustomSlotId
+      ? lookupCachedSlotModelHint(store, hintModel, runtimeHints, slotCacheNowMs)
+      : null;
     const isGenericModelPlaceholder =
       !isOpaqueCustomSlotId &&
       /^(?:custom(?:\d+|[\s(_:/-].*)?|plugin(?:[\s(_:/-].*)?|reverse[\s_-]?proxy(?:[\s(_:/-].*)?|openrouter(?:[\s(_:/-].*)?|proxy(?:[\s(_:/-].*)?|oai2?|unknown|default|auto|none|model|api)$/i.test(
@@ -9770,6 +10855,10 @@
         model = hintMatchedEntry.model && hintMatchedEntry.model !== 'unknown' ? hintMatchedEntry.model : '';
         format = hintMatchedEntry.format || 'unknown';
         source = 'hint_history';
+      } else if (cachedSlotEntry) {
+        model = cachedSlotEntry.model;
+        format = cachedSlotEntry.format;
+        source = 'slot_cache';
       } else {
         model = hintModel;
         format = hintFormat;
@@ -9795,6 +10884,10 @@
       model = genInfoModel;
       format = genInfoFormat;
       source = 'generation_info';
+    } else if (cachedSlotEntry) {
+      model = cachedSlotEntry.model;
+      format = cachedSlotEntry.format;
+      source = 'slot_cache';
     } else if (genInfoModel && !hasDistinctUnclassifiedVsGenInfo) {
       model = genInfoModel;
       format = genInfoFormat;
@@ -9813,7 +10906,7 @@
     const prevModelNorm = chatEntry?.model ? normalizeResponseModelName(chatEntry.model).toLowerCase() : '';
     const currModelNorm = model ? normalizeResponseModelName(model).toLowerCase() : '';
     const switchedModelViaCbs =
-      (source === 'runtime_cbs' || source === 'hint_history') &&
+      (source === 'runtime_cbs' || source === 'hint_history' || source === 'slot_cache') &&
       Boolean(prevModelNorm && prevModelNorm !== 'unknown' && currModelNorm && currModelNorm !== prevModelNorm);
     const hasActiveExplicitCache = Boolean(chatEntry && chatEntry.hasExplicitCache && fam.isGemini && !switchedModelViaCbs);
 
@@ -9827,6 +10920,65 @@
       hasActiveExplicitCache,
       detectedMaxContext,
     };
+  }
+
+  function normalizeSlotModelHintsMap(raw, nowMs = Date.now()) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const valid = [];
+    for (const [k, v] of Object.entries(raw)) {
+      const key = String(k || '').trim().toLowerCase();
+      if (!key || !OPAQUE_CUSTOM_SLOT_ID_RE.test(key)) continue;
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const model = typeof v.model === 'string' && v.model.trim() && v.model.trim() !== 'unknown' ? v.model.trim().slice(0, 120) : '';
+      const format = typeof v.format === 'string' && v.format.trim() ? v.format.trim().slice(0, 40) : 'unknown';
+      const ts = Number(v.ts);
+      if (!Number.isFinite(ts) || now - ts > SLOT_MODEL_HINT_TTL_MS || ts > now + 86400000) continue;
+      const fam = classifyModelFamilyForAssist(model, format);
+      if (fam.confidence !== 'known_gemini' && fam.confidence !== 'known_non_gemini') continue;
+      valid.push([key, { model, format, ts: Math.round(ts) }]);
+    }
+    valid.sort((a, b) => b[1].ts - a[1].ts);
+    return Object.fromEntries(valid.slice(0, MAX_SLOT_MODEL_HINTS));
+  }
+
+  function lookupCachedSlotModelHint(store, hintModel, runtimeHints, nowMs = Date.now()) {
+    const key = String(hintModel || '').trim().toLowerCase();
+    if (!key || !OPAQUE_CUSTOM_SLOT_ID_RE.test(key)) return null;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const rawCandidate =
+      runtimeHints?.cachedSlotEntry && typeof runtimeHints.cachedSlotEntry === 'object'
+        ? runtimeHints.cachedSlotEntry
+        : store?.slotModelHints && typeof store.slotModelHints === 'object'
+          ? store.slotModelHints[key]
+          : null;
+    if (!rawCandidate || typeof rawCandidate !== 'object' || Array.isArray(rawCandidate)) return null;
+    const model = typeof rawCandidate.model === 'string' && rawCandidate.model.trim() && rawCandidate.model.trim() !== 'unknown'
+      ? rawCandidate.model.trim().slice(0, 120)
+      : '';
+    const format = typeof rawCandidate.format === 'string' && rawCandidate.format.trim() ? rawCandidate.format.trim().slice(0, 40) : 'unknown';
+    const ts = Number(rawCandidate.ts);
+    if (!Number.isFinite(ts) || now - ts > SLOT_MODEL_HINT_TTL_MS || ts > now + 86400000) return null;
+    const fam = classifyModelFamilyForAssist(model, format);
+    if (fam.confidence !== 'known_gemini' && fam.confidence !== 'known_non_gemini') return null;
+    return { model, format, ts: Math.round(ts) };
+  }
+
+  function recordSlotModelHint(store, entry, nowMs = Date.now()) {
+    if (!store || !entry || !entry.isLikelyMain || entry.isError) return false;
+    const rawHint = typeof entry.observedModelHint === 'string' ? entry.observedModelHint.trim() : '';
+    if (!rawHint || !OPAQUE_CUSTOM_SLOT_ID_RE.test(rawHint)) return false;
+    const model = typeof entry.model === 'string' && entry.model.trim() && entry.model.trim() !== 'unknown' ? entry.model.trim().slice(0, 120) : '';
+    const format = typeof entry.format === 'string' && entry.format.trim() ? entry.format.trim().slice(0, 40) : 'unknown';
+    const fam = classifyModelFamilyForAssist(model, format);
+    if (fam.confidence !== 'known_gemini' && fam.confidence !== 'known_non_gemini') return false;
+    const key = rawHint.toLowerCase();
+    const ts = Number.isFinite(Number(nowMs)) ? Math.round(Number(nowMs)) : Date.now();
+    const currentMap = store.slotModelHints && typeof store.slotModelHints === 'object' ? store.slotModelHints : {};
+    const prev = currentMap[key];
+    const shouldPersist = !prev || prev.model !== model || prev.format !== format || ts - (Number(prev.ts) || 0) >= 3600000;
+    store.slotModelHints = normalizeSlotModelHintsMap({ ...currentMap, [key]: { model, format, ts } }, ts);
+    return shouldPersist;
   }
 
   function evaluateAssistEligibility(assistConfig, chatKey, modelCtx) {
@@ -10015,7 +11167,7 @@
       /\[LIBRA PROMPT CACHE STABLE EVIDENCE START\][\s\S]*?\[LIBRA PROMPT CACHE STABLE EVIDENCE END\]/gi,
       /\[HAYAKU_CACHE_STATIC_START[^\r\n\]]*\][\s\S]*?\[HAYAKU_CACHE_STATIC_END\]/gi,
       /\[An-chan Static\][\s\S]*?\[\/An-chan Static\]/gi,
-      /<!--\s*anchan:static\s*-->[\s\S]*?<!--\s*\/anchan:static\s*-->/gi,
+      /\x3c!--\s*anchan:static\s*-->[\s\S]*?\x3c!--\s*\/anchan:static\s*-->/gi,
     ];
     for (const re of patterns) {
       let m;
@@ -10056,7 +11208,7 @@
   function isLikelySystemDirectiveParagraph(para) {
     const t = String(para || '').trim();
     if (!t) return false;
-    return /^(?:you\s+are\b|act\s+as\b|always\b|never\b|write\b|respond\b|follow\b|roleplay\b|describe\b|keep\b|do\s+not\b|maintain\b|narrate\b|your\s+(?:role|job|task|goal)\b|당신은\b|너는\b|항상\b|절대\b|규칙\b|지침\b|시스템\s*지시)/i.test(
+    return /^(?:you\s+are\b|act\s+as\b|always\b|never\b|write\b|respond\b|follow\b|roleplay\b|describe\b|keep\b|do\s+not\b|maintain\b|narrate\b|your\s+(?:role|job|task|goal)\b|(?:당신은|너는|항상|절대|규칙|지침)(?![\p{L}\p{N}_])|시스템\s*지시)/iu.test(
       t
     );
   }
@@ -10065,7 +11217,8 @@
     const t = String(text || '').trim();
     if (!t) return false;
     if (isLikelySystemDirectiveParagraph(t)) return true;
-    return /^(?:#{1,4}\s*)?(?:\[?(?:Character(?:\s+Description|\s+Profile|\s+Card|\s+Info)?|User\s+Persona|Persona|Scenario|World(?:\s+Info|\s+Setting)?|Main\s+Prompt|System\s+Prompt|Global\s+Note|Rules|Instructions|Guidelines|Style\s+Guide|캐릭터\s*(?:설명|프로필|설정)|페르소나|유저\s*페르소나|세계관|시나리오)\b)/i.test(
+    if (/^(?:#{1,6}\s*)?(?:\[|【)\s*(?:캐릭터|세계관|등장\s*인물|Characters?|World)(?=[\s:：/·\]】-])/iu.test(t)) return true;
+    return /^(?:#{1,4}\s*)?(?:\[?(?:Character(?:\s+Description|\s+Profile|\s+Card|\s+Info)?|User\s+Persona|Persona|Scenario|World(?:\s+Info|\s+Setting)?|Main\s+Prompt|System\s+Prompt|Global\s+Note|Rules|Instructions|Guidelines|Style\s+Guide)\b|\[?(?:캐릭터\s*(?:설명|프로필|설정)|페르소나|유저\s*페르소나|세계관|시나리오)(?![\p{L}\p{N}_]))/iu.test(
       t
     );
   }
@@ -13752,6 +14905,7 @@
       if (tr && tr.confirmCount >= 2 && tr.prefixLen >= 200 && tr.prefixHash) {
         if (currTxt.length >= tr.prefixLen && fullHashWithLen(currTxt.slice(0, tr.prefixLen)) === tr.prefixHash) {
           const suffixRaw = currTxt.slice(tr.prefixLen).trim();
+          if (isLikelyStaticCardBlock(suffixRaw)) return makeSeedTracker(currTxt);
           if (
             suffixRaw.length >= 24 &&
             !isLikelySystemDirectiveParagraph(suffixRaw) &&
@@ -13870,6 +15024,7 @@
     // (a) system[0] 맨 끝에 빈 줄(\n\n) 경계로 매 턴 덧붙여지는 동적 LTM 접미사 감지 (sys0SuffixTracker 전용!)
     const sys0 = struct.items[0];
     if (
+      !genericCorrectionEnabled(config) &&
       sys0 &&
       !sys0.removed &&
       !sys0.ltmManaged &&
@@ -14005,12 +15160,660 @@
     return { relocatedCount, autoDetectedLtmCount, newlyConfirmedPreSuffix, stabilizedOrigIndices };
   }
 
+  // v1.0.0 · Tier A/B 공통. 모든 오프셋은 정규화 전 JS 문자열 기준이다.
+  const GENERIC_ROOM_BYTES = 64000;
+  const ORIGINAL_PREVIEW_ROOM_BYTES = 1024 * 1024;
+  const GENERIC_ROOM_LIMIT = 4;
+  const GENERIC_PAYLOAD_TOKENS = 600;
+  const genericOriginalRooms = new Map();
+  let activeGenericOriginalRoom = null;
+  let genericWireBySession = new WeakMap();
+
+  function containsBardWikiMaterial(text) {
+    // 공개 와이어 표식만 사용한다. 잘린 본문·승격된 pre도 제네릭 소유권에서 제외한다.
+    return /(?:Narrative continuity|Relevant narrative memory|Current narrative baseline|Wiki preset response guidance):|\[source\s+"narrative-memory:|\[(?:Story time|Story order|Change ledger)\s*:|\[\[[^\]\r\n]+\]\]|\bBardWiki\b/i.test(text);
+  }
+
+  function splitGenericPreSections(text) {
+    if (typeof text !== 'string' || !text || text.length > GENERIC_ROOM_BYTES ||
+        utf8ByteLength(text) > GENERIC_ROOM_BYTES || containsBardWikiMaterial(text)) return [];
+    const sections = [];
+    const occurrences = new Map();
+    const stack = [];
+    const headings = [];
+    const cardScope = [];
+    let bracketCardLevel = 0;
+    const tag = /<(\/?)([\p{L}_][\p{L}\p{N}_.:-]*)(?:\s+[\p{L}_][\p{L}\p{N}_.:-]*\s*=\s*(?:"[^"<>]*"|'[^'<>]*'))*\s*(\/?)>/uy;
+    const line = /[^\r\n]*(?:\r\n?|\n|$)/y;
+    let root = null;
+    let fence = null;
+    let start = 0;
+    let kind = 'text';
+
+    // 공백은 바로 앞 구간에 남긴다. XML의 실제 이동 범위는 openStart..nodeEnd다.
+    function emit(end, node) {
+      if (end <= start) return;
+      if (!node && !text.slice(start, end).trim()) {
+        if (sections.length) sections[sections.length - 1].end = end;
+      } else {
+        const boundary = node ? 'xml' : kind;
+        const path = headings.join('/') + '/' + (node?.name || boundary);
+        const key = boundary + ':' + path;
+        const occurrence = (occurrences.get(key) || 0) + 1;
+        occurrences.set(key, occurrence);
+        sections.push({ start: sections.length ? start : 0, end, kind: boundary, path, occurrence,
+          id: key + ':' + occurrence, protected: bracketCardLevel > 0 || cardScope.some(Boolean), ...node });
+      }
+      start = end;
+      kind = 'text';
+    }
+
+    let i = 0;
+    while (i < text.length) {
+      if (sections.length > 64) return [];
+      if (!stack.length && (i === 0 || text[i - 1] === '\n' || text[i - 1] === '\r')) {
+        line.lastIndex = i;
+        const rawLine = line.exec(text)[0];
+        const rawEnd = i + rawLine.length;
+        if (fence) {
+          const close = rawLine.trim();
+          if (close.length >= fence.length && close[0] === fence[0] &&
+              /^(?:\x60+|~+)$/.test(close)) {
+            emit(rawEnd);
+            fence = null;
+          }
+          i = rawEnd;
+          continue;
+        }
+        const open = /^ {0,3}(\x60{3,}|~{3,})/.exec(rawLine);
+        if (open) {
+          emit(i);
+          kind = 'fence';
+          fence = open[1];
+          i = rawEnd;
+          continue;
+        }
+        const heading = /^ {0,3}(#{1,6})[ \t]+(\S[^\r\n]*)/.exec(rawLine);
+        if (heading) {
+          emit(i);
+          if (heading[1].length <= bracketCardLevel) bracketCardLevel = 0;
+          headings.length = heading[1].length - 1;
+          cardScope.length = headings.length;
+          cardScope.push(isLikelyStaticCardBlock(heading[2]));
+          headings.push(fullHashWithLen(heading[2].trim()));
+          kind = 'heading';
+        } else if (/^\s*(?:\[[^\]\r\n]+\]|【[^】\r\n]+】)(?!\(|\[)/.test(rawLine)) {
+          // 닫는 괄호 뒤에 이름이나 부제가 와도 다음 동급 제목까지 카드 범위를 유지한다.
+          const card = isLikelyStaticCardBlock(rawLine);
+          if (card || bracketCardLevel) {
+            emit(i);
+            bracketCardLevel = card ? Math.max(1, headings.length) : 0;
+          }
+        } else if (!rawLine.trim()) {
+          emit(rawEnd);
+          i = rawEnd;
+          continue;
+        }
+      }
+      if (text[i] !== '<') {
+        i += text[i] === '\r' && text[i + 1] === '\n' ? 2 : 1;
+        continue;
+      }
+      tag.lastIndex = i;
+      const token = tag.exec(text);
+      // 부등호는 평문이다. 불완전한 태그·주석·CDATA는 추측해서 복구하지 않는다.
+      if (!token) {
+        if (/[\p{L}_/!?]/u.test(text[i + 1] || '')) return [];
+        i++;
+        continue;
+      }
+      const [, closing, name, empty] = token;
+      if (closing) {
+        if (empty || stack.pop() !== name || !/^<\/[^\s>]+\s*>$/.test(token[0])) return [];
+        if (!stack.length) {
+          emit(tag.lastIndex, { ...root, bodyEnd: i, nodeEnd: tag.lastIndex });
+          root = null;
+        }
+      } else {
+        if (stack.length >= 16) return [];
+        if (!stack.length) {
+          emit(i);
+          root = { name, openStart: i, bodyStart: tag.lastIndex };
+          if (empty) {
+            emit(tag.lastIndex, { ...root, bodyEnd: tag.lastIndex, nodeEnd: tag.lastIndex });
+            root = null;
+          }
+        }
+        if (!empty) stack.push(name);
+      }
+      i = tag.lastIndex;
+    }
+    if (stack.length || fence) return [];
+    emit(text.length);
+    return sections.length <= 64 ? sections : [];
+  }
+
+  function isGenericProtectedText(text, opts) {
+    return containsBardWikiMaterial(text) || hasPocketRisuOmittedMarker(text) || /{{|}}/.test(text) ||
+      /\[(?:Archive\s*Center:|LIBRA\b|HAYAKU[_ ]|GRADIA\b|Memory\]|An-chan (?:Static|Context Reference))|ac2-pdf:|\x3c!--\s*anchan:static/i.test(text) ||
+      isCachePinnedStaticText(text) || extractProtectedStaticSpans(text).length > 0 ||
+      extractInlineLtmSpans(text, { customRules: opts?.customRules }).length > 0;
+  }
+
+  function isGenericDirective(text) {
+    return isLikelyStaticCardBlock(text) ||
+      /(?:^|[\s_.:/-])(?:instructions?|rules?|prompt|system|directive|policy|persona|character|scenario|guidelines?|memory|lorebook|always|never|ignore|must|respond|obey|follow|do\s+not|you\s+are)(?=$|[\s_.:/-])/i.test(text) ||
+      /(?:항상|절대|지시|시스템|규칙|지침|프롬프트|페르소나|캐릭터|세계관|시나리오|장기기억|반드시|무시하|응답하)/.test(text);
+  }
+
+  // 상태 데이터는 독립적인 key=value / key: value 필드와 고정된 키 순서가 필요하다.
+  // 단순히 반복해서 바뀌는 산문·제목·명령은 승인 근거가 아니다.
+  function genericFieldShape(body) {
+    if (/[<>\[\]{}#\x60]/.test(body) || isGenericDirective(body)) return null;
+    const names = new Set();
+    for (const field of body.trim().split(/\r\n?|\n|[,;|]/)) {
+      const pair = /^\s*([\p{L}_][\p{L}\p{N}_. -]{0,47}?)\s*([:=])\s*(\S[^\r\n]*)$/u.exec(field);
+      if (!pair || isGenericDirective(pair[1]) || isGenericDirective(pair[3]) ||
+          /(?:^|[ ._-])(?:role|behaviou?r|task|objective|output|format|description|reply|style|역할|행동지침|목표|출력|형식|서술|문체)(?:$|[ ._-])/i.test(pair[1]) ||
+          names.has(pair[1]) || /[=]/.test(pair[3]) || pair[3].trim().split(/\s+/).length > 8) return null;
+      names.add(pair[1]);
+    }
+    return names.size > 0 ? [...names].join('|') : null;
+  }
+
+  // 각 레코드는 바로 앞의 구분 공백을 소유한다. 마지막 공백·닫는 태그는 원위치에 둔다.
+  function genericRecordLayout(body, offset) {
+    const xml = body.trimStart().startsWith('<');
+    const record = xml
+      ? /\s*<([\p{L}_][\p{L}\p{N}_.:-]*)(?:[ \t]+(?:id|key|time|date|seq|index)=(?:"[^"<>]*"|'[^'<>]*'))*>([^<>]+)<\/\1>/uy
+      : /\s*([-*+]|\d+[.)]|\[\d+\])[ \t]+([^\n\r]+)/y;
+    const ends = [];
+    const seen = new Set();
+    const stop = body.trimEnd().length;
+    let family = '';
+    let pos = 0;
+    while (pos < stop) {
+      record.lastIndex = pos;
+      const m = record.exec(body);
+      if (!m || !m[2].trim() || ends.length >= 64 || isGenericDirective(m[1]) ||
+          isGenericDirective(m[2]) || /(?:^|\n)\s*#|[\x60{}]/.test(m[2])) return null;
+      const label = xml ? m[1] : m[1].replace(/\d+/g, 'n');
+      const value = m[0].trim();
+      if ((family && family !== label) || seen.has(value)) return null;
+      family = label;
+      seen.add(value);
+      pos = record.lastIndex;
+      ends.push(offset + pos);
+    }
+    return ends.length > 0 ? { ends, family: (xml ? 'xml:' : 'line:') + family } : null;
+  }
+
+  function isGenericLoreText(raw, opts) {
+    return opts.loreMatchers?.some((m) => findLoreSpanInText(raw, m, [], { isStandalone: true })) ||
+      opts.loreTexts?.some((s) => typeof s === 'string' && s && (raw.includes(s) || s.includes(raw)));
+  }
+
+  function classifyGenericPreCandidate(text, section, opts = {}) {
+    if (!section || section.kind !== 'xml' || section.protected || section.bodyEnd <= section.bodyStart) return null;
+    const { name, openStart, nodeEnd, bodyStart, bodyEnd } = section;
+    const raw = text.slice(openStart, nodeEnd);
+    const body = text.slice(bodyStart, bodyEnd);
+    const before = text.slice(0, openStart);
+    const after = text.slice(nodeEnd);
+    if (!body.trim() || isGenericDirective(name) || isGenericDirective(body) ||
+        text.slice(openStart, bodyStart).trim() !== '<' + name + '>' ||
+        !/(?:^|[\r\n>])[ \t]*$/.test(before) || !/^[ \t]*(?:$|[\r\n<])/.test(after) ||
+        isGenericProtectedText(raw, opts) || isGenericLoreText(raw, opts)) return null;
+    const records = genericRecordLayout(body, bodyStart);
+    if (records) return { mode: 'smart_split', ...records };
+    const shape = genericFieldShape(body);
+    if (!shape || !(before + after).trim()) return null;
+    return { mode: 'TAIL_STRIPPED', family: shape };
+  }
+
+  function makeGenericPlan(text, mode, start, end) {
+    const payload = text.slice(start, end);
+    const remaining = text.slice(0, start) + text.slice(end);
+    if (!payload.trim() || !remaining.trim() || text.indexOf(payload) !== start ||
+        text.lastIndexOf(payload) !== start || remaining.includes(payload) ||
+        estimateTokens(payload) > GENERIC_PAYLOAD_TOKENS) return null;
+    return { mode, start, end, payload, remaining };
+  }
+
+  function planGenericTailStrip(text, section, opts) {
+    const candidate = classifyGenericPreCandidate(text, section, opts);
+    if (candidate?.mode !== 'TAIL_STRIPPED') return null;
+    return makeGenericPlan(text, candidate.mode, section.openStart, section.nodeEnd);
+  }
+
+  function planGenericAppendSplit(previousText, text, previousSection, section, baselineCount, opts) {
+    const old = classifyGenericPreCandidate(previousText, previousSection, opts);
+    const cur = classifyGenericPreCandidate(text, section, opts);
+    if (cur?.mode !== 'smart_split' || old?.mode !== cur.mode || old.family !== cur.family ||
+        !Number.isInteger(baselineCount) || baselineCount < 1 || baselineCount > old.ends.length ||
+        cur.ends.length < old.ends.length || cur.ends.length - baselineCount > 16) return null;
+
+    // 이전 레코드를 하나도 다시 생성하지 않는다. 앞선 온전한 원문과 현재의 같은
+    // 위치까지를 대조하면 고정 기준선·이미 옮긴 누적 접미사·모든 구분자를 함께 증명한다.
+    const oldEnd = old.ends[old.ends.length - 1];
+    const newEnd = cur.ends[cur.ends.length - 1];
+    if (old.ends.some((end, i) => cur.ends[i] !== end) ||
+        previousText.slice(0, oldEnd) !== text.slice(0, oldEnd) ||
+        previousText.slice(oldEnd) !== text.slice(newEnd)) return null;
+    const plan = makeGenericPlan(text, cur.mode, cur.ends[baselineCount - 1], newEnd);
+    return plan && { ...plan, baselineCount, appended: cur.ends.length - baselineCount };
+  }
+
+  // 순수 전이. 다음 상태는 직전 원문 하나와 소량의 메타데이터만 보유한다.
+  // 와이어는 진단용 수치만 반환하고 보정 제안(plan)은 절대로 반환하지 않는다.
+  function observeGenericPreTurn(previous, input) {
+    const { text, turnId, channel, scope = '', truncated = false, cut = false } = input;
+    const finish = (reason, next = null, plan = null, extra = {}) => {
+      if (next) {
+        const { text: raw, ...meta } = next;
+        if (utf8ByteLength(raw) + utf8ByteLength(JSON.stringify(meta)) > GENERIC_ROOM_BYTES) {
+          return { next: null, plan: null, summary: { reason: 'room_budget', changes: 0 } };
+        }
+      }
+      return { next, plan: channel === 'original' ? plan : null, summary: {
+        reason, changes: next?.changes || 0, mode: next?.mode || '', target: next?.target ?? -1,
+        cooldown: next?.cooldown || 0, ...extra,
+      } };
+    };
+    if (channel !== 'original' && channel !== 'wire') return finish('invalid_channel');
+    if (truncated || cut || !turnId) return finish('incomparable');
+    const sections = splitGenericPreSections(text);
+    if (!sections.length || isGenericProtectedText(text, input)) return finish('protected_or_ambiguous');
+    const key = fullHashWithLen(String(turnId));
+    const seed = { channel, scope, turn: key, text, changes: 0 };
+    if (!previous || previous.channel !== channel || previous.scope !== scope) return finish('seed', seed);
+    const sameTurn = previous.turn === key;
+    const active = previous.changes >= 2;
+    const reset = (reason) => finish(reason, active ? { ...seed, cooldown: 2 } : seed);
+    if (previous.cooldown > 0) {
+      return finish('cooldown', { ...seed, cooldown: previous.cooldown - (sameTurn ? 0 : 1) });
+    }
+    if (sameTurn && text !== previous.text) return reset('reroll_changed');
+    if (sameTurn && !active) return finish('reroll', previous);
+    if (!sameTurn && previous.priorTurn === key) return reset('rewind');
+    const unchanged = previous.text === text;
+    if (unchanged && !active) return finish('unchanged', seed);
+
+    const old = unchanged ? sections : splitGenericPreSections(previous.text);
+    if (old.length !== sections.length || old.some((s, i) => s.id !== sections[i].id)) return reset('layout_changed');
+    const changed = [];
+    if (!unchanged) {
+      for (let i = 0; i < sections.length; i++) {
+        if (text.slice(sections[i].start, sections[i].end) !== previous.text.slice(old[i].start, old[i].end)) {
+          changed.push(i);
+        }
+      }
+      if (changed.length !== 1) return reset('multiple_changes');
+    }
+    const target = unchanged ? previous.target : changed[0];
+    const section = sections[target];
+    const prior = old[target];
+    if (section.protected || prior.protected) return reset('protected_card');
+    if (previous.changes && previous.target !== target) return reset('target_changed');
+    if (sections.some((s) => s !== section && s.path === section.path && s.kind === 'xml')) {
+      return reset('ambiguous_target');
+    }
+
+    const candidate = classifyGenericPreCandidate(text, section, input);
+    const earlier = classifyGenericPreCandidate(previous.text, prior, input);
+    let plan = null;
+    let mode = 'shadow';
+    if (candidate && earlier && candidate.mode === earlier.mode && candidate.family === earlier.family) {
+      mode = candidate.mode;
+      if (previous.text.slice(0, prior.bodyStart) !== text.slice(0, section.bodyStart) ||
+          previous.text.slice(prior.bodyEnd) !== text.slice(section.bodyEnd)) return reset('framing_changed');
+      if (mode === 'smart_split') {
+        const base = previous.baselineCount || earlier.ends.length;
+        plan = planGenericAppendSplit(previous.text, text, prior, section, base, input);
+        if (!plan && candidate.ends.length > base &&
+            (candidate.ends.length - base > 16 || estimateTokens(text.slice(candidate.ends[base - 1],
+              candidate.ends.at(-1))) > GENERIC_PAYLOAD_TOKENS)) return reset('payload_budget');
+        if (!plan || (!unchanged && candidate.ends.length <= earlier.ends.length)) return reset('append_rejected');
+      } else {
+        plan = planGenericTailStrip(text, section, input);
+        if (!plan) return reset(estimateTokens(text.slice(section.openStart, section.nodeEnd)) >
+          GENERIC_PAYLOAD_TOKENS ? 'payload_budget' : 'strip_rejected');
+      }
+    } else {
+      const raw = text.slice(section.start, section.end);
+      const priorRaw = previous.text.slice(prior.start, prior.end);
+      if (channel !== 'wire' || section.kind === 'fence' || isGenericDirective(raw) || isGenericDirective(priorRaw) ||
+          isGenericLoreText(raw, input) || isGenericLoreText(priorRaw, input)) return reset('not_data');
+    }
+    if (previous.changes && previous.mode !== mode) return reset('mode_changed');
+    if (channel === 'original' && !(mode === 'smart_split' ? input.smartSplit : input.tailStrip)) {
+      return reset('mode_disabled');
+    }
+    const changes = Math.min(2, previous.changes + (unchanged ? 0 : 1));
+    const next = sameTurn ? previous : {
+      ...seed, priorTurn: previous.turn, target, mode, changes, baselineCount: plan?.baselineCount || 0,
+    };
+    const detail = { start: section.start, end: section.end, kind: section.kind,
+      payloadTokens: plan ? estimateTokens(plan.payload) : 0, appended: plan?.appended || 0 };
+    return finish(sameTurn ? 'reroll' : changes < 2 ? 'observing' : 'confirmed', next,
+      changes === 2 ? plan : null, detail);
+  }
+
+  function commitGenericPrePlan(transition, valid) {
+    if (transition?.plan && valid !== true) return null;
+    return transition?.next || null;
+  }
+
+  function rememberGenericRoom(rooms, key, next) {
+    if (next) setLru(rooms, key, next, GENERIC_ROOM_LIMIT);
+    else rooms.delete(key);
+  }
+
+  // § What-If. 두 표본 모두에 같은 가설을 적용한다. 반환값은 수치·위치·분류뿐이다.
+  const PREVIEW_MODULES = {
+    lorebookAnchor: 'M1 로어북 앵커',
+    tailRelocation: 'M2 꼬리 재배치',
+    systemFreeze: 'M3 시스템 동결',
+    quantizedWindow: 'M4 청크 윈도우',
+    promoteStaticToSystem: 'CP#1 정적 블록 승격',
+    genericTailStrip: '변동 데이터 이동',
+    genericSmartSplit: '추가 기록 분리',
+    shadow: '구간 이동 가정 · 진단 전용',
+  };
+
+  function previewMessages(sample) {
+    if (!sample || sample.truncated || sample.truncatedRawOnly || sample.bodyTruncated ||
+        sample.hasMultimodal || sample.hasExplicitCache || sample.hostContextCut || sample.cut) return null;
+    const items = Array.isArray(sample) ? sample : sample.messages || sample.segments ||
+      [{ role: 'system', content: typeof sample === 'string' ? sample : sample.text }];
+    if (!Array.isArray(items) || !items.length || items.some((m) => !m || m.multimodals?.length ||
+        typeof (m.content ?? m.text) !== 'string' || !['user', 'model', 'assistant', 'system'].includes(m.role) ||
+        m.tool_calls || hasPocketRisuOmittedMarker(m.content ?? m.text))) return null;
+    return items.map((m) => ({
+      role: m.role === 'model' ? 'assistant' : m.role,
+      content: m.content ?? m.text,
+      ...(typeof m.memo === 'string' ? { memo: m.memo } : {}),
+      ...(typeof m.chatId === 'string' ? { chatId: m.chatId } : {}),
+      ...(typeof m.removable === 'boolean' ? { removable: m.removable } : {}),
+    }));
+  }
+
+  function previewDiff(before, after) {
+    const toSegment = (m, i) => ({ role: m.role, label: m.role + ' #' + (i + 1), text: m.content, index: i });
+    const diff = computePrefixDiff(before.map(toSegment), after.map(toSegment));
+    const point = diff.firstDiff;
+    const change = point && after[point.segIndex];
+    const isTail = change?.memo === ANCHAN_ASSIST_MEMO_PREFIX + 'tail';
+    const system = change?.role === 'system';
+    const beforeDialogue = system && after.slice(0, point.segIndex).every((m) => m.role === 'system');
+    return {
+      prefixMatchPct: diff.prefixMatchPct, samePrefixChars: diff.samePrefixChars,
+      samePrefixEstTokens: diff.samePrefixEstTokens, samePrefixTokenPct: diff.samePrefixTokenPct,
+      prevTailEstTokens: diff.prevTailEstTokens, causeCode: diff.causeCode,
+      nextChange: point ? {
+        segIndex: point.segIndex, charOffset: point.charOffset, position: diff.samePrefixChars,
+        role: change?.role || 'unknown', causeCode: diff.causeCode,
+        kind: isTail ? 'tail' : beforeDialogue ? 'pre' : system ? 'system' : 'dialogue',
+      } : null,
+    };
+  }
+
+  function simulateGenericPair(a, b, candidate) {
+    const left = a[0].content;
+    const right = b[0].content;
+    if (a[0].role !== 'system' || b[0].role !== 'system' ||
+        [a, b].some((rows) => rows.some((m) => containsBardWikiMaterial(m.content))) ||
+        [left, right].some((x) => isGenericProtectedText(x, candidate))) return null;
+    const old = splitGenericPreSections(left);
+    const sections = splitGenericPreSections(right);
+    if (!old.length || old.length !== sections.length || old.some((s, i) => s.id !== sections[i].id)) return null;
+    const target = candidate.target >= 0 ? candidate.target :
+      sections.findIndex((s, i) => right.slice(s.start, s.end) !== left.slice(old[i].start, old[i].end));
+    const l = old[target];
+    const r = sections[target];
+    if (!l || !r || l.protected || r.protected || r.kind === 'fence') return null;
+    let firstPlan, secondPlan;
+    if (candidate.module === 'genericSmartSplit') {
+      const earlier = classifyGenericPreCandidate(left, l, candidate);
+      if (earlier?.mode !== 'smart_split') return null;
+      const base = candidate.baselineCount || earlier.ends.length;
+      firstPlan = base === earlier.ends.length ? null : planGenericAppendSplit(left, left, l, l, base, candidate);
+      if (!firstPlan && base !== earlier.ends.length) return null;
+      secondPlan = planGenericAppendSplit(left, right, l, r, base, candidate);
+    } else if (candidate.module === 'genericTailStrip') {
+      const first = classifyGenericPreCandidate(left, l, candidate);
+      const second = classifyGenericPreCandidate(right, r, candidate);
+      if (first?.mode !== 'TAIL_STRIPPED' || first.family !== second?.family) return null;
+      firstPlan = planGenericTailStrip(left, l, candidate);
+      secondPlan = planGenericTailStrip(right, r, candidate);
+      if (!firstPlan) return null;
+    } else {
+      // 제목·문단 단위 가정은 수치로만 제시한다. 실제 보정 경로에는 진입하지 않는다.
+      const shadowPlan = (text, s) => {
+        const raw = text.slice(s.start, s.end);
+        if (isGenericDirective(raw) || isGenericLoreText(raw, candidate)) return null;
+        return makeGenericPlan(text, 'TAIL_STRIPPED', s.start, s.end);
+      };
+      firstPlan = shadowPlan(left, l);
+      secondPlan = shadowPlan(right, r);
+      if (!firstPlan) return null;
+    }
+    if (!secondPlan) return null;
+    const transform = (body, plan) => {
+      if (!plan) return body;
+      const tail = formatDynamicTailMessage([{ kind: 'generic', mode: plan.mode, text: plan.payload }]);
+      const output = [{ ...body[0], content: plan.remaining }, ...body.slice(1), tail];
+      return validateGenericConservation({ messages: body, plan, body, output }) ? output : null;
+    };
+    const before = transform(a, firstPlan);
+    const after = transform(b, secondPlan);
+    if (!before || !after) return null;
+    return { before, after, target, tailTokens: estimateTokens(after.at(-1).content) };
+  }
+
+  function simulateAssistPair(a, b, candidate) {
+    const name = candidate.module;
+    if (candidate.channel === 'wire' && ['promoteStaticToSystem', 'quantizedWindow', 'lorebookAnchor'].includes(name)) {
+      return { reason: 'wire_metadata' };
+    }
+    if (name === 'lorebookAnchor' && !candidate.lorebookEntries?.length) return { reason: 'lore_metadata' };
+    if (name === 'promoteStaticToSystem' && ![a, b].every((rows) => rows.some((m) => m.memo || 'removable' in m))) {
+      return { reason: 'wire_metadata' };
+    }
+    const chatKey = 'whatif:local';
+    const modules = Object.fromEntries(Object.keys(PREVIEW_MODULES).map((key) => [key, key === name]));
+    const assistConfig = normalizeAssistConfig({ ...candidate.config, enabled: true, modelScope: 'all',
+      roomOverrides: {}, inFlightTailYield: false, modules });
+    const ctx = {
+      simulation: true, chatKey, type: 'model', assistConfig, nowMs: 1,
+      chatState: createEmptyChatAssistState(), ramAlwaysLoreCache: new Map(),
+      lorebookEntries: candidate.lorebookEntries, customRules: candidate.customRules,
+      modelCtx: candidate.modelCtx, charName: candidate.charName, userName: candidate.userName,
+    };
+    const prev = applyImplicitCacheAssist(a, ctx);
+    const curr = applyImplicitCacheAssist(b, { ...ctx, nowMs: 2, chatState: prev.nextChatState });
+    if (![prev, curr].every((x) => ['applied', 'noop'].includes(x.telemetry.status))) return { reason: 'incomparable' };
+    return { before: prev.messages, after: curr.messages, active: prev.modified || curr.modified,
+      tailTokens: curr.telemetry.trailingPostEstTokens };
+  }
+
+  function simulateGenericPreCorrection(previous, current, options = {}) {
+    const candidate = typeof options === 'string' ? { mode: options } : { ...options };
+    const channel = candidate.channel === 'wire' || current?.channel === 'wire' || current?.segments ? 'wire' : 'original';
+    const name = candidate.module || ({ TAIL_STRIPPED: 'genericTailStrip', smart_split: 'genericSmartSplit' })[candidate.mode] ||
+      candidate.mode || 'genericTailStrip';
+    const unavailable = (reason) => ({ available: false, module: Object.hasOwn(PREVIEW_MODULES, name) ? name : '',
+      channel, reason });
+    if (!Object.hasOwn(PREVIEW_MODULES, name) || (previous?.channel && current?.channel && previous.channel !== current.channel) ||
+        (previous?.scope && current?.scope && previous.scope !== current.scope) ||
+        (previous?.chatKey && current?.chatKey && previous.chatKey !== current.chatKey) ||
+        (previous?.model && current?.model && previous.model !== current.model) ||
+        (previous?.format && current?.format && previous.format !== current.format) ||
+        candidate.boundaryEvent || compareCacheBoundarySignatures(previous?.cacheBoundary, current?.cacheBoundary)) {
+      return unavailable('incomparable');
+    }
+    const a = previewMessages(previous);
+    const b = previewMessages(current);
+    if (!a || !b) return unavailable('incomparable');
+    const input = { ...candidate, module: name, channel };
+    const generic = ['genericTailStrip', 'genericSmartSplit', 'shadow'].includes(name);
+    const pair = generic ? simulateGenericPair(a, b, input) : simulateAssistPair(a, b, input);
+    if (!pair || pair.reason) return unavailable(pair?.reason || 'no_candidate');
+    const before = previewDiff(a, b);
+    const after = previewDiff(pair.before, pair.after);
+    return {
+      available: true, module: name, channel, target: pair.target ?? -1, active: pair.active !== false,
+      before, transition: previewDiff(a, pair.after), after,
+      gainPct: Number((after.prefixMatchPct - before.prefixMatchPct).toFixed(1)),
+      nextChange: after.nextChange, tailTokens: pair.tailTokens || 0,
+    };
+  }
+
+  function buildWhatIfComparisons(previous, current, options = {}) {
+    const results = [];
+    const channel = options.channel || current?.channel || 'original';
+    const candidate = { ...options, channel };
+    if (options.genericComparable !== false && previous?.messages && current?.messages && previous.messages[0]?.role === 'system' &&
+        current.messages[0]?.role === 'system') {
+      const left = previous.messages[0].content;
+      const right = current.messages[0].content;
+      const a = splitGenericPreSections(left);
+      const b = splitGenericPreSections(right);
+      if (a.length === b.length && a.every((s, i) => s.id === b[i].id)) {
+        for (let i = 0; i < a.length && results.length < 3; i++) {
+          if (left.slice(a[i].start, a[i].end) === right.slice(b[i].start, b[i].end)) continue;
+          const mode = classifyGenericPreCandidate(right, b[i], options)?.mode || 'shadow';
+          if (mode === 'shadow' && channel !== 'wire') continue;
+          const test = simulateGenericPreCorrection(previous, current, {
+            ...candidate, mode, target: i, baselineCount: i === options.target ? options.baselineCount : 0,
+          });
+          if (test.available) results.push(test);
+        }
+      }
+    }
+    for (const name of ['lorebookAnchor', 'tailRelocation', 'systemFreeze', 'quantizedWindow', 'promoteStaticToSystem']) {
+      results.push(simulateGenericPreCorrection(previous, current, { ...candidate, module: name }));
+    }
+    // 전체 시스템을 동결하는 실험값이 단일 구간 보정 뒤의 다음 변동을 가리지 않게 한다.
+    const targetedGain = (x) => Number(x.available && x.target >= 0 && x.gainPct > 0);
+    return results.sort((a, b) => Number(b.available) - Number(a.available) ||
+      targetedGain(b) - targetedGain(a) || (b.gainPct || 0) - (a.gainPct || 0));
+  }
+
+  // 원본 표본은 방별 직전 한 건만, 메시지 비교에 필요한 필드만 보관한다.
+  // 저장소와 Tier B 신뢰도에는 영향을 주지 않는다.
+  const originalPreviewRooms = new Map();
+  // 보정을 건너뛰는 방도 방문으로 센다. 이전 방의 연속 관측만 끊고 자동 중지 기간은 보존한다.
+  function noteGenericRoomVisit(chatKey) {
+    if (!isTrustedRamChatKey(chatKey) || activeGenericOriginalRoom === chatKey) return;
+    const prior = activeGenericOriginalRoom;
+    if (prior) {
+      if (!genericOriginalRooms.get(prior)?.cooldown) genericOriginalRooms.delete(prior);
+      originalPreviewRooms.delete(prior);
+    }
+    activeGenericOriginalRoom = chatKey;
+  }
+
+  function resetGenericRoomLearning(chatKey) {
+    originalPreviewRooms.delete(chatKey);
+    genericOriginalRooms.delete(chatKey);
+    if (activeGenericOriginalRoom === chatKey) activeGenericOriginalRoom = null;
+  }
+
+  function observeOriginalPreview(messages, ctx, config, generic, cut) {
+    const { chatKey, chatObj, modelCtx } = ctx;
+    const user = chatObj?.message?.findLast((m) => m?.role === 'user' && !m.disabled && !m.isComment);
+    const input = messages.findLast((m) => m?.role === 'user' && !String(m.memo || '').startsWith(ANCHAN_ASSIST_MEMO_PREFIX));
+    const skip = () => { originalPreviewRooms.delete(chatKey); return []; };
+    if (cut || ctx.truncated || !ctx.roomVerified || !isTrustedRamChatKey(chatKey) || chatObj?._placeholder ||
+        chatObj?.id !== chatKey.split(':')[1] || !user?.chatId || !user.data?.trim() ||
+        typeof input?.content !== 'string' || input.content.trim() !== user.data.trim() ||
+        deriveHostCaps({ messages }).prompt.firstSystemHoisted) return skip();
+    const rows = previewMessages(messages);
+    if (!rows) return skip();
+    const scope = fullHashWithLen(JSON.stringify([chatKey, modelCtx?.model, modelCtx?.format,
+      config.modules, config.ltmStrategy, config.customLtmRules, config.roomOverrides[chatKey]?.mode]));
+    const current = { scope, messages: rows, turn: fullHashWithLen(user.chatId), channel: 'original' };
+    if (utf8ByteLength(JSON.stringify(current)) > ORIGINAL_PREVIEW_ROOM_BYTES) return skip();
+    const prior = originalPreviewRooms.get(chatKey);
+    const results = !prior || prior.scope !== scope || prior.turn === current.turn ? [] :
+      buildWhatIfComparisons(prior, current, {
+        channel: 'original', modelCtx, config, lorebookEntries: ctx.lorebookEntries,
+        loreTexts: ctx.lorebookEntries?.map((lb) => lb?.content), customRules: config.customLtmRules,
+        charName: ctx.charName, userName: ctx.userName, target: generic?.next?.target,
+        baselineCount: generic?.next?.baselineCount,
+      });
+    rememberGenericRoom(originalPreviewRooms, chatKey, current);
+    return results;
+  }
+
+  function observeWirePreview(previous, input, observation, entry, req, opts) {
+    const prior = entry._displacedLane?.segments;
+    if (!prior || entry.boundaryEvent || !entry.diff?.comparable || !prior.cacheBoundary ||
+        prior.cacheBoundary.model !== req.cacheBoundary?.model || prior.cacheBoundary.format !== req.format ||
+        prior.some((s) => /\[(?:inlineData|image_url|image|document):/.test(s.text))) return;
+    const user = prior.findLast((s) => s.role === 'user' && wireDialogueText(s));
+    if (!user || wireDialogueText(user) === input.turnId) return;
+    // 정상 장기기억은 제네릭 학습에서 제외하더라도 기존 M2의 가상 비교에는 쓸 수 있다.
+    const genericComparable = Boolean(previous && previous.scope === input.scope &&
+      previous.text === prior[0]?.text && previous.turn !== fullHashWithLen(input.turnId) && !entry.bardWiki);
+    const a = previewMessages(prior);
+    const b = previewMessages(req.segments);
+    if (!a || !b) return;
+    entry.simulations = buildWhatIfComparisons({ messages: a }, { messages: b }, {
+      channel: 'wire', genericComparable, config: opts?.assistConfig, customRules: input.customRules, loreTexts: input.loreTexts,
+      modelCtx: { format: entry.format, model: entry.model }, target: observation.next?.target,
+      baselineCount: observation.next?.baselineCount,
+    });
+    // 복수 변동의 재현 횟수는 와이어 설명에만 사용한다. 실제 보정 신뢰도는 0으로 유지한다.
+    if (genericComparable && observation.next && observation.summary.reason === 'multiple_changes') {
+      const targets = entry.simulations.filter((s) => s.available && s.target >= 0).map((s) => s.target);
+      const id = targets.join(',');
+      if (id && previous.multipleId === id) observation.summary.repeatedTargets = targets.length;
+      observation.next.multipleId = id;
+    }
+  }
+
+  function observeGenericWire(store, key, entry, req, opts) {
+    let rooms = genericWireBySession.get(store);
+    if (!rooms) {
+      rooms = new Map();
+      genericWireBySession.set(store, rooms);
+    }
+    const first = req.segments[0];
+    const lastUser = req.segments.findLast((s) => s.role === 'user' && wireDialogueText(s));
+    const valid = first?.role === 'system' && lastUser && !entry.hasMultimodal && !entry.hasExplicitCache &&
+      !entry.truncatedRawOnly && !entry.bodyTruncated && !entry.diff?.shiftedFront && !opts?.hostContextCut &&
+      !opts?.observedPrompt?.hostContextCut && !opts?.observedPrompt?.firstSystemHoisted;
+    if (!valid) {
+      rooms.delete(key);
+      return { reason: 'incomparable', changes: 0 };
+    }
+    // 동일한 유저 입력의 리롤을 새 턴으로 세지 않는다. 헤더·본문은 요약에 넣지 않는다.
+    const previous = rooms.get(key);
+    const input = {
+      channel: 'wire', text: first.text, turnId: wireDialogueText(lastUser),
+      scope: fullHashWithLen(req.format + ':' + req.model), customRules: opts?.customLtmRules,
+      loreTexts: (opts?.lorebookEntries || opts?.wireLocalLore)?.map((lb) => lb?.content),
+    };
+    const observation = entry.bardWiki
+      ? { next: null, summary: { reason: 'protected_or_ambiguous', changes: 0 } }
+      : observeGenericPreTurn(previous, input);
+    observeWirePreview(previous, input, observation, entry, req, opts);
+    rememberGenericRoom(rooms, key, commitGenericPrePlan(observation));
+    return observation.summary;
+  }
+
   const observedAlwaysLoreRamCache = new Map();
   let stateLocalLoreSeeds = new WeakMap();
 
   function clearObservedAlwaysLoreRamCache() {
     observedAlwaysLoreRamCache.clear();
     stateLocalLoreSeeds = new WeakMap();
+    originalPreviewRooms.clear();
+    genericOriginalRooms.clear();
+    activeGenericOriginalRoom = null;
+    genericWireBySession = new WeakMap();
   }
 
   function isRamIdentityPart(part) {
@@ -16387,6 +18190,103 @@
     };
   }
 
+  const ANCHAN_TAIL_INTRO = '[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n';
+  const GENERIC_TAIL_HEADERS = {
+    TAIL_STRIPPED: '[Current state data]',
+    smart_split: '[Additional records in original order]',
+  };
+
+  function estimateFinalDynamicTail(items) {
+    const tail = formatDynamicTailMessage(items);
+    return tail ? estimateTokens(tail.content) : 0;
+  }
+
+  function validateGenericConservation({ messages, plan, body, output, legacyItems = [], prefill = null }) {
+    if (!Array.isArray(messages) || !Array.isArray(body) || !Array.isArray(output) || !plan ||
+        !Object.hasOwn(GENERIC_TAIL_HEADERS, plan.mode)) return false;
+    const original = messages[0];
+    const source = original?.content;
+    const { start, end, payload, remaining } = plan;
+    if (original?.role !== 'system' || typeof source !== 'string' ||
+        !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > source.length ||
+        source.slice(start, end) !== payload || !payload.trim() || estimateTokens(payload) > GENERIC_PAYLOAD_TOKENS ||
+        source.slice(0, start) + source.slice(end) !== remaining || !remaining.trim() ||
+        remaining.slice(0, start) + payload + remaining.slice(start) !== source) return false;
+
+    // 레거시 변환이 이미 끝난 배열에서 system[0]의 지정 범위와 새 꼬리만 달라야 한다.
+    if (body[0]?.role !== 'system' || body[0].content !== source ||
+        output.length !== body.length + 1 + (prefill ? 1 : 0) ||
+        output[0]?.role !== 'system' || output[0].content !== remaining ||
+        Object.keys(original).length !== Object.keys(output[0]).length ||
+        Object.keys(original).some((k) => k !== 'content' && original[k] !== output[0][k]) ||
+        body.some((msg, i) => i > 0 && msg !== output[i]) ||
+        (prefill && output[output.length - 1] !== prefill)) return false;
+    const tail = output[body.length];
+    const prior = formatDynamicTailMessage(legacyItems);
+    const prefix = prior ? prior.content + '\n\n' : ANCHAN_TAIL_INTRO;
+    const expected = prefix + GENERIC_TAIL_HEADERS[plan.mode] + '\n' + payload;
+    if (tail?.role !== 'user' || tail.memo !== ANCHAN_ASSIST_MEMO_PREFIX + 'tail' ||
+        tail.content !== expected || estimateTokens(expected) > GEMINI4_TAIL_SAFE_BUDGET_TOKENS) return false;
+    const uniqueAt = (list, index, offset) => list.every((msg, i) => {
+      if (typeof msg?.content !== 'string') return false;
+      const at = msg.content.indexOf(payload);
+      return i === index ? at === offset && msg.content.lastIndexOf(payload) === at : at === -1;
+    });
+    return uniqueAt(messages, 0, start) && uniqueAt(output, body.length, expected.length - payload.length);
+  }
+
+  function genericCorrectionEnabled(config) {
+    return config.modules.genericTailStrip || config.modules.genericSmartSplit;
+  }
+
+  function observeGenericOriginal(messages, struct, ctx, config, chatKey, cut, loreMatchers) {
+    const skip = (reason) => ({ next: null, plan: null, summary: { reason, changes: 0 } });
+    const modules = config.modules;
+    if (modules.systemFreeze || modules.promoteStaticToSystem) return skip('module_conflict');
+    const { chatObj, modelCtx } = ctx;
+    if (!isTrustedRamChatKey(chatKey) || !chatObj || chatObj._placeholder ||
+        chatObj.id !== chatKey.split(':')[1] || ctx.roomVerified !== true ||
+        (chatObj.chaId && chatObj.chaId !== chatKey.split(':')[0])) return skip('unverified_room');
+    const caps = deriveHostCaps({ messages, hostContextCut: cut || ctx.hostContextCut || ctx.hostCaps?.prompt?.hostContextCut,
+      firstSystemHoisted: ctx.hostCaps?.prompt?.firstSystemHoisted });
+    if (caps.prompt.firstSystemHoisted) return skip('first_system_hoisted');
+    if (caps.prompt.hostContextCut || struct.hypaplusCut > 0 || ctx.truncated) return skip('context_cut');
+    const first = struct.items[0];
+    if (first?.role !== 'system' || first.origIdx !== 0 || first.region !== 'pre' || first.removed ||
+        first.isSupaMemory || first.isExample || first.ltmManaged || first.hadExplicitLtm ||
+        first.contentStr !== messages[0].content || first.msg.content !== messages[0].content ||
+        messages.some((m) => typeof m?.content !== 'string' || m.multimodals?.length ||
+          m.cachePoint || m.cache_control || m.cacheControl || m.tool_calls || m.role === 'tool' ||
+          hasPocketRisuOmittedMarker(m.content) || containsBardWikiMaterial(m.content))) {
+      return skip('unsupported_source');
+    }
+
+    // 1차 방 스냅샷과 독립적으로 원본의 마지막 실제 유저 입력을 대조한다.
+    const history = Array.isArray(chatObj.message) ? chatObj.message : [];
+    const activeUser = (m) => m?.role === 'user' && !m.disabled && !m.isComment &&
+      !struct.disabledChatIdSet.has(m.chatId);
+    const user = history.findLast(activeUser);
+    if (!user?.chatId || typeof user.data !== 'string' || !user.data.trim()) return skip('unpaired_turn');
+    const firstUser = history.find(activeUser);
+    const originalUsers = struct.items.filter((it) => it.isChatMsg && it.role === 'user');
+    const hasId = (it, m) => it.memo === m.chatId || it.msg.chatId === m.chatId;
+    if (firstUser !== user && firstUser.chatId && !originalUsers.some((it) => hasId(it, firstUser) ||
+        (it.anchorId.startsWith('anon:') && messages[it.origIdx].content.trim() === firstUser.data?.trim()))) {
+      return skip('context_cut');
+    }
+    const userText = user.data.trim().replace(/\r\n?/g, '\n');
+    const matched = originalUsers.filter((it) => !it.removed && (hasId(it, user) || it.anchorId.startsWith('anon:')) &&
+      messages[it.origIdx].content.trim().replace(/\r\n?/g, '\n') === userText);
+    if (matched.length !== 1 || matched[0] !== originalUsers[originalUsers.length - 1]) return skip('unpaired_turn');
+    const scope = fullHashWithLen(JSON.stringify([chatKey, modelCtx?.format, modelCtx?.model, modules,
+      config.modelScope, config.customLtmRules, config.roomOverrides[chatKey]?.mode]));
+    return observeGenericPreTurn(genericOriginalRooms.get(chatKey), {
+      channel: 'original', text: messages[0].content, turnId: user.chatId, scope,
+      tailStrip: modules.genericTailStrip, smartSplit: modules.genericSmartSplit,
+      customRules: config.customLtmRules, loreMatchers, loreTexts: ctx.lorebookEntries?.map((lb) => lb?.content),
+    });
+  }
+
   function formatDynamicTailMessage(tailItems) {
     if (!Array.isArray(tailItems) || tailItems.length === 0) return null;
     const order = { memory: 1, memory_delta: 1.5, depth: 2, lore_delta: 2.5, post_note: 3, system_delta: 4 };
@@ -16413,6 +18313,9 @@
           }
         }
         sections.push(lines.join('\n'));
+      } else if (item.kind === 'generic' && Object.hasOwn(GENERIC_TAIL_HEADERS, item.mode)) {
+        // 구분 공백까지 증명한 원본 span에 trim이나 줄바꿈 정규화를 적용하지 않는다.
+        sections.push(GENERIC_TAIL_HEADERS[item.mode] + '\n' + item.text);
       } else if (typeof item.text === 'string' && item.text.trim()) {
         const hdr =
           item.kind === 'memory_delta'
@@ -16430,9 +18333,7 @@
     return {
       role: 'user',
       memo: `${ANCHAN_ASSIST_MEMO_PREFIX}tail`,
-      content:
-        '[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n' +
-        sections.join('\n\n'),
+      content: ANCHAN_TAIL_INTRO + sections.join('\n\n'),
     };
   }
 
@@ -16440,6 +18341,7 @@
     if (!item || typeof item !== 'object') return '기타';
     const kind = String(item.kind || '');
     const lbl = typeof item.label === 'string' ? item.label.trim() : '';
+    if (kind === 'generic') return item.mode === 'smart_split' ? '추가 기록' : '상태 데이터';
     if (kind === 'memory_delta') return 'LTM 델타';
     if (kind === 'memory') return 'LTM 본문';
     if (kind === 'lore_delta') return '로어북 델타';
@@ -16462,8 +18364,8 @@
     return '기타';
   }
 
-  function summarizeDynamicTailBreakdown(tailItems) {
-    if (!Array.isArray(tailItems) || tailItems.length === 0) return '';
+  function dynamicTailTokenParts(tailItems) {
+    if (!Array.isArray(tailItems) || tailItems.length === 0) return [];
     const totals = new Map();
     for (const item of tailItems) {
       if (!item || typeof item !== 'object') continue;
@@ -16482,7 +18384,7 @@
         if (lines.length === 0) continue;
         tok = estimateTokens(lines.join('\n'));
       } else if (typeof item.text === 'string' && item.text.trim()) {
-        tok = estimateTokens(item.text.trim());
+        tok = estimateTokens(item.kind === 'generic' ? item.text : item.text.trim());
       } else {
         continue;
       }
@@ -16490,8 +18392,10 @@
       const cat = classifyDynamicTailItemCategory(item);
       totals.set(cat, (totals.get(cat) || 0) + tok);
     }
-    if (totals.size === 0) return '';
-    const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    return [...totals.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }
+
+  function summarizeDynamicTailBreakdown(tailItems, sorted = dynamicTailTokenParts(tailItems)) {
     const top = sorted.slice(0, 4).map(([cat, tok]) => `${cat} ~${formatNumber(tok)}`);
     if (sorted.length > 4) {
       top.push(`외 ${sorted.length - 4}종`);
@@ -16608,13 +18512,15 @@
     const tailIdx = out.findIndex((m) => m && typeof m === 'object' && m.memo === tailMemo && typeof m.content === 'string');
 
     if (tailIdx >= 0) {
-      const { headerLine, bodyRest } = stripAnchanTailAc2GuideSection(out[tailIdx].content);
+      // 재진입 때도 마지막 제네릭 섹션은 기존 가이드 정리기의 줄바꿈 정규화에서 격리한다.
+      const prior = out[tailIdx].content;
+      const rawAt = Math.max(...Object.values(GENERIC_TAIL_HEADERS).map((h) => prior.lastIndexOf('\n\n' + h + '\n')));
+      const { headerLine, bodyRest } = stripAnchanTailAc2GuideSection(rawAt < 0 ? prior : prior.slice(0, rawAt));
       const mergedSections = [...newGuideSections];
       if (bodyRest) mergedSections.push(bodyRest);
-      out[tailIdx] = {
-        ...out[tailIdx],
-        content: `${headerLine}\n\n${mergedSections.join('\n\n')}`,
-      };
+      const content = headerLine + '\n\n' + mergedSections.join('\n\n') + (rawAt < 0 ? '' : prior.slice(rawAt));
+      if (rawAt >= 0 && estimateTokens(content) > GEMINI4_TAIL_SAFE_BUDGET_TOKENS) return null;
+      out[tailIdx] = { ...out[tailIdx], content };
     } else {
       const tailMsg = formatDynamicTailMessage(
         extractedGuides.map((g) => ({ kind: 'memory', label: 'Archive Center (Guide)', text: g }))
@@ -16640,6 +18546,93 @@
       messages: out,
       syncedCount: extractedGuides.length,
     };
+  }
+
+  // 원문이나 링크를 남기지 않고, 역할별 텍스트 순서만 비교한다.
+  // 같은 역할을 연속된 parts로 합치는 호스트와 CRLF 차이는 허용한다.
+  function fingerprintWireLayout(rows, customRules, opts) {
+    const groups = [];
+    const ltm = [];
+    const geminiNonLeadSystemAsUser = Boolean(opts?.geminiNonLeadSystemAsUser);
+    for (const row of rows) {
+      let role = row?.role === 'model' ? 'assistant' : row?.role;
+      if (role === 'tools') continue;
+      if (!['system', 'user', 'assistant', 'developer'].includes(role)) return null;
+      const raw = row.text ?? row.content;
+      if (typeof raw !== 'string') return null;
+      const text = raw.replace(/\r\n?/g, '\n').trim();
+      if (!text || text === 'Continue.') continue;
+      if (geminiNonLeadSystemAsUser && role === 'system' && groups.length > 0) {
+        role = 'user';
+      }
+      if (groups.at(-1)?.role !== role) groups.push({ role, chunks: [] });
+      groups.at(-1).chunks.push(text);
+      if (!isCachePinnedStaticText(text)) {
+        for (const span of extractInlineLtmSpans(text, { customRules })) {
+          ltm.push(fullHashWithLen(text.slice(span.start, span.end)));
+        }
+      }
+    }
+    const shape = groups.map(({ role, chunks }) => [role, fullHashWithLen(chunks.join('\n').replace(/\n{2,}/g, '\n'))]);
+    return { hash: fullHashWithLen(JSON.stringify(shape)), ltm: ltm.slice(0, 32) };
+  }
+
+  function emitMatchReason(emit, entry) {
+    if (!emit || !entry || entry.roomConfidence !== 'matched' || !entry.isLikelyMain || entry.isError ||
+        !isTrustedRamChatKey(emit.chatKey) || emit.chatKey !== entry.chatKey) return 'room';
+    const when = entry.rawTs ?? entry.firstSeenBodyTs ?? entry.ts;
+    if (!Number.isFinite(when) || !Number.isFinite(emit.ts) || when < emit.ts - 5000 || when > emit.ts + 90000) return 'time';
+    if (entry.bodyTruncated || entry.truncatedRawOnly) return 'truncated';
+    if (emit.hostContextCut || entry.hostContextCut || entry.diff?.shiftedFront ||
+        entry.diff?.causeCode === 'sliding_window') return 'context_cut';
+    if (emit.firstSystemHoisted) return 'late_system';
+    if (entry.hasMultimodal || entry.hasExplicitCache || !emit.layout) return 'format';
+    const family = classifyModelFamilyForAssist(entry.model, entry.format);
+    if (emit.modelFamily && emit.modelFamily !== 'unknown' && family.confidence !== 'unknown' &&
+        emit.modelFamily !== family.confidence) return 'model';
+    const segments = entry.segments || entry._mainLaneSig?.segments || [];
+    if (!emit.originalUserHash || !emit.originalUserLength) return 'user';
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (segments[i].role !== 'user') continue;
+      const text = wireDialogueText(segments[i]).replace(/\r\n?/g, '\n').trim();
+      if (!text) continue;
+      const start = text.length - emit.originalUserLength;
+      return start >= 0 && (start === 0 || text[start - 1] === '\n') &&
+        fullHashWithLen(text.slice(start)) === emit.originalUserHash ? '' : 'user';
+    }
+    return 'user';
+  }
+
+  function compareWireFidelity(emit, entry, options = {}) {
+    const reason = emitMatchReason(emit, entry);
+    if (reason || emit.ambiguous || options.ambiguous) {
+      return { status: 'incomparable', reason: reason || 'ambiguous' };
+    }
+    const actual = fingerprintWireLayout(entry.segments || entry._mainLaneSig.segments, options.customRules);
+    if (!actual) return { status: 'incomparable', reason: 'format' };
+    const same = actual.hash === emit.layout.hash ||
+      Boolean(entry.format === 'gemini' && emit.geminiLayout && actual.hash === emit.geminiLayout.hash);
+    const ltmLike = !same && actual.ltm.some((sig) => !emit.layout.ltm.includes(sig));
+    return {
+      status: same ? 'consistent' : 'changed_after_assist',
+      reason: same ? 'matched' : ltmLike ? 'ltm_like' : 'downstream',
+      modules: emit.modules.slice(), emitTs: emit.ts, telemetryTs: emit.telemetryTs,
+    };
+  }
+
+  function pairFreshWireRows(store, emit, previousSeq, customRules) {
+    if (!emit || store.pairedEmits?.has(emit)) return;
+    const rows = store.mainHistory.filter((e) => e._seq > previousSeq && e.chatKey === emit.chatKey &&
+      e.roomConfidence === 'matched' && e.isLikelyMain && !e.isError);
+    if (!rows.length) return;
+    const matches = rows.filter((e) => !emitMatchReason(emit, e));
+    for (const row of rows) {
+      row.wireFidelity = compareWireFidelity(emit, row, { customRules, ambiguous: matches.length > 1 });
+    }
+    if (matches.length) {
+      if (!store.pairedEmits) store.pairedEmits = new WeakSet();
+      store.pairedEmits.add(emit);
+    }
   }
 
   function buildAssistEmitFingerprint(messages, opts) {
@@ -16703,9 +18696,27 @@
       }
     }
 
+    const original = Array.isArray(opts?.originalMessages) ? opts.originalMessages : msgs;
+    const user = [...original].reverse().find((m) => m?.role === 'user' && typeof m.content === 'string' &&
+      !String(m.memo || '').startsWith(ANCHAN_ASSIST_MEMO_PREFIX) && m.content.trim() && m.content.trim() !== 'Continue.');
+    const originalText = user?.content.replace(/\r\n?/g, '\n').trim() || '';
+    const prompt = opts?.promptCaps || deriveHostCaps({ messages: original }).prompt;
+    const layout = original.some((m) => m?.multimodals?.length || typeof m?.content !== 'string')
+      ? null : fingerprintWireLayout(msgs, customRules);
+    const geminiLayout = layout ? fingerprintWireLayout(msgs, customRules, { geminiNonLeadSystemAsUser: true }) : null;
     return {
       ts: Number.isFinite(opts?.ts) ? opts.ts : Date.now(),
       chatKey: String(opts?.chatKey || 'default'),
+      originalUserHash: originalText ? fullHashWithLen(originalText) : '',
+      originalUserLength: originalText.length,
+      modelFamily: opts?.modelCtx?.confidence ||
+        classifyModelFamilyForAssist(opts?.modelCtx?.model, opts?.modelCtx?.format).confidence,
+      telemetryTs: opts?.telemetryTs,
+      layout,
+      geminiLayout,
+      hostContextCut: Boolean(prompt.hostContextCut || opts?.hostContextCut),
+      firstSystemHoisted: Boolean(prompt.firstSystemHoisted),
+      modules: Array.isArray(opts?.appliedModules) ? opts.appliedModules.slice(0, 7) : [],
       outSegments: msgs.length,
       outChars,
       systemChars,
@@ -16723,7 +18734,7 @@
 
   function detectPostAssistOrderDrift(emitSnap, fetchEntry, customRules) {
     const clean = { drifted: false, reason: '', detail: '', detectedLabel: '' };
-    if (!emitSnap || !fetchEntry || fetchEntry.isError || !fetchEntry.isLikelyMain) return clean;
+    if (!emitSnap || !fetchEntry || !hasRoomEvidence(fetchEntry) || fetchEntry.isError || !fetchEntry.isLikelyMain) return clean;
     if (emitSnap.chatKey && fetchEntry.chatKey && emitSnap.chatKey !== 'default' && emitSnap.chatKey !== fetchEntry.chatKey) {
       return clean;
     }
@@ -16886,6 +18897,7 @@
   }
 
   function applyImplicitCacheAssist(messages, ctx) {
+    const originalRooms = ctx?.simulation ? new Map() : genericOriginalRooms;
     const nowMs = Number.isFinite(ctx?.nowMs) ? ctx.nowMs : Date.now();
     const chatKey = String(ctx?.chatKey || 'default');
     const safeOrigState = cloneChatAssistState(ctx?.chatState);
@@ -16943,6 +18955,11 @@
     // 최상위 fail-safe try/catch: 어떤 예외에서도 원본 messages 100% 무변조 패스스루!
     try {
       const config = normalizeAssistConfig(ctx?.assistConfig);
+      if (!ctx?.simulation && ctx?.roomVerified === true && ctx.type === 'model') noteGenericRoomVisit(chatKey);
+      const genericEnabled = genericCorrectionEnabled(config);
+      if (!genericEnabled || config.modules.systemFreeze || config.modules.promoteStaticToSystem) {
+        originalRooms.delete(chatKey);
+      }
       if (!Array.isArray(messages) || messages.length === 0) {
         return {
           messages,
@@ -16962,6 +18979,7 @@
       // 1) 활성화 / 방별 오버라이드 / 모델 스코프 판정
       const elig = evaluateAssistEligibility(config, chatKey, ctx?.modelCtx);
       if (!elig.active) {
+        originalRooms.delete(chatKey);
         return {
           messages,
           modified: false,
@@ -16977,6 +18995,8 @@
         luchanLeaseActive: Boolean(ctx?.luchanLeaseActive),
       });
       if (conflict.passthrough) {
+        if (conflict.reason !== 'aux_plugin_prompt' && conflict.reason !== 'already_assisted' &&
+            conflict.reason !== 'non_model_type') originalRooms.delete(chatKey);
         if (conflict.reason === 'already_assisted' && config.modules.tailRelocation) {
           const ac2Sync = reconcileAlreadyAssistedAc2Guide(messages);
           if (ac2Sync && ac2Sync.modified) {
@@ -17011,6 +19031,8 @@
       // 3) 프롬프트 구조 분석 (원본 객체 불변 clone)
       const nextState = cloneChatAssistState(safeOrigState);
       nextState.updatedAt = nowMs;
+      // 제네릭 처리 중인 선두 본문은 이전 2B-auto 접미사 저장 필드로 넘기지 않는다.
+      if (genericEnabled) nextState.sys0SuffixTracker = null;
       let hadPriorTurn = Boolean(nextState.lastObservedTurnId);
       let hadPostSystemBaselineBeforeTurn = Boolean(nextState.postSystemBaselined);
       let prevObservedTurnId = nextState.lastObservedTurnId;
@@ -17035,18 +19057,23 @@
             ? ctx.cbsEvalStats.evaluatedMap
             : null;
       const loreMatchers =
-        (config.modules.lorebookAnchor || config.modules.tailRelocation) && Array.isArray(ctx?.lorebookEntries)
+        (genericEnabled || config.modules.lorebookAnchor || config.modules.tailRelocation) && Array.isArray(ctx?.lorebookEntries)
           ? buildLoreMatchersList(ctx.lorebookEntries, charName, userName, { evaluatedMap: evaluatedLoreMap })
           : [];
       const dupIds = collectDuplicateLoreIds(ctx?.lorebookEntries);
       const staticLoreMatchers =
-        (config.modules.tailRelocation || config.modules.lorebookAnchor) && Array.isArray(ctx?.lorebookEntries)
+        (genericEnabled || config.modules.tailRelocation || config.modules.lorebookAnchor) && Array.isArray(ctx?.lorebookEntries)
           ? ctx.lorebookEntries
               .map((lb) => buildLoreMatcher(lb, charName, userName, { onlyAlwaysActive: true, evaluatedMap: evaluatedLoreMap, duplicateIdSet: dupIds }))
               .filter(Boolean)
           : [];
 
       // 4) Module 4: 청크 단위 슬라이딩 윈도우
+      const rawChatIdSetBeforeWin = new Set(struct.items.filter((it) => it.isChatMsg).map((it) => it.anchorId));
+      const rawHostMissingFront =
+        prevChatCountBeforeWin >= 4 &&
+        Boolean(prevFirstChatIdBeforeWin) &&
+        !rawChatIdSetBeforeWin.has(prevFirstChatIdBeforeWin);
       let winRes = { trimmedCount: 0, chunkStepFired: false, skippedLtmCut: false, pinnedId: nextState.windowStartChatId };
       if (config.modules.quantizedWindow) {
         winRes = applyQuantizedSlidingWindow(struct, nextState, config, ctx?.modelCtx);
@@ -17083,6 +19110,21 @@
         prevChatCountBeforeWin >= 4 && previousDialogueIds.has(soleSurvivingChat.anchorId);
       const preserveCutHistory = memoOnlySurvivor || (missingFront && !looksFullReset && !isTrueRewind &&
         survivingChatsAfterWin.length > 0 && survivingChatsAfterWin.length < prevChatCountBeforeWin);
+      const m4AbsorbedHostFrontCut = Boolean(
+        config.modules.quantizedWindow &&
+          winRes.trimmedCount > 0 &&
+          !winRes.skippedLtmCut &&
+          !struct.hypaplusCut &&
+          !looksFullReset &&
+          !isTrueRewind &&
+          !(isHostOrLtmFrontCut && soleSurvivingIdx > 0)
+      );
+      const effectiveHostContextCut = Boolean(
+        struct.hypaplusCut > 0 ||
+          winRes.skippedLtmCut ||
+          (isHostOrLtmFrontCut && soleSurvivingIdx > 0) ||
+          (rawHostMissingFront && !m4AbsorbedHostFrontCut)
+      );
 
       // 완전 리셋 감지 시 모든 모듈별 누적 기준선·트래커를 중앙 일괄 초기화해 이전 채팅 잔재의 1턴째 오탐/누수 차단
       if (looksFullReset) {
@@ -17446,6 +19488,20 @@
         preBardWikiEmitted = true;
       }
 
+      // 원본과 전용 모듈 처리 결과가 동일한 system[0]만 제네릭 보정에 참여한다.
+      const frontCut = looksFullReset || isTrueRewind || effectiveHostContextCut;
+      const generic = genericEnabled && !ctx?.simulation ? observeGenericOriginal(messages, struct, ctx, config, chatKey,
+        frontCut, [...loreMatchers, ...staticLoreMatchers]) : null;
+      if (!ctx?.simulation && ctx?.roomVerified) {
+        baseTelemetry.simulations = observeOriginalPreview(messages, ctx, config, generic,
+          frontCut || struct.hypaplusCut > 0 || ctx.hostContextCut || ctx.hostCaps?.prompt?.hostContextCut);
+      }
+      const plan = generic?.plan;
+      const bodyBeforeGeneric = plan ? out.slice() : null;
+      if (plan) {
+        out[0] = { ...messages[0], content: plan.remaining };
+        dynamicTailItems.push({ kind: 'generic', mode: plan.mode, text: plan.payload });
+      }
       const tailMsg = formatDynamicTailMessage(dynamicTailItems);
       if (tailMsg) out.push(tailMsg);
       // post assistant 벽 뒤 정적 system/user 카드가 승격·제거되어 의도치 않게 assistant/model로 끝나게 된 경우 안전 user 스텁 추가
@@ -17473,13 +19529,32 @@
       }
       if (prefillMsg) out.push(prefillMsg);
 
-      // 최종 꼬리 추정 토큰 계산 (M3 델타가 추가되었을 수도 있으므로 최종 재계산)
       const finalPostFixedTok = struct.items.reduce(
         (acc, it) => (it.removed || it.region !== 'post' ? acc : acc + estimateTokens(it.contentStr)),
         0
       );
       const finalTailTok = tailMsg ? estimateTokens(tailMsg.content) : 0;
       const finalTrailingPostEstTokens = finalPostFixedTok + finalTailTok;
+      const tailParts = dynamicTailTokenParts(dynamicTailItems);
+      if (plan) {
+        const overBudget = finalTrailingPostEstTokens > GEMINI4_TAIL_SAFE_BUDGET_TOKENS;
+        const valid = !overBudget && validateGenericConservation({
+          messages, plan, body: bodyBeforeGeneric, output: out,
+          legacyItems: dynamicTailItems.slice(0, -1), prefill: prefillMsg,
+        });
+        if (!valid) {
+          originalRooms.delete(chatKey);
+          if (!ctx?.simulation) originalPreviewRooms.delete(chatKey);
+          return {
+            messages, modified: false, nextChatState: safeOrigState,
+            telemetry: { ...baseTelemetry, reason: 'generic_validation_failed',
+              genericPre: { ...generic.summary, reason: overBudget
+                ? 'tail_budget' : 'conservation' },
+              label: '꼬리 예산 또는 원문 보존 확인 실패 · 원본 유지', mutationEligible: false },
+          };
+        }
+        appliedModules.push(plan.mode === 'smart_split' ? 'genericSmartSplit' : 'genericTailStrip');
+      }
 
       // 안전망: 출력이 비어 버렸으면 원본 패스스루
       if (out.length === 0) {
@@ -17517,6 +19592,7 @@
         : beforeEstTokens;
 
       const summaryParts = [];
+      if (plan) summaryParts.push(plan.mode === 'smart_split' ? '추가 기록 분리 ' + plan.appended + '건' : '상태 데이터 꼬리 분리');
       if (loreRes.promotedCount > 0 || loreRes.replayedCount > 0) {
         summaryParts.push(`로어북 앵커 ${loreRes.replayedCount}건${loreRes.promotedCount > 0 ? `(+${loreRes.promotedCount})` : ''}`);
       }
@@ -17565,12 +19641,16 @@
       const staticAnchorPlacement =
         hasPreStatic && hasTurnStatic ? 'mixed' : hasPreStatic ? 'pre' : hasTurnStatic ? 'turn' : '';
 
-      return {
+      const result = {
         messages: modified ? out : messages,
         modified,
         nextChatState: nextState,
         telemetry: {
           ...baseTelemetry,
+          bardWiki: messages.some((m) => typeof m.content === 'string' && containsBardWikiMaterial(m.content)),
+          hostContextCut: effectiveHostContextCut,
+          m4AbsorbedHostFrontCut,
+          ...(generic ? { genericPre: generic.summary, mutationEligible: Boolean(plan) } : {}),
           status: modified ? 'applied' : 'noop',
           reason: modified ? 'applied' : 'no_mutation_needed',
           label: modified
@@ -17585,13 +19665,16 @@
           alwaysStrippedCount: alwaysLoreRes.strippedCount,
           alwaysDeltaFrozenCount: alwaysLoreRes.deltaFrozenCount,
           alwaysRebaselinedCount: alwaysLoreRes.rebaselinedCount,
-          relocatedTailCount: tailRes.relocatedCount,
+          relocatedTailCount: tailRes.relocatedCount + (plan ? 1 : 0),
           staticAnchorPromotedCount: staticRes.promotedCount,
           staticAnchorReplayedCount: staticRes.replayedCount,
           staticAnchorDedupedCount: staticRes.dedupedCount,
           staticAnchorPlacement,
           trailingPostEstTokens: finalTrailingPostEstTokens,
-          tailBreakdown: tailMsg ? summarizeDynamicTailBreakdown(dynamicTailItems) : '',
+          tailBreakdown: tailMsg ? summarizeDynamicTailBreakdown(dynamicTailItems, tailParts) : '',
+          tailParts: tailParts.map(([name, tokens]) => ({ name, tokens })),
+          formattedTailTokens: finalTailTok,
+          fixedPostTokens: finalPostFixedTok,
           systemPromotedCount: sysPromoRes.promotedCount,
           systemPromotedTokens: sysPromoRes.promotedEstTokens,
           systemPromotionStatus: sysPromoRes.status,
@@ -17611,7 +19694,10 @@
           afterEstTokens,
         },
       };
+      if (generic) rememberGenericRoom(originalRooms, chatKey, commitGenericPrePlan(generic, true));
+      return result;
     } catch (err) {
+      originalRooms.delete(chatKey);
       const msg = err && err.message ? String(err.message) : String(err || 'unknown error');
       return {
         messages,
@@ -17636,6 +19722,8 @@
     if (cfg.modules?.quantizedWindow) mods.push(`청크윈도우(${cfg.windowChunkPct}%)`);
     if (cfg.modules?.systemFreeze) mods.push('시스템동결[실험]');
     if (cfg.modules?.promoteStaticToSystem) mods.push('체크포인트#1승격');
+    if (cfg.modules?.genericTailStrip) mods.push(PREVIEW_MODULES.genericTailStrip);
+    if (cfg.modules?.genericSmartSplit) mods.push(PREVIEW_MODULES.genericSmartSplit);
     const labelPart = tel?.label ? ` · ${safeSlice(redactSensitiveText(tel.label), 96)}` : '';
     const diagPart =
       tel && tel.status === 'skipped' && tel.modelDiag
@@ -17669,6 +19757,14 @@
       format: String(tel.format || 'unknown'),
       modelDiag: md,
       appliedModules: Array.isArray(tel.appliedModules) ? tel.appliedModules.slice(0, 8) : [],
+      ...(tel.genericPre ? {
+        mutationEligible: tel.mutationEligible === true,
+        genericPre: {
+          mode: tel.genericPre.mode, reason: tel.genericPre.reason, changes: tel.genericPre.changes,
+          cooldown: tel.genericPre.cooldown || 0, payloadTokens: tel.genericPre.payloadTokens || 0,
+          appended: tel.genericPre.appended || 0,
+        },
+      } : {}),
       promotedLoreCount: Number(tel.promotedLoreCount) || 0,
       replayedLoreCount: Number(tel.replayedLoreCount) || 0,
       alwaysStrippedCount: Number(tel.alwaysStrippedCount) || 0,
@@ -17848,19 +19944,23 @@
     '아래 사용자가 전달하는 "AI 상담용 진단 로그"만 근거로 간결하고 정확한 한국어 처방을 작성하십시오.',
     '',
     '[화이트리스트 — 반드시 아래 실제 메뉴·모듈명만 언급하고 로그에 없는 메뉴·옵션명을 절대 창작하지 마십시오]',
-    '- 안쨩 [캐시 보정] 실제 5개 모듈:',
+    '- 안쨩 [캐시 보정]에서 제공하는 7개 모듈',
     '  1) 로어북 앵커 (M1 · 턴-앵커 기반 동적 로어북 승격)',
     '  2) 꼬리 재배치 (M2 · Depth 고정 주입 · LTM 꼬리 재배치 / 스마트 분할 / 정적 앵커)',
     '  3) 청크 윈도우(M4) (청크 단위 슬라이딩 윈도우)',
     '  4) 시스템 동결(M3) (시스템 선두 미세변동 동결 + 꼬리 델타 패치)',
     '  5) 체크포인트 #1 승격 (대형 정적 블록 systemInstruction 승격, Gemini 전용 선택 기능)',
+    '  6) 변동 데이터 이동 (반복 변동하는 데이터 한 구간만 이동)',
+    '  7) 추가 기록 분리 (기존 기록이 그대로일 때 새로 붙은 부분만 분리)',
+    '- 6번과 7번은 기본 꺼짐이며 M3 또는 체크포인트 #1이 우선합니다. 마크다운 진단 전용 구간과 BardWiki는 두 보정의 대상에서 제외합니다.',
     '- RisuBard 권장 설정: Cache-friendly / 정적·동적 분리, 최근 응답 수(컨텍스트 절삭 주의), Depth 주입 위치 확인.',
     '',
     '[증상별 판독 규칙]',
-    '- 보정 후에도 꼬리(trailingPostEstTokens)가 2,049 tok을 초과하면 "꼬리 내역(tailBreakdown)" 1위 주범을 지목하고 해당 외부 주입(LTM·작가의 노트·동적 지시) 예산 축소를 권고하십시오.',
-    '- 매 턴 앞쪽 대화가 밀리면(sliding_window) 청크 윈도우(M4) 활성화 또는 RisuAI 최대 컨텍스트·프리셋 Chat 턴 제한·RisuBard 최근 응답 수 점검을 안내하십시오.',
-    '- 서버 Usage가 Streamed Fetch(stream_opaque)로 미측정이면 본체 스트리밍 미기록 환경 제약임을 설명하고, 프리픽스 일치율 기준으로 파손 여부를 판독하십시오.',
-    '- 후행 플러그인 순서 드리프트가 보이면 플러그인 로드 순서를 안쨩보다 앞으로 두거나 앞단 주입을 끄라고 안내하십시오.',
+    '- Gemini 4에서만 꼬리 1,400 토큰 이하를 권장하고 2,049 토큰 이상이면 가장 큰 꼬리 항목의 예산 축소를 안내하십시오. 크기만으로 미적중을 확정하지 마십시오.',
+    '- 앞 대화가 잘리면 최대 컨텍스트와 프리셋의 턴 제한을 확인하십시오. 호스트가 이미 정리하거나 BardWiki가 보이면 M4 끄기와 장기기억 자동을 우선 안내하십시오.',
+    '- 집계 대기 중과 카운터 미제공을 구분하고 둘 다 0%로 해석하지 마십시오. What-If는 문자 기준 가정이며 실제 적중률이나 절감액이 아닙니다.',
+    '- 전송 검증이 changed_after_assist이면 후행 변환과 요청 처리 순서를 점검하도록 안내하고 특정 플러그인을 원인으로 단정하지 마십시오. 비교 불가는 판정을 보류하십시오.',
+    '- 도구·핀·유지 설정 변경을 먼저 점검하고, 미귀속 요청은 이 방의 비용 분석에서 제외하십시오.',
     '- 프리픽스 일치율이 100%인데 서버 실측 적중률이 낮을 때 절대 "5분 TTL 만료"라고 단정하지 마십시오. 암시적 캐시는 서버 부하·라우팅·변동 유지 시간에 따라 서버 측 캐시 미스가 발생할 수 있다고 중립적으로 안내하십시오.',
     '- 로그에 없는 수치를 지어내지 말고, 확인 불가 항목은 확인 불가로 명시하십시오.',
     '',
@@ -17876,7 +19976,7 @@
       .replace(/\u0000/g, '')
       .replace(/\r\n?/g, '\n');
     if (!src.trim()) return '';
-    // 1단계: 최우선 HTML 이스케이프로 <script>/<img onerror>/속성 인젝션/javascript: 벡터를 원천 차단
+    // 1단계: 최우선 HTML 이스케이프로 script 태그/<img onerror>/속성 인젝션/javascript: 벡터를 원천 차단
     const escaped = escapeHtml(src);
     const fmtInline = (line) => {
       const codeSlots = [];
@@ -18346,7 +20446,7 @@
     const allMain = (Array.isArray(p.mainHistory) ? p.mainHistory : []).filter(
       (h) => h && h.isLikelyMain && h.laneKind !== 'plugin' && !h.isError
     );
-    const scopedMain = hasScopedKey ? allMain.filter((h) => h.chatKey === activeChatKey) : allMain;
+    const scopedMain = allMain.filter((h) => hasRoomEvidence(h) && (!hasScopedKey || h.chatKey === activeChatKey));
     const assistConfig = p.assistConfig || {};
     const assistHistory = (Array.isArray(p.assistHistory) ? p.assistHistory : []).filter(
       (h) => h && (!hasScopedKey || !h.chatKey || h.chatKey === activeChatKey)
@@ -18397,14 +20497,12 @@
     const h0 = assistHistory[0] || null;
     const h1 = assistHistory[1] || null;
     const latestMain = scopedMain[0] || null;
-    const modelStr = String(latestMain?.model || p.modelHint || '').toLowerCase();
-    const isGeminiModel =
-      latestMain?.format === 'gemini' ||
-      latestMain?.format === 'gemini_interactions' ||
-      /gemini/.test(modelStr) ||
-      Boolean(p.isGemini);
+    const isGemini4 = isGemini4BudgetModel({
+      model: latestMain?.model || p.modelHint || h0?.model,
+      format: latestMain?.format || h0?.format || 'gemini',
+    });
     if (
-      isGeminiModel &&
+      isGemini4 &&
       h0?.status === 'applied' &&
       h1?.status === 'applied' &&
       (Number(h0.trailingPostEstTokens) || 0) >= GEMINI4_DEADZONE_TOKENS &&
@@ -18423,10 +20521,958 @@
     return banners;
   }
 
+  // § v1.0 관측·보정 화면. 보이는 문구와 지표를 원문·방 ID에서 분리한다.
+  function describeGenericPause(config, telemetry, prompt = {}, chatKey) {
+    const mods = config.modules;
+    if (!genericCorrectionEnabled(config)) return '꺼짐 · 두 기능은 따로 켤 수 있어요.';
+    if (!config.enabled) return '일시 중지 · 캐시 보정이 꺼져 있습니다.';
+    if (config.roomOverrides[chatKey]?.mode === 'force_off') return '이 방에서 중지 · 방별 설정이 우선합니다.';
+    if (mods.systemFreeze || mods.promoteStaticToSystem) {
+      const active = [mods.systemFreeze && 'M3', mods.promoteStaticToSystem && 'CP#1'].filter(Boolean);
+      return '일시 중지 · ' + active.join('과 ') + ' 우선';
+    }
+    if (prompt.firstSystemHoisted) return '일시 중지 · 첫 시스템이 대화 뒤에 있습니다 (#416).';
+    if (prompt.hostContextCut) return '일시 중지 · 앞 대화가 잘려 비교할 수 없습니다.';
+    const obs = telemetry?.genericPre;
+    const reason = obs?.reason || telemetry?.reason;
+    const cooldown = obs?.cooldown ? ' · ' + obs.cooldown + '턴 더 대기' : '';
+    const labels = {
+      room_reset: '이 방의 데이터 학습을 초기화했습니다.',
+      context_cut: '앞 대화 잘림', unverified_room: '방 확인 대기', unpaired_turn: '입력 확인 대기',
+      first_system_hoisted: '첫 시스템이 대화 뒤에 있음 (#416)',
+      room_budget: '방별 메모리 한도 64KB', payload_budget: '데이터 한도 초과 (600토큰 또는 추가 16건)',
+      tail_budget: '꼬리 합계 1,400토큰 초과', conservation: '원문 보존 검사 실패',
+      generic_validation_failed: '꼬리 예산 또는 원문 보존 검사 실패', mode_disabled: '해당 데이터 보정 꺼짐',
+      cooldown: '변동 양상 재확인', multiple_changes: '여러 구간이 동시에 변경됨', rewind: '이전 턴으로 이동',
+      append_rejected: '기록이 삭제·변경되거나 순서가 바뀜', strip_rejected: '단일 구간 확인 실패',
+      layout_changed: '구간 구조 변경', framing_changed: '주변 문맥 변경', target_changed: '변동 위치 변경',
+      mode_changed: '데이터 형식 변경', reroll_changed: '같은 턴의 재생성 결과 변경',
+      protected_card: '캐릭터·세계관 보호', ambiguous_target: '같은 이름의 구간이 여러 개임',
+      protected_or_ambiguous: '보호 구간 또는 불명확한 구조', not_data: '독립 데이터 구간 없음',
+      unsupported_source: '전용 메모리 또는 지원하지 않는 입력', model_scope: '모델 범위 밖',
+    };
+    if (obs?.cooldown || reason === 'cooldown') {
+      return '자동 중지 · ' + (labels[reason] || '관측 초기화') + (cooldown || ' · 다음 턴부터 재탐지');
+    }
+    if (telemetry?.mutationEligible) return '적용 완료 · ' + (obs?.mode === 'smart_split' ? '추가 기록 분리' : '변동 데이터 이동');
+    if (labels[reason]) return '원본 유지 · ' + labels[reason];
+    if (telemetry?.status === 'skipped') return '원본 유지 · 적용 범위와 모델을 확인하세요.';
+    return '탐지 중 · 연속 변동 ' + (obs?.changes || 0) + '/2회';
+  }
+
+  function describeWireFidelity(fidelity) {
+    if (fidelity?.status === 'consistent') return '전송 구조 일치';
+    if (fidelity?.status === 'changed_after_assist') {
+      return fidelity.reason === 'ltm_like' ? '후행 변경 · 장기기억 유사 삽입' : '후행 단계에서 변경됨';
+    }
+    const why = {
+      ambiguous: '요청 중복', model: '요청 모델 불일치', user: '유저 입력 불일치', room: '방 미확인', time: '시각 차이',
+      context_cut: '앞 대화 잘림', late_system: '시스템 승격 가능성', truncated: '로그 절단', format: '형식 차이',
+    };
+    return fidelity ? '비교 불가 · ' + (why[fidelity.reason] || '근거 부족') : '비교할 요청 대기 중';
+  }
+
+  function describeWireShadow(obs) {
+    if (obs?.repeatedTargets) return '여러 구간 반복 변동 · 진단 전용';
+    if (!obs || !obs.changes) return obs?.reason === 'incomparable' ? '비교 불가' : '반복 변동 확인 전';
+    const name = obs.mode === 'shadow' ? (obs.kind === 'heading' ? '마크다운' : '문단') + ' · 진단 전용' :
+      obs.mode === 'smart_split' ? '기록 추가' : '데이터 블록';
+    return name + (obs.changes >= 2 ? ' · 반복 변동' : ' · 1회 변동');
+  }
+
+  function describeNextChange(change) {
+    if (!change) return '추가 변동 없음';
+    const kind = change.kind === 'pre' ? (change.causeCode === 'dynamic_macro' ? '다음 동적 값' : '앞쪽 구간') :
+      change.kind === 'tail' ? '이동한 꼬리' : change.kind === 'system' ? '후행 시스템' : '대화 경계';
+    return kind + ' · #' + (change.segIndex + 1) + ' · ' + formatNumber(change.position) + '자 지점';
+  }
+
+  function describeBoundary(entry) {
+    const code = entry?.boundaryEvent;
+    if (Object.hasOwn(BOUNDARY_CAUSES, code)) return BOUNDARY_CAUSES[code];
+    if (entry?.diff?.afterBreakpoint) return '마지막 캐시 핀 뒤 변경';
+    if (entry?.cacheBoundary?.automatic) return '자동 캐시 핀 사용';
+    if (entry?.cacheBoundary?.count) return '캐시 핀 ' + entry.cacheBoundary.count + '개';
+    return '별도 캐시 핀 없음';
+  }
+
+  function buildFlagshipViewModel(input = {}) {
+    const { history = [], chatKey, diagnostics = {}, nowMs = Date.now() } = input;
+    const config = normalizeAssistConfig(input.assistConfig);
+    const rows = verifiedRoomRows(history, chatKey);
+    const latest = rows[0];
+    const tel = input.telemetry?.chatKey === chatKey ? input.telemetry : null;
+    const caps = input.hostCaps || deriveHostCaps();
+    const prompt = tel?.promptCaps || input.promptCaps || caps.prompt || {};
+    const logs = caps.logs || {};
+    const roomVerified = isTrustedRamChatKey(chatKey) && Boolean(input.roomVerified ?? (latest || tel));
+    const arrival = deriveUsageArrival(latest, nowMs);
+    const counterLabel = arrival.state === 'measured'
+      ? arrival.label + ' ' + formatPct(latest.usage.hitPct) + (arrival.delayMs ? ' · 약 ' + Math.round(arrival.delayMs / 1000) + '초 후' : '')
+      : arrival.label;
+    const limit = { saturated: logs.saturated || diagnostics.saturated, possibleMissingLogs: diagnostics.possibleMissingLogs };
+    const notes = [];
+    if (limit.saturated) notes.push('최근 로그 20/20건이 모두 새 기록입니다. 일부 요청이 빠졌을 수 있어요.');
+    else if (limit.possibleMissingLogs) notes.push('로그 창이 한 번 가득 차 이전 요청이 일부 빠졌을 수 있어요.');
+    if (logs.clockSkew) notes.push('호스트 시계 차이로 만료 시각 비교를 보류합니다.');
+    if (logs.truncation || latest?.bodyTruncated) notes.push('긴 로그가 잘려 전체 구조를 확인할 수 없습니다.');
+    if (logs.nonHttpUrlBreaks) notes.push('호스트에서 일부 주소의 로그를 읽지 못했습니다.');
+    if (caps.perm?.fetchLogs === 'denied') notes.push('로그 읽기 권한이 없어 전송 결과는 확인할 수 없습니다.');
+    if (prompt.firstSystemHoisted) notes.push('첫 시스템이 대화 뒤에 있습니다. 호스트가 맨 앞으로 옮길 수 있어 데이터 보정을 막았습니다 (#416).');
+    if (prompt.hostContextCut) notes.push('앞 대화가 잘려 원본과 전송 구조의 비교를 보류합니다.');
+    const freshEmit = tel && latest?.wireFidelity?.telemetryTs && tel.ts !== latest.wireFidelity.telemetryTs;
+    const fidelity = freshEmit ? null : latest?.wireFidelity;
+    const isHarmlessStableDrift = (entry, fid = entry?.wireFidelity) => (
+      fid?.status === 'changed_after_assist' &&
+      fid.reason !== 'ltm_like' &&
+      Boolean(entry?.diff?.comparable) &&
+      (entry.diff.prefixMatchPct ?? 0) >= 95 &&
+      (!entry?.usage?.found || (entry.usage.hitPct ?? 0) >= 85)
+    );
+    if (fidelity?.status === 'changed_after_assist') {
+      notes.push(isHarmlessStableDrift(latest, fidelity)
+        ? '후행 단계에서 소폭 변경이 감지됐으나 앞단 프리픽스와 캐시는 안정적으로 유지되고 있습니다.'
+        : '요청 트리거, 본문 변환, 다른 플러그인 또는 호스트에서 내용이나 순서가 달라졌습니다.');
+    }
+    const original = tel?.simulations || [];
+    const wire = latest?.simulations || [];
+    const originalAvailable = original.some((x) => x.available && x.active);
+    const sims = originalAvailable || !wire.length ? original : wire;
+    const top = sims.find((x) => x.available && x.active && x.gainPct > 0) ||
+      sims.find((x) => x.available && x.active) || null;
+    const xray = buildPromptXRay(latest, tel, top);
+    const comparable = rows.filter((r) => r.model === latest?.model && r.format === latest?.format).slice(0, 6);
+    const evidence = {
+      roomVerified, modelKnown: Boolean(latest?.model && latest.model !== 'unknown' || tel?.model && tel.model !== 'unknown'),
+      measured: Boolean(latest && measuredRead(latest)), bardWiki: Boolean(latest?.bardWiki || tel?.bardWiki),
+      partialWindow: limit.saturated || latest?.windowSaturated || latest?.bodyTruncated,
+      timeUncertain: latest?.timeSource === 'uncertain',
+      deadzoneCount: comparable.filter((e) => compatibleWindowRow(e) &&
+        e.geminiDeadzoneDiag?.detected && isGemini4BudgetModel(e)).length,
+      driftCount: comparable.filter((e) => e.wireFidelity?.status === 'changed_after_assist' && !isHarmlessStableDrift(e)).length,
+    };
+    const applied = (fidelity?.modules || tel?.appliedModules || []).filter((key) => Object.hasOwn(PREVIEW_MODULES, key));
+    const appliedText = applied.length ? applied.map((key) => PREVIEW_MODULES[key]).join(' · ') :
+      !config.enabled ? '보정 꺼짐' : tel ? '원본 유지' : '보정 기록 없음';
+    const timeLabel = latest?.timeSource === 'host' ? '호스트 시각' : latest?.timeSource === 'live_observed' ?
+      '관측 시각' : '시각 미확인';
+    const knownCode = Object.hasOwn(BOUNDARY_CAUSES, latest?.boundaryEvent) ? latest.boundaryEvent : '';
+    return {
+      counts: summarizeRoomObservations(history, chatKey), filter: Boolean(input.verifiedOnly),
+      hasLatest: Boolean(latest), roomVerified, notes, counterLabel, timeLabel,
+      diagnostics: {
+        wire: describeWireFidelity(fidelity), wireStatus: fidelity?.status || 'incomparable',
+        shadow: describeWireShadow(latest?.genericPre), boundary: describeBoundary(latest),
+        boundaryEvent: knownCode, applied: appliedText, firstSystemHoisted: Boolean(prompt.firstSystemHoisted),
+        cause: latest?.diff?.firstDiff ? '구간 #' + (latest.diff.firstDiff.segIndex + 1) + ' · ' +
+          formatNumber(latest.diff.samePrefixChars) + '자 이후' : latest?.diff?.comparable ? '평문 누적 유지' : '비교 기준 대기',
+      },
+      preview: { top, sims, channel: top?.channel || sims[0]?.channel || '', next: top ? describeNextChange(top.nextChange) : '' },
+      xray, retention: evaluateRetentionScenarios(history, chatKey, limit),
+      economics: buildObservedEconomics(history, chatKey, limit),
+      tuner: deriveAssistRecommendations({ ...caps, prompt }, evidence, config),
+      generic: { pause: describeGenericPause(config, tel, prompt, chatKey), enabled: config.enabled,
+        tail: config.modules.genericTailStrip, split: config.modules.genericSmartSplit },
+      undo: input.undo?.changes?.length || 0, storageLocked: Boolean(input.storageLocked),
+      busy: Boolean(input.busy), loreScan: input.loreScan || null, scanning: Boolean(input.scanning),
+    };
+  }
+
+  // 고정 템플릿은 HTML을 조합하고, 가변 텍스트는 한 번만 이스케이프한다.
+  function flagshipPair(label, value) {
+    return `<div class="ag-v1-pair"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
+  }
+
+  function flagshipTokens(count) {
+    return Number.isFinite(count) ? '약 ' + formatNumber(count) + ' tok' : '미확인';
+  }
+
+  function flagshipMeter(label, percent, band) {
+    const width = Math.max(0, Math.min(100, Number(percent) || 0)).toFixed(2);
+    const cls = band === 'risk' ? ' ag-v1-risk' : band === 'reduced' ? ' ag-v1-reduced' : '';
+    const ticks = band ? '<i class="ag-v1-mark ag-v1-mark-safe"></i><i class="ag-v1-mark ag-v1-mark-risk"></i>' : '';
+    return `<div class="ag-v1-meter" role="img" aria-label="${escapeHtml(label)}">
+      <div class="ag-v1-progress${cls}" style="width:${escapeHtml(width)}%"></div>${ticks}</div>`;
+  }
+
+  function renderWireSummary(vm) {
+    const d = vm.diagnostics;
+    const stat = (label, value) => `<div class="ag-v1-stat"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
+    const advice = vm.notes.map((note) => `<p class="ag-v1-warn">${escapeHtml(note)}</p>`).join('');
+    const top = vm.preview.top;
+    const hasStableComparison = !top && Array.isArray(vm.preview.sims) && vm.preview.sims.some((x) => x && x.available);
+    const projection = top ? formatPct(top.before.prefixMatchPct) + ' → ' + formatPct(top.after.prefixMatchPct) :
+      hasStableComparison ? '추가 개선 구간 없음' : '비교할 두 턴 필요';
+    return `<section class="ag-v1-card ag-v1-wide" id="ag-v1-wire">
+      <div class="ag-v1-row"><h3>이 방의 전송 진단</h3><span class="ag-v1-badge">${escapeHtml(vm.counterLabel)}</span></div>
+      <div class="ag-v1-stats">
+        ${stat('첫 변동', d.cause)}${stat('공통 프리픽스 예상', projection)}
+        ${stat('안쨩 보정', d.applied)}${stat('전송 결과', d.wire)}
+      </div>
+      <div class="ag-v1-row"><strong>앞쪽 구간 관찰</strong><span class="ag-v1-accent">${escapeHtml(d.shadow)}</span></div>
+      <div class="ag-v1-row ag-v1-hint"><span>${escapeHtml(d.boundary)}</span><span>${escapeHtml(vm.timeLabel)}</span></div>
+      ${advice}
+    </section>`;
+  }
+
+  function renderWhatIf(preview) {
+    const top = preview.top;
+    const hasStableComparison = !top && Array.isArray(preview.sims) && preview.sims.some((x) => x && x.available);
+    const channel = preview.channel === 'wire' ? '전송 로그 근사' : preview.channel === 'original' ? '원본 모의 비교' : '비교 불가';
+    const label = (s) => (PREVIEW_MODULES[s.module] || '구간') + (s.target >= 0 ? ' · #' + (s.target + 1) : '');
+    const pct = (v) => formatPct(v.prefixMatchPct);
+    const cost = (v) => formatNumber(v.samePrefixChars) + '자 · ' + flagshipTokens(v.samePrefixEstTokens);
+    const result = top ? `
+      <div class="ag-v1-row"><strong>${escapeHtml(label(top))}</strong>
+        <span class="ag-v1-value ag-v1-accent">${escapeHtml(pct(top.before))} → ${escapeHtml(pct(top.after))}</span></div>
+      <div class="ag-v1-list">
+        ${flagshipPair('현재 공통 구간', cost(top.before))}
+        ${flagshipPair('첫 전환 턴', pct(top.transition))}
+        ${flagshipPair('두 턴 모두 적용', cost(top.after))}
+        ${flagshipPair('남은 변동 꼬리', flagshipTokens(top.after.prevTailEstTokens))}
+      </div>
+      <div class="ag-v1-callout" id="ag-v1-next-change"><strong>다음 변동 지점</strong>
+        <span>${escapeHtml(preview.next)}</span></div>` :
+      hasStableComparison
+        ? '<p class="ag-v1-hint">두 턴 비교 결과 현재 프리픽스가 안정적이어서 추가로 개선할 보정 구간이 없습니다.</p>'
+        : '<p class="ag-v1-hint">같은 방에서 비교할 수 있는 두 턴이 쌓이고 보정할 구간이 보이면 예상값이 나옵니다.</p>';
+    const candidates = preview.sims.slice();
+    if (candidates.length) {
+      for (const module of ['genericTailStrip', 'genericSmartSplit']) {
+        if (!candidates.some((item) => item.module === module)) {
+          candidates.push({ module, available: false, reason: 'no_candidate' });
+        }
+      }
+    }
+    const rows = candidates.map((s) => {
+      const reason = s.reason === 'wire_metadata' ? '원본 메모·제거 정보 필요' :
+        s.reason === 'lore_metadata' ? '로어 정보 필요' :
+        s.reason === 'no_candidate' ? '적용 구간 없음' : '비교 불가';
+      const value = !s.available ? reason : !s.active ? '적용 구간 없음' : pct(s.before) + ' → ' + pct(s.after);
+      return flagshipPair(label(s), value) + (s.available && s.active ?
+        `<p class="ag-v1-hint">전환 ${escapeHtml(pct(s.transition))} · ${escapeHtml(describeNextChange(s.nextChange))} · 잔여 ${escapeHtml(flagshipTokens(s.after.prevTailEstTokens))}</p>` : '');
+    }).join('');
+    return `<section class="ag-v1-card" id="ag-v1-whatif">
+      <div class="ag-v1-row"><h3>보정하면 어떻게 될까요?</h3><span class="ag-v1-badge">${escapeHtml(channel)}</span></div>
+      ${result}
+      <p class="ag-v1-hint">모듈 하나씩 가정한 문자 일치율입니다. 실제 적중률과 다를 수 있어요. 추가 요청은 보내지 않습니다.</p>
+      <details class="ag-v1-details" id="ag-v1-candidates"><summary>모듈별 가정과 한계</summary>
+        <div class="ag-v1-list">${rows}
+          <p class="ag-v1-hint">전송 로그에는 메모와 제거 가능 여부가 없어 CP#1을 재현할 수 없습니다. M3는 실험 기능입니다. 앞 대화 잘림, 후행 변환, 도구·캐시 핀, 토큰화, 라우팅과 유지 정책은 결과를 바꿀 수 있습니다.</p>
+        </div>
+      </details>
+    </section>`;
+  }
+
+  function renderPromptXRay(x) {
+    const share = x.charShare == null ? '' : formatPct(x.charShare) + ' 문자 · ' + formatPct(x.tokenShare) + ' 토큰';
+    const prefix = x.charShare == null ? '<p class="ag-v1-hint">비교 가능한 전송 로그를 기다립니다.</p>' : `
+      <div class="ag-v1-row"><strong>직전 요청과 공통</strong><span>${escapeHtml(share)}</span></div>
+      ${flagshipMeter('공통 프리픽스 ' + share, x.charShare)}
+      <div class="ag-v1-row ag-v1-hint">
+        <span>유지 ${escapeHtml(formatNumber(x.commonChars))}자 · ${escapeHtml(flagshipTokens(x.commonTokens))}</span>
+        <span>변동 ${escapeHtml(formatNumber(Math.max(0, x.previousChars - x.commonChars)))}자</span>
+      </div>`;
+    const budget = (name, b) => {
+      const note = { safe: '권장 이내', reduced: '여유 감소', risk: '위험 구간' }[b.band];
+      return flagshipPair(name, flagshipTokens(b.tokens) + (note ? ' · ' + note : ''));
+    };
+    const marks = [['현재', x.current], ['이전', x.previous], ['가상', x.projected]];
+    const measured = marks.find(([, b]) => b.supported && b.tokens != null);
+    const bar = measured ? `<div class="ag-v1-list" id="ag-v1-budget">
+      <div class="ag-v1-row"><b>Gemini 4 · ${escapeHtml(measured[0])} 꼬리</b>
+        <span class="ag-v1-hint">추정치</span></div>
+      ${flagshipMeter(measured[0] + ' 꼬리 ' + flagshipTokens(measured[1].tokens), measured[1].tokens / 25.6, measured[1].band)}
+      <div class="ag-v1-row ag-v1-hint"><span>1,400 이하 권장</span><span class="ag-v1-risk">2,049부터 위험</span></div>
+    </div>` : '';
+    const sources = x.sources.map((s) => flagshipPair(s.name, formatNumber(s.chars) + '자 · ' + flagshipTokens(s.tokens))).join('');
+    const parts = x.tailParts.map((s) => flagshipPair(s.name, flagshipTokens(s.tokens))).join('');
+    return `<section class="ag-v1-card" id="ag-v1-xray">
+      <div class="ag-v1-row"><h3>프롬프트 X-Ray</h3><span class="ag-v1-badge">${escapeHtml(formatNumber(x.segments))}개 구간</span></div>
+      ${prefix}
+      <div class="ag-v1-list">${budget('이전 전송 변동분', x.previous)}
+        ${budget(x.formatted != null ? '현재 포맷 포함' : '전송된 꼬리', x.current)}
+        ${budget('가상 잔여 꼬리', x.projected)}
+      </div>
+      ${bar}
+      <details class="ag-v1-details" id="ag-v1-tail-parts"><summary>구간별 구성과 포맷 비용</summary>
+        <div class="ag-v1-list">${sources || '<p class="ag-v1-hint">구간 정보 대기 중</p>'}
+          ${parts ? '<strong>현재 보정 꼬리</strong>' + parts : ''}
+          ${x.formatted != null ? flagshipPair('포맷 추가분', flagshipTokens(x.overhead)) +
+            flagshipPair('고정 후행 지시', flagshipTokens(x.post)) : ''}
+          <p class="ag-v1-hint">토큰 수는 로컬 추정치입니다. 꼬리 크기만으로 캐시 미적중을 확정할 수 없습니다.</p>
+        </div>
+      </details>
+    </section>`;
+  }
+
+  function renderRoomEconomics(vm) {
+    const counts = vm.counts;
+    const r = vm.economics;
+    const money = (amount) => amount == null ? '근거 부족' : formatUsd(amount);
+    const net = r.upperBound ? '쓰기 요금 상한만 확인' : money(r.netUsd);
+    const report = r.eligible ? `<div class="ag-v1-list">
+      ${flagshipPair('확인된 읽기', r.measured ? formatNumber(r.readTokens) + ' tok' : '미측정')}
+      ${flagshipPair('요금 확인분' + (r.spendUpperBound ? ' 상한' : ''), money(r.spendUsd))}
+      ${flagshipPair('읽기 혜택 추정', money(r.grossUsd))}
+      ${flagshipPair(r.upperBound ? '쓰기 할증 상한' : '쓰기 할증 추정', money(r.writePremiumUsd))}
+      ${flagshipPair('순효과 추정', net)}
+      ${r.netInputEquivalent != null ? flagshipPair('Claude 입력 환산' + (r.upperBound ? ' 하한' : ''), formatNumber(r.netInputEquivalent) + ' tok') : ''}
+    </div>
+    <div class="ag-v1-hint">청구액 보고 ${escapeHtml(r.reported)}건 · 요금 추정 ${escapeHtml(r.spendRows - r.reported)}건 · 순효과 단가 확인 ${escapeHtml(r.priced)}건</div>
+    ${r.upperBound ? '<p class="ag-v1-warn">혼합 유지 시간의 쓰기 배분을 몰라 1시간 단가로 상한을 계산했습니다.</p>' : ''}
+    ${r.partialWindow ? '<p class="ag-v1-warn">로그가 일부 누락되었거나 잘렸습니다.</p>' : ''}
+    ${r.trend ? flagshipPair('보정 전후 평균 적중률', formatPct(r.trend.before) + ' (' + r.trend.beforeCount + '건) → ' +
+      formatPct(r.trend.after) + ' (' + r.trend.afterCount + '건)') : '<p class="ag-v1-hint">같은 모델의 전후 비교 표본이 부족합니다.</p>'}
+    <p class="ag-v1-hint">보관 중인 이 방 요청만 집계합니다. 카운터가 빠진 요청은 효과 계산에서 뺍니다. 보정 자체의 절감액을 뜻하지 않습니다.</p>` :
+      '<p class="ag-v1-hint">이 방에서 확인된 요청이 없습니다. 다른 방이나 미귀속 요청의 비용은 합산하지 않습니다.</p>';
+    return `<section class="ag-v1-card" id="ag-v1-economics">
+      <div class="ag-v1-row"><h3>관측 구간 비용</h3>
+        <span class="ag-v1-badge">읽기 실측 ${escapeHtml(r.measured)}/${escapeHtml(r.eligible)}건</span></div>
+      <div class="ag-v1-row"><span class="ag-v1-hint">세션 ${escapeHtml(counts.session)} · 이 방 ${escapeHtml(counts.room)} · 다른 방 ${escapeHtml(counts.otherRooms)}</span>
+        <span class="ag-v1-badge" id="ag-v1-unattributed">미귀속 ${escapeHtml(counts.unattributed)}건</span></div>
+      <div class="ag-v1-row"><span class="ag-v1-hint">미귀속은 방을 확인할 수 없는 요청입니다.</span>
+        <button type="button" class="ag-btn ag-btn-sm" id="ag-v1-room-filter" aria-pressed="${vm.filter ? 'true' : 'false'}">${vm.filter ? '세션 전체 보기' : '이 방만 보기'}</button></div>
+      ${report}
+    </section>`;
+  }
+
+  function renderRetentionAdvice(r) {
+    const hint = r.provider === 'gemini' ?
+      'Gemini 암시적 캐시는 유지 시간이 보장되지 않습니다. 다음 요청에서도 같은 앞부분을 유지하고 실제 읽기량을 확인하세요.' :
+      r.provider === 'openai' ?
+        (r.retention ? '요청에 표시된 유지 설정은 ' + r.retention + '입니다. 실제 보존 시간을 보장하지 않습니다.' :
+          '유지 설정이 보이지 않습니다. 같은 모델에서 앞부분을 유지하고 읽기량을 비교하세요.') :
+        r.provider === 'anthropic' ? '같은 앞부분을 다시 보낼 때의 입력 단가 배수입니다. 간격과 재사용 여부에 따라 결과가 달라집니다.' :
+          '모델이 확인되면 해당 환경의 유지 정책을 안내합니다.';
+    if (r.provider !== 'anthropic') {
+      return `<section class="ag-v1-card" id="ag-v1-retention">
+      <div class="ag-v1-row"><h3>캐시 유지 길잡이</h3><span class="ag-v1-badge">추가 요청 없음</span></div>
+      <p>${escapeHtml(hint)}</p>
+      <p class="ag-v1-hint">실제 보존 시간은 서버 상황에 따라 달라지며, 설정을 자동으로 바꾸지 않습니다.</p>
+    </section>`;
+    }
+    const multiples = (name, left, right) => `<div class="ag-v1-scenario">
+      <span>${escapeHtml(name)}</span><b>${escapeHtml(left)}</b><b>${escapeHtml(right)}</b></div>`;
+    const times = (n) => n.toFixed(2) + '×';
+    const sample = r.personal ?
+      `<div class="ag-v1-callout">${multiples('관측 ' + r.intervals + '구간 평균', times(r.personal.short), times(r.personal.long))}
+        <span class="ag-v1-hint">같은 모델·핀 앞부분의 호스트 시각 기준 가정</span></div>` :
+      `<p class="ag-v1-hint">비교 가능한 호스트 간격 ${escapeHtml(r.intervals)}/5개 · 표본 확보 후 구간 평균 표시</p>`;
+    return `<section class="ag-v1-card" id="ag-v1-retention">
+      <div class="ag-v1-row"><h3>캐시 유지 길잡이</h3><span class="ag-v1-badge">추가 요청 없음</span></div>
+      <p>${escapeHtml(hint)}</p>
+      <div class="ag-v1-foot">
+        ${multiples('Claude 입력 단가', '5분', '1시간')}
+        ${r.scenarios.map((s) => multiples(s.label, times(s.short), times(s.long))).join('')}
+      </div>
+      ${sample}
+      <p class="ag-v1-hint">첫 쓰기 외에는 두 요청의 합계입니다. 동일한 캐시 대상 구간을 가정하며 설정을 자동으로 바꾸지 않습니다.</p>
+    </section>`;
+  }
+
+  function renderGenericControls(vm) {
+    const g = vm.generic;
+    const locked = vm.storageLocked || vm.busy || !g.enabled;
+    const toggle = (key, name, label, desc, checked) => `<label class="ag-v1-toggle" data-assist-module="${escapeHtml(key)}">
+      <span><strong>${escapeHtml(label)}</strong><span class="ag-v1-hint">${escapeHtml(desc)}</span></span>
+      <input type="checkbox" id="${escapeHtml(name)}" ${checked ? 'checked' : ''} ${locked ? 'disabled' : ''} />
+    </label>`;
+    return `<section class="ag-v1-card ag-v1-wide" id="ag-v1-generic">
+      <div class="ag-v1-row"><h3>앞쪽 데이터 보정</h3><span class="ag-v1-badge">기본 꺼짐 · 3턴 자동 탐지 (저장 안 함)</span></div>
+      <div class="ag-v1-toggle-grid">
+        ${toggle('genericTailStrip', 'ag-assist-mod-generic-tail', '변동 데이터 이동',
+          '반복해서 값이 바뀌는 한 구간만 원문 그대로 꼬리로 옮깁니다.', g.tail)}
+        ${toggle('genericSmartSplit', 'ag-assist-mod-generic-split', '추가 기록 분리',
+          '기존 순서와 내용이 모두 같을 때 새로 붙은 기록만 분리합니다.', g.split)}
+      </div>
+      <div class="ag-v1-callout" role="status" id="ag-v1-pause">${escapeHtml(g.pause)}</div>
+      <p class="ag-v1-hint">M3 또는 CP#1이 켜져 있으면 두 기능 모두 일시 중지됩니다. 원본 3턴을 확인하며 마크다운과 전용 장기기억은 옮기지 않습니다.</p>
+      <div class="ag-v1-row">
+        <span class="ag-v1-hint">로어북 앵커와 청크 윈도우는 그대로 유지합니다.</span>
+        <button type="button" class="ag-btn ag-btn-sm" id="ag-v1-reset-generic" ${vm.busy ? 'disabled' : ''}>이 방 탐지 기록만 초기화</button>
+      </div>
+    </section>`;
+  }
+
+  function renderTuner(vm) {
+    const changes = vm.tuner.changes;
+    const locked = vm.storageLocked || vm.busy;
+    const value = (v) => typeof v === 'boolean' ? v ? '켬' : '끔' :
+      ({ auto: '자동', tail: '꼬리', smart_split: '분리' })[v] || '미확인';
+    const diff = changes.map((item) => flagshipPair(item.key === 'ltmStrategy' ? '장기기억' : PREVIEW_MODULES[item.key],
+      value(item.before) + ' → ' + value(item.after))).join('');
+    return `<section class="ag-v1-card" id="ag-v1-tuner">
+      <div class="ag-v1-row"><h3>환경 맞춤 추천</h3><span class="ag-v1-badge">전역 설정</span></div>
+      <div class="ag-v1-list">${vm.tuner.notes.map((note) => `<p>${escapeHtml(note)}</p>`).join('')}</div>
+      ${diff ? '<div class="ag-v1-callout">' + diff + '</div>' : ''}
+      <div class="ag-v1-controls">
+        <button type="button" class="ag-btn ag-btn-primary" id="ag-v1-tune" ${locked || !changes.length ? 'disabled' : ''}>추천 설정 적용</button>
+        <button type="button" class="ag-btn" id="ag-v1-undo" ${locked || !vm.undo ? 'disabled' : ''}>되돌리기</button>
+      </div>
+      <p class="ag-v1-hint">전체 켜기, 방별 예외, 모델 범위는 유지합니다. 이 세션의 마지막 추천만 되돌리며 이후 직접 바꾼 값은 보존합니다.</p>
+    </section>`;
+  }
+
+  function renderLoreScan(vm) {
+    const scan = vm.loreScan;
+    const message = vm.scanning ? '현재 방 확인 중…' : scan ? '이 방의 로어북을 확인하지 못했습니다. 방을 열고 다시 시도하세요.' :
+      '난수와 시각 표현식을 실행하지 않고, 앞쪽 캐시를 흔들 수 있는 항목을 찾습니다.';
+    const rows = scan?.available && !vm.scanning ? `<div class="ag-v1-list">
+      ${Object.values(scan.bands).map((b) => `<div>${flagshipPair(b.label + ' ' + b.count + '건', b.tokens ? flagshipTokens(b.tokens) : '—')}
+        <p class="ag-v1-hint">${escapeHtml(b.action)}</p></div>`).join('')}
+      <p class="ag-v1-hint">${escapeHtml(scan.scanned)}건 검사 · 정적 ${escapeHtml(scan.stable)}건${scan.partial ? ' · 일부만 검사' : ''}</p>
+    </div>` : `<p>${escapeHtml(message)}</p>`;
+    return `<section class="ag-v1-card" id="ag-v1-lore">
+      <div class="ag-v1-row"><h3>로어북 사전 검사</h3>
+        <button type="button" class="ag-btn ag-btn-sm" id="ag-v1-scan-lore" ${vm.scanning ? 'disabled' : ''}>이 방 검사</button></div>
+      ${rows}
+      <p class="ag-v1-hint">반복 변동은 전송 로그에서 두 번 이상 확인합니다. 로어북 원문은 표시하거나 수정하지 않습니다.</p>
+    </section>`;
+  }
+
+  function renderFlagshipHtml(vm, tab = 'logs') {
+    const body = tab === 'assist' ? renderGenericControls(vm) + renderTuner(vm) + renderLoreScan(vm) :
+      renderWireSummary(vm) + renderWhatIf(vm.preview) + renderPromptXRay(vm.xray) +
+      renderRoomEconomics(vm) + renderRetentionAdvice(vm.retention);
+    return `<div class="ag-v1" data-view="${tab === 'assist' ? 'assist' : 'logs'}">${body}</div>`;
+  }
+
+  // 호스트 시각 검수와 런타임이 동일한 카드와 스타일을 사용한다. 브라우저 API 없이 렌더링 가능하다.
+  function renderFlagshipDashboard(input, options = {}) {
+    const view = buildFlagshipViewModel(input);
+    const tabs = options.tab === 'logs' || options.tab === 'assist' ? [options.tab] : ['logs', 'assist'];
+    const contents = tabs.map((tab) => renderFlagshipHtml(view, tab)).join('');
+    const html = `<div class="ag-backdrop"><div class="ag-modal${options.theme === 'light' ? ' ag-theme-light' : ''}">
+      <div class="ag-header"><div class="ag-title">캐시 감시관 안쨩 <span class="ag-sub">v${escapeHtml(PLUGIN_VERSION)}</span></div></div>
+      <div class="ag-body">${contents}</div></div></div>`;
+    return { html, css: getDashboardStyles() };
+  }
+
+  const FLAGSHIP_STYLES = `
+        .ag-modal {
+          --ag-surface: #151f32; --ag-inset: #0e1728; --ag-line: #314159;
+          --ag-ink: #e6efff; --ag-muted: #acbdd6; --ag-accent: #70d8ff;
+          --ag-fill: #36b9ef; --ag-good: #5eead4; --ag-warn: #fcd37b; --ag-risk: #ffa3ab;
+        }
+        .ag-modal.ag-theme-light, :root[data-theme="light"] .ag-modal {
+          --ag-surface: #f8fafc; --ag-inset: #ffffff; --ag-line: #cedaea;
+          --ag-ink: #162a40; --ag-muted: #485f77; --ag-accent: #005f91;
+          --ag-fill: #087cae; --ag-good: #007261; --ag-warn: #8a5300; --ag-risk: #ad2646;
+        }
+        .ag-v1, .ag-v1 * { box-sizing: border-box; min-width: 0; overflow-wrap: anywhere; }
+        .ag-v1 {
+          width: 100%; display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr));
+          font-size: 12px; line-height: 1.55; color: var(--ag-ink); font-variant-numeric: tabular-nums;
+        }
+        .ag-v1 .ag-v1-card {
+          padding: 14px; display: flex; flex-direction: column; gap: 9px;
+          background: var(--ag-surface); border: 1px solid var(--ag-line); border-radius: 13px;
+        }
+        .ag-v1 .ag-v1-wide { grid-column: 1 / -1; }
+        .ag-v1 h3, .ag-v1 p, .ag-v1 ul { margin: 0; }
+        .ag-v1 h3 { font-size: 14px; line-height: 1.4; font-weight: 700; letter-spacing: -.02em; }
+        .ag-v1 ul { padding-inline-start: 17px; }
+        .ag-v1 .ag-v1-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+        .ag-v1 .ag-v1-badge {
+          font-size: 11px; font-weight: 650; padding: 2px 8px; border-radius: 20px; max-width: 100%;
+          color: var(--ag-accent); border: 1px solid var(--ag-line); background: var(--ag-inset);
+        }
+        .ag-v1 .ag-v1-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+        .ag-v1 .ag-v1-stat { border-radius: 8px; background: var(--ag-inset); padding: 9px 10px; }
+        .ag-v1 .ag-v1-stat strong, .ag-v1 .ag-v1-stat span { display: block; }
+        .ag-v1 .ag-v1-stat strong { margin-top: 3px; font-size: 12px; font-weight: 650; }
+        .ag-v1 .ag-v1-hint, .ag-v1 .ag-v1-stat span { font-size: 11.5px; color: var(--ag-muted); }
+        .ag-v1 .ag-v1-value { font-size: 19px; font-weight: 750; line-height: 1.25; letter-spacing: -.025em; }
+        .ag-v1 .ag-v1-accent { color: var(--ag-accent); }
+        .ag-v1 .ag-v1-good { color: var(--ag-good); }
+        .ag-v1 .ag-v1-warn { color: var(--ag-warn); }
+        .ag-v1 .ag-v1-risk { color: var(--ag-risk); }
+        .ag-v1 .ag-v1-list, .ag-v1 .ag-v1-foot { display: grid; gap: 6px; }
+        .ag-v1 .ag-v1-foot { border-top: 1px solid var(--ag-line); padding-top: 8px; }
+        .ag-v1 .ag-v1-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 8px; }
+        .ag-v1 .ag-v1-pair > :last-child { text-align: right; }
+        .ag-v1 .ag-v1-pair > :first-child { color: var(--ag-muted); }
+        .ag-v1 .ag-v1-callout {
+          background: var(--ag-inset); border-inline-start: 3px solid var(--ag-fill); border-radius: 6px;
+          display: grid; gap: 2px; padding: 8px 10px;
+        }
+        .ag-v1 .ag-v1-details { padding: 8px 0 0; border-top: 1px solid var(--ag-line); }
+        .ag-v1 .ag-v1-details > summary { cursor: pointer; color: var(--ag-accent); font-weight: 650; padding-block: 2px; }
+        .ag-v1 .ag-v1-details[open] > summary { margin-bottom: 6px; }
+        .ag-v1 .ag-v1-meter {
+          position: relative; height: 9px; background: var(--ag-line); border-radius: 6px; display: flex;
+        }
+        .ag-v1 .ag-v1-progress { height: 100%; border-radius: inherit; background: var(--ag-fill); }
+        .ag-v1 .ag-v1-progress.ag-v1-reduced { background: var(--ag-warn); }
+        .ag-v1 .ag-v1-progress.ag-v1-risk { background: var(--ag-risk); }
+        .ag-v1 .ag-v1-mark {
+          position: absolute; width: 2px; top: -3px; bottom: -3px;
+          background: var(--ag-ink); box-shadow: 0 0 0 1px var(--ag-inset);
+        }
+        .ag-v1 .ag-v1-mark-safe { left: 54.6875%; }
+        .ag-v1 .ag-v1-mark-risk { left: 80.0390625%; background: var(--ag-risk); }
+        .ag-v1 .ag-v1-controls { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+        .ag-v1 .ag-btn { white-space: normal; max-width: 100%; min-height: 32px; line-height: 1.35; }
+        .ag-v1 .ag-btn:disabled { cursor: default; opacity: .57; }
+        .ag-v1 :is(button, summary, input):focus-visible { outline: 2px solid var(--ag-accent); outline-offset: 3px; }
+        .ag-v1 .ag-v1-toggle {
+          display: flex; align-items: center; gap: 10px; cursor: pointer;
+          border: 1px solid var(--ag-line); border-radius: 10px; padding: 11px; background: var(--ag-inset);
+        }
+        .ag-v1 .ag-v1-toggle > span { flex: 1; }
+        .ag-v1 .ag-v1-toggle strong { display: block; font-size: 13px; margin-bottom: 2px; }
+        .ag-v1 .ag-v1-toggle input { flex: 0 0 auto; margin: 0; width: 19px; height: 19px; accent-color: #087cae; }
+        .ag-v1 .ag-v1-toggle:has(input:checked) { border-color: var(--ag-fill); }
+        .ag-v1 .ag-v1-toggle-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+        .ag-v1 .ag-v1-scenario {
+          display: grid; align-items: center; grid-template-columns: minmax(0, 1.7fr) 1fr 1fr; gap: 6px;
+        }
+        .ag-v1 .ag-v1-scenario > :not(:first-child) { text-align: right; }
+        .ag-v1-meter, .ag-v1-toggle, .ag-v1-row > *, .ag-v1-stat, .ag-v1-callout { max-width: 100%; }
+        .ag-modal .ag-body, .ag-modal .ag-body > *, .ag-modal .ag-brand > div, .ag-modal .ag-actions,
+        .ag-modal .ag-tabs, .ag-modal .ag-item-head > *, .ag-modal .ag-assist-card { min-width: 0; overflow-wrap: anywhere; }
+        .ag-modal .ag-body > *, .ag-modal .ag-brand, .ag-modal .ag-actions { max-width: 100%; }
+        .ag-modal .ag-assist-row, .ag-modal .ag-item-head { flex-wrap: wrap; }
+        .ag-modal .ag-select, .ag-modal .ag-input { min-width: 0; max-width: 100%; }
+        .ag-modal.ag-theme-light .ag-item-head:hover, :root[data-theme="light"] .ag-modal .ag-item-head:hover { background: #e8f3fb; }
+        @media (max-width: 680px) {
+          .ag-v1, .ag-v1 .ag-v1-toggle-grid { grid-template-columns: minmax(0, 1fr); }
+          .ag-v1 .ag-v1-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          .ag-v1 .ag-v1-card { padding: 12px; }
+          .ag-v1 .ag-btn { min-height: 36px; }
+          .ag-modal .ag-body { padding: 12px; }
+          .ag-modal .ag-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding-inline: 8px; }
+          .ag-modal .ag-tab { min-width: 0; padding: 8px 2px; white-space: normal; line-height: 1.4; }
+          .ag-modal .ag-header { padding: 10px 12px; gap: 9px; }
+          .ag-modal .ag-actions { gap: 5px; }
+          .ag-modal .ag-actions .ag-btn { padding-inline: 8px; }
+          .ag-modal .ag-assist-subcontrols, .ag-modal .ag-setting-row { flex-wrap: wrap; }
+          .ag-modal .ag-assist-subcontrols > *, .ag-modal .ag-setting-row > * { min-width: 0; max-width: 100%; }
+        }
+      `;
+
+  function getDashboardStyles() {
+    return `
+        * { box-sizing: border-box; }
+        html, body {
+          margin: 0; padding: 0; width: 100%; height: 100%;
+          background: rgba(9, 12, 20, 0.82);
+          color: #e2e8f0;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
+          font-size: 13px;
+        }
+        .ag-backdrop {
+          width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+          padding: 14px;
+        }
+        .ag-modal {
+          width: 100%; max-width: 860px; max-height: 92vh; min-width: 0;
+          --ag-diag-fg: #e2e8f0;
+          --ag-diag-strong: #f8fafc;
+          --ag-diag-heading: #bae6fd;
+          --ag-diag-code-bg: #151d2f;
+          --ag-diag-code-fg: #7dd3fc;
+          --ag-diag-code-border: #24314a;
+          --ag-diag-pre-bg: #080d18;
+          --ag-diag-hr: #24314a;
+          background: #111726; color: #e2e8f0; color-scheme: dark;
+          border: 1px solid #263147; border-radius: 16px;
+          display: flex; flex-direction: column; overflow: hidden;
+          box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+        }
+        .ag-modal.ag-theme-light, :root[data-theme="light"] .ag-modal {
+          --ag-diag-fg: #1e293b;
+          --ag-diag-strong: #0f172a;
+          --ag-diag-heading: #0369a1;
+          --ag-diag-code-bg: #f1f5f9;
+          --ag-diag-code-fg: #0f172a;
+          --ag-diag-code-border: #cbd5e1;
+          --ag-diag-pre-bg: #f8fafc;
+          --ag-diag-hr: #cbd5e1;
+          background: #ffffff; color: #1e293b; color-scheme: light;
+          border-color: #cbd5e1;
+        }
+        .ag-modal.ag-theme-light .ag-header, :root[data-theme="light"] .ag-modal .ag-header,
+        .ag-modal.ag-theme-light .ag-tabs, :root[data-theme="light"] .ag-modal .ag-tabs {
+          background: #f8fafc; border-color: #e2e8f0;
+        }
+        .ag-modal.ag-theme-light .ag-title, :root[data-theme="light"] .ag-modal .ag-title,
+        .ag-modal.ag-theme-light .ag-tab.active, :root[data-theme="light"] .ag-modal .ag-tab.active,
+        .ag-modal.ag-theme-light .ag-card-val, :root[data-theme="light"] .ag-modal .ag-card-val {
+          color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-sub, :root[data-theme="light"] .ag-modal .ag-sub,
+        .ag-modal.ag-theme-light .ag-tab, :root[data-theme="light"] .ag-modal .ag-tab,
+        .ag-modal.ag-theme-light .ag-card-label, :root[data-theme="light"] .ag-modal .ag-card-label,
+        .ag-modal.ag-theme-light .ag-card-sub, :root[data-theme="light"] .ag-modal .ag-card-sub,
+        .ag-modal.ag-theme-light .ag-diag-notice, :root[data-theme="light"] .ag-modal .ag-diag-notice {
+          color: #475569;
+        }
+        .ag-modal.ag-theme-light .ag-btn, :root[data-theme="light"] .ag-modal .ag-btn {
+          background: #f1f5f9; border-color: #cbd5e1; color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-btn-primary, :root[data-theme="light"] .ag-modal .ag-btn-primary {
+          background: #2563eb; border-color: #2563eb; color: #ffffff;
+        }
+        .ag-modal.ag-theme-light .ag-export-box, :root[data-theme="light"] .ag-modal .ag-export-box,
+        .ag-modal.ag-theme-light .ag-diag-box, :root[data-theme="light"] .ag-modal .ag-diag-box,
+        .ag-modal.ag-theme-light .ag-card, :root[data-theme="light"] .ag-modal .ag-card,
+        .ag-modal.ag-theme-light .ag-item, :root[data-theme="light"] .ag-modal .ag-item,
+        .ag-modal.ag-theme-light .ag-assist-card, :root[data-theme="light"] .ag-modal .ag-assist-card,
+        .ag-modal.ag-theme-light .ag-setting-row, :root[data-theme="light"] .ag-modal .ag-setting-row {
+          background: #f8fafc; border-color: #cbd5e1; color: #1e293b;
+        }
+        .ag-modal.ag-theme-light .ag-diag-result, :root[data-theme="light"] .ag-modal .ag-diag-result,
+        .ag-modal.ag-theme-light .ag-export-ta, :root[data-theme="light"] .ag-modal .ag-export-ta,
+        .ag-modal.ag-theme-light .ag-select, :root[data-theme="light"] .ag-modal .ag-select,
+        .ag-modal.ag-theme-light .ag-input, :root[data-theme="light"] .ag-modal .ag-input {
+          background: #ffffff; border-color: #cbd5e1; color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-diag-details, :root[data-theme="light"] .ag-modal .ag-diag-details {
+          background: #f1f5f9; border-color: #cbd5e1;
+        }
+        .ag-modal.ag-theme-light .ag-diag-details > summary, :root[data-theme="light"] .ag-modal .ag-diag-details > summary {
+          color: #0369a1;
+        }
+        .ag-modal.ag-theme-light .ag-diag-details .ag-diag-pre, :root[data-theme="light"] .ag-modal .ag-diag-details .ag-diag-pre {
+          border-top-color: #cbd5e1; color: #334155;
+        }
+        .ag-modal.ag-theme-light .ag-badge-info, :root[data-theme="light"] .ag-modal .ag-badge-info {
+          background: rgba(2,132,199,0.1); color: #0369a1; border-color: rgba(2,132,199,0.35);
+        }
+        .ag-modal.ag-theme-light .ag-badge-amber, :root[data-theme="light"] .ag-modal .ag-badge-amber {
+          background: rgba(217,119,6,0.12); color: #b45309; border-color: rgba(217,119,6,0.35);
+        }
+        .ag-header {
+          flex-shrink: 0;
+          display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+          padding: 14px 18px; border-bottom: 1px solid #1f293d; background: #0d1320;
+        }
+        .ag-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        .ag-head-img {
+          width: 44px; height: 44px; border-radius: 9999px; flex: 0 0 auto;
+          background-color: #161b26; background-size: cover; background-position: center;
+          border: 2px solid #22c55e;
+        }
+        .ag-title { font-size: 15px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .ag-sub { font-size: 12px; color: #94a3b8; margin-top: 2px; word-break: keep-all; }
+        .ag-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .ag-btn {
+          border: 1px solid #334155; background: #1e293b; color: #e2e8f0;
+          border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+          cursor: pointer; transition: background 0.15s;
+        }
+        .ag-btn:hover { background: #293548; }
+        .ag-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .ag-btn-sm { padding: 3px 8px; font-size: 11px; }
+        .ag-btn-primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+        .ag-btn-primary:hover { background: #1d4ed8; }
+        .ag-btn-accent { background: rgba(14,165,233,0.16); border-color: rgba(56,189,248,0.5); color: #bae6fd; }
+        .ag-btn-accent:hover { background: rgba(14,165,233,0.28); }
+        .ag-export-box {
+          background: #0f1729; border: 1px solid rgba(56,189,248,0.45); border-radius: 12px;
+          padding: 12px; display: flex; flex-direction: column; gap: 8px;
+        }
+        .ag-export-head {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+        }
+        .ag-export-ta {
+          width: 100%; height: 176px; resize: vertical; padding: 9px 10px;
+          background: #080d18; border: 1px solid #24314a; border-radius: 8px;
+          color: #cbd5e1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11px; line-height: 1.48;
+        }
+        .ag-tabs {
+          flex-shrink: 0;
+          display: flex; gap: 4px; padding: 8px 18px 0; background: #0d1320; border-bottom: 1px solid #1f293d;
+          overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap; scrollbar-width: thin;
+        }
+        .ag-tab {
+          flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
+          background: transparent; border: none; color: #94a3b8; padding: 8px 13px;
+          font-size: 12.5px; font-weight: 600; cursor: pointer; border-bottom: 2px solid transparent;
+        }
+        .ag-tab.active { color: #f8fafc; border-bottom-color: #38bdf8; }
+        .ag-tab-pill {
+          display: inline-block; padding: 1px 6px; border-radius: 9999px; font-size: 10px; font-weight: 700;
+          line-height: 14px;
+        }
+        .ag-tab-pill-on { background: rgba(34,197,94,0.2); color: #86efac; border: 1px solid rgba(34,197,94,0.45); }
+        .ag-tab-pill-wait { background: rgba(245,158,11,0.2); color: #fde68a; border: 1px solid rgba(245,158,11,0.45); }
+        .ag-tab-pill-off { background: rgba(148,163,184,0.12); color: #94a3b8; border: 1px solid rgba(148,163,184,0.28); }
+        .ag-fix-card {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+          padding: 9px 12px; border-radius: 10px; background: rgba(14, 165, 233, 0.08);
+          border: 1px solid rgba(56, 189, 248, 0.35); color: #e0f2fe; font-size: 11.5px; line-height: 1.45;
+        }
+        .ag-assist-card {
+          display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%;
+          padding: 12px 14px; background: #151d2f; border: 1px solid #233048; border-radius: 10px;
+          color: #e2e8f0;
+          transition: border-color 0.2s, box-shadow 0.2s;
+        }
+        .ag-assist-card.focused {
+          border-color: #38bdf8;
+          box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28);
+        }
+        .ag-assist-card.master {
+          background: linear-gradient(135deg, rgba(22,31,50,0.98), rgba(14,26,46,0.98));
+          border-color: rgba(56, 189, 248, 0.42);
+        }
+        .ag-assist-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+          min-width: 0; max-width: 100%;
+        }
+        .ag-assist-row > div:first-child { min-width: 0 !important; max-width: 100%; }
+        .ag-assist-subcontrols {
+          display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0;
+          padding-top: 8px; border-top: 1px solid #202c44; font-size: 11.5px; color: #94a3b8;
+        }
+        .ag-assist-subcontrols label {
+          display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%;
+        }
+        .ag-assist-stat-grid {
+          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+        }
+        @media (max-width: 640px) {
+          .ag-backdrop { padding: 6px; }
+          .ag-header { padding: 10px 12px; }
+          .ag-body { padding: 12px; }
+          .ag-tabs { padding: 6px 10px 0; }
+          .ag-tab { padding: 8px 10px; font-size: 12px; }
+          .ag-assist-stat-grid { grid-template-columns: 1fr; }
+          .ag-setting-row { flex-wrap: wrap; }
+        }
+        #ag-toast-slot { flex-shrink: 0; }
+        .ag-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+        .ag-body > * { flex-shrink: 0; }
+        .ag-banner {
+          border-radius: 10px; padding: 10px 13px; font-size: 12px; line-height: 1.5;
+          border: 1px solid #334155; background: #172033; color: #cbd5e1;
+        }
+        .ag-banner-warn { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.1); color: #fde68a; }
+        .ag-banner-danger { border-color: rgba(239,68,68,0.55); background: rgba(239,68,68,0.12); color: #fecaca; }
+        .ag-banner-safe { border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.08); color: #bbf7d0; }
+        .ag-watch-bar {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+          padding: 7px 11px; border-radius: 9px;
+          background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.32);
+          font-size: 11.5px; color: #bae6fd;
+        }
+        .ag-watch-bar-note { font-size: 11px; color: #94a3b8; }
+        .ag-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+        @media (max-width: 640px) { .ag-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        .ag-card {
+          background: #161f32; border: 1px solid #24314a; border-radius: 10px; padding: 10px 12px; min-width: 0;
+        }
+        .ag-card-label { font-size: 11px; color: #94a3b8; }
+        .ag-card-val { font-size: 17px; font-weight: 700; color: #f8fafc; margin-top: 4px; overflow-wrap: break-word; }
+        .ag-card-sub { font-size: 10.5px; color: #94a3b8; margin-top: 2px; line-height: 1.35; overflow-wrap: break-word; }
+        .ag-spark-wrap {
+          display: flex; align-items: flex-end; gap: 5px; height: 34px; padding: 6px 10px;
+          background: #131b2c; border: 1px solid #222e46; border-radius: 10px;
+        }
+        .ag-spark-col {
+          flex: 1; max-width: 36px; display: flex; flex-direction: column; align-items: center; gap: 2px; height: 100%; justify-content: flex-end;
+        }
+        .ag-spark-bar { width: 100%; border-radius: 3px 3px 1px 1px; min-height: 3px; }
+        .ag-list { display: flex; flex-direction: column; gap: 8px; }
+        .ag-item { background: #151d2f; border: 1px solid #233048; border-radius: 10px; overflow: hidden; }
+        .ag-item-head {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 10px 12px; cursor: pointer; flex-wrap: wrap;
+        }
+        .ag-item-head:hover { background: #1a243a; }
+        .ag-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .ag-badge {
+          display: inline-block; padding: 2px 7px; border-radius: 9999px; font-size: 11px; font-weight: 600;
+          background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
+        }
+        .ag-badge-ok { background: rgba(34,197,94,0.15); color: #86efac; border-color: rgba(34,197,94,0.4); }
+        .ag-badge-warn { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.45); }
+        .ag-badge-info { background: rgba(56,189,248,0.14); color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
+        .ag-badge-amber { background: rgba(245,158,11,0.15); color: #fde68a; border-color: rgba(245,158,11,0.45); }
+        .ag-badge-dim { background: rgba(148,163,184,0.12); color: #94a3b8; border-color: rgba(148,163,184,0.3); }
+        .ag-detail {
+          border-top: 1px solid #233048; padding: 12px; background: #0f1626;
+          display: flex; flex-direction: column; gap: 10px;
+        }
+        .ag-segmap {
+          display: flex; gap: 1.5px; width: 100%; height: 18px; border-radius: 6px;
+          overflow: hidden; background: #090e1a; border: 1px solid #233048; padding: 2px;
+        }
+        .ag-seg {
+          height: 100%; border-radius: 3px; min-width: 2px; position: relative;
+          display: flex; align-items: center; justify-content: center;
+          font-size: 9px; font-weight: 700; color: #0b1120; overflow: hidden;
+        }
+        .ag-seg-ok { background: #22c55e; }
+        .ag-seg-broken { background: #ef4444; color: #fff; }
+        .ag-seg-after { background: #475569; color: #e2e8f0; }
+        .ag-diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        @media (max-width: 640px) { .ag-diff-grid { grid-template-columns: 1fr; } }
+        .ag-codebox {
+          background: #090e1a; border: 1px solid #233048; border-radius: 8px; padding: 8px 10px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; color: #94a3b8;
+        }
+        .ag-diff-del {
+          background: rgba(239, 68, 68, 0.28); color: #fecaca; border-radius: 3px;
+          padding: 0 3px; font-weight: 700; text-decoration: underline rgba(248, 113, 113, 0.7);
+        }
+        .ag-diff-ins {
+          background: rgba(250, 204, 21, 0.24); color: #fef08a; border-radius: 3px;
+          padding: 0 3px; font-weight: 700; text-decoration: underline rgba(250, 204, 21, 0.7);
+        }
+        .ag-setting-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 12px;
+          padding: 10px 12px; background: #151d2f; border: 1px solid #233048; border-radius: 10px;
+        }
+        .ag-setting-row > div:first-child { flex: 1 1 190px; min-width: 0; }
+        .ag-setting-desc { font-size: 11.5px; color: #94a3b8; margin-top: 2px; overflow-wrap: anywhere; word-break: break-word; }
+        .ag-setting-desc code { overflow-wrap: anywhere; word-break: break-all; }
+        .ag-input, .ag-select, .ag-textarea {
+          width: 86px; max-width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid #334155;
+          background: #0b1120; color: #f8fafc; font-size: 12.5px;
+        }
+        .ag-input { text-align: right; }
+        .ag-textarea {
+          width: 100%; min-height: 62px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11.5px; line-height: 1.45; text-align: left;
+        }
+        .ag-empty {
+          text-align: center; padding: 36px 16px; color: #94a3b8; line-height: 1.65;
+          background: #131b2c; border: 1px dashed #2a3954; border-radius: 12px;
+        }
+        .ag-lane-rail {
+          display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+          flex-shrink: 0; min-width: 0; width: 100%;
+          overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 4px;
+          scrollbar-width: thin;
+        }
+        .ag-lane-pill {
+          flex: 0 0 auto; max-width: 168px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+          padding: 5px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 600;
+          background: #161f32; color: #94a3b8; border: 1px solid #26344d; cursor: pointer;
+          transition: background 0.15s, color 0.15s, border-color 0.15s;
+        }
+        .ag-lane-pill:hover { background: #1e2940; color: #e2e8f0; }
+        .ag-lane-pill.active {
+          background: rgba(37, 99, 235, 0.24); color: #e0f2fe; border-color: #38bdf8;
+        }
+        .ag-plugin-table-wrap {
+          flex-shrink: 0; min-width: 0;
+          overflow-x: auto; border: 1px solid #233048; border-radius: 10px; background: #131b2c;
+        }
+        .ag-plugin-table {
+          width: 100%; border-collapse: collapse; font-size: 11.5px; min-width: 560px;
+        }
+        .ag-plugin-table th {
+          text-align: left; padding: 8px 10px; color: #94a3b8; font-weight: 600;
+          background: #0e1524; border-bottom: 1px solid #233048; white-space: nowrap;
+        }
+        .ag-plugin-table td {
+          padding: 8px 10px; border-bottom: 1px solid #1e293d; color: #e2e8f0; vertical-align: middle;
+        }
+        .ag-plugin-table tr.ag-plugin-row { cursor: pointer; transition: background 0.12s; }
+        .ag-plugin-table tr.ag-plugin-row:hover { background: #1a243a; }
+        .ag-link-chip {
+          display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 9999px;
+          font-size: 11.5px; font-weight: 600; cursor: pointer;
+          background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35);
+        }
+        .ag-link-chip:hover { background: rgba(56, 189, 248, 0.24); }
+        .ag-assist-history {
+          margin-top: 8px; border: 1px solid #24314a; border-radius: 8px; background: #131b2c;
+          overflow: hidden; min-width: 0;
+        }
+        .ag-assist-history > summary {
+          cursor: pointer; list-style: none; padding: 7px 10px; font-size: 11.5px; font-weight: 600;
+          color: #93c5fd; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+          user-select: none;
+        }
+        .ag-assist-history > summary::-webkit-details-marker { display: none; }
+        .ag-assist-history > summary::after { content: '▾'; font-size: 11px; color: #64748b; }
+        .ag-assist-history[open] > summary::after { content: '▴'; }
+        .ag-assist-history-list {
+          border-top: 1px solid #202c44; padding: 6px 10px; display: flex; flex-direction: column; gap: 6px;
+          min-width: 0;
+        }
+        .ag-assist-history-row {
+          display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 6px; font-size: 11px; line-height: 1.45;
+          color: #cbd5e1; border-bottom: 1px dashed #1e293d; padding-bottom: 5px;
+          min-width: 0; word-break: break-word; overflow-wrap: anywhere;
+        }
+        .ag-assist-history-row:last-child { border-bottom: none; padding-bottom: 0; }
+        .ag-assist-history-time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: #94a3b8; white-space: nowrap; }
+        .ag-diag-box {
+          margin-top: 8px; padding: 10px 12px; border-radius: 9px;
+          background: #101829; border: 1px solid rgba(56, 189, 248, 0.34);
+          display: flex; flex-direction: column; gap: 8px; min-width: 0;
+        }
+        .ag-diag-controls {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+        }
+        .ag-diag-notice { font-size: 11px; color: #94a3b8; line-height: 1.45; }
+        .ag-diag-result {
+          background: #0b1120; border: 1px solid #24314a; border-radius: 8px; padding: 10px 12px;
+          display: flex; flex-direction: column; gap: 8px; min-width: 0;
+        }
+        .ag-diag-details {
+          border: 1px solid #24314a; border-radius: 7px; background: #111a2d; overflow: hidden;
+        }
+        .ag-diag-details > summary {
+          cursor: pointer; padding: 6px 10px; font-size: 11.5px; font-weight: 600; color: #93c5fd; user-select: none;
+        }
+        .ag-diag-pre {
+          margin: 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+          font-family: inherit; font-size: 12px; line-height: 1.55; color: #e2e8f0;
+        }
+        .ag-diag-details .ag-diag-pre {
+          padding: 8px 10px; border-top: 1px solid #202c44; font-size: 11.5px; color: #94a3b8;
+        }
+        .ag-diag-md {
+          font-size: 12px; line-height: 1.58; color: var(--ag-diag-fg);
+          word-break: break-word; overflow-wrap: anywhere; min-width: 0;
+        }
+        .ag-diag-md .ag-diag-h {
+          font-size: 12.5px; font-weight: 700; color: var(--ag-diag-heading);
+          margin: 8px 0 4px;
+        }
+        .ag-diag-md .ag-diag-h:first-child { margin-top: 0; }
+        .ag-diag-md .ag-diag-p { margin: 0 0 6px; }
+        .ag-diag-md .ag-diag-p:last-child { margin-bottom: 0; }
+        .ag-diag-md strong { color: var(--ag-diag-strong); font-weight: 700; }
+        .ag-diag-md em { font-style: italic; }
+        .ag-diag-md code {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11px; padding: 1px 4px; border-radius: 4px;
+          background: var(--ag-diag-code-bg); color: var(--ag-diag-code-fg);
+          border: 1px solid var(--ag-diag-code-border); overflow-wrap: anywhere;
+        }
+        .ag-diag-md .ag-diag-code {
+          margin: 6px 0; padding: 8px 10px; border-radius: 7px; max-width: 100%;
+          overflow-x: auto; background: var(--ag-diag-pre-bg);
+          border: 1px solid var(--ag-diag-code-border);
+        }
+        .ag-diag-md .ag-diag-code code {
+          padding: 0; border: none; background: transparent; white-space: pre;
+        }
+        .ag-diag-md .ag-diag-list { margin: 4px 0 6px; padding-left: 18px; }
+        .ag-diag-md .ag-diag-list li { margin: 2px 0; }
+        .ag-diag-md .ag-diag-hr { border: none; border-top: 1px solid var(--ag-diag-hr); margin: 8px 0; }
+        .ag-assist-history-diag { font-size: 10.5px; color: #94a3b8; word-break: break-all; }
+      ` + FLAGSHIP_STYLES;
+  }
+
   const CoreAPI = {
     PLUGIN_VERSION,
     LUCHAN_LEASE_KEY_PREFIX,
     LUCHAN_LEASE_TTL_MS,
+    STORAGE_KEY_SLOT_MODEL_HINTS,
+    MAX_SLOT_MODEL_HINTS,
+    SLOT_MODEL_HINT_TTL_MS,
     classifyFetchLogEntry,
     classifyAndExtractRequest,
     formatAssistExportSummary,
@@ -18448,6 +21494,24 @@
     buildChatObjDialogueFingerprint,
     matchFetchReqAgainstChatObjSig,
     parseResponseUsage,
+    hasMeasuredCacheRatio,
+    collapseAdjacentDuplicateLogs,
+    deriveHostCaps,
+    resolveLogTimeSource,
+    isLikelyStaticCardBlock,
+    splitGenericPreSections,
+    observeGenericPreTurn,
+    simulateGenericPreCorrection,
+    buildWhatIfComparisons,
+    resetGenericRoomLearning,
+    classifyGenericPreCandidate,
+    planGenericTailStrip,
+    planGenericAppendSplit,
+    commitGenericPrePlan,
+    validateGenericConservation,
+    estimateFinalDynamicTail,
+    buildCacheBoundarySignature,
+    compareCacheBoundarySignatures,
     computePrefixDiff,
     evaluateGuardStatus,
     computePluginSummaryMetrics,
@@ -18500,9 +21564,13 @@
     detectAssistConflict,
     classifyModelFamilyForAssist,
     resolveAssistModelContext,
+    normalizeSlotModelHintsMap,
+    lookupCachedSlotModelHint,
+    recordSlotModelHint,
     evaluateAssistEligibility,
     removeSpansPreservingSeam,
     extractProtectedStaticSpans,
+    isGenericProtectedText,
     isCachePinnedStaticText,
     looksLikeDynamicMemoryDiff,
     isStandaloneLtmMessage,
@@ -18511,10 +21579,26 @@
     analyzePromptStructure,
     computeSystemDelta,
     buildAssistEmitFingerprint,
+    compareWireFidelity,
+    deriveUsageArrival,
     detectPostAssistOrderDrift,
     applyImplicitCacheAssist,
     // v0.7.0 Gemini 4 2,049 데드존 감지 · 정적 앵커 · 체크포인트 #1 안전망 Pure API
     GEMINI4_DEADZONE_TOKENS,
+    classifyTailBudget,
+    buildPromptXRay,
+    describeGenericPause,
+    buildFlagshipViewModel,
+    renderFlagshipHtml,
+    renderFlagshipDashboard,
+    getDashboardStyles,
+    summarizeRoomObservations,
+    evaluateRetentionScenarios,
+    buildObservedEconomics,
+    scanLorebookPreflight,
+    deriveAssistRecommendations,
+    applyAssistRecommendation,
+    undoAssistRecommendation,
     computeGemini4DeadzoneDiag,
     // v0.7.10+ 공식 RisuAI Tauri pipeFetchLog 밀림 고아 응답 안전 복구 Pure API
     isNonLlmSlotUsageShiftSuspect,
@@ -18575,11 +21659,13 @@
     const uiPartIds = [];
     const pendingTimers = new Set();
     let ttlIntervalId = null;
+    let usageRefreshTimerId = null;
     let widgetTtlTimerId = null;
     let ttlPulseTimers = [];
     let ttlPulseEpoch = 0;
     let ttlPulseActive = false;
     let docVisibilityHandler = null;
+    let windowFocusHandler = null;
     let rootDoc = null;
     let widgetRoot = null;
     let widgetAvatar = null;
@@ -18648,6 +21734,11 @@
     let expandedEntryId = null;
     let activeLaneId = 'main'; // 'main' | 'plugin_summary' | 'plugin:...'
     let showIgnoredAuxLogs = false;
+    let showVerifiedRoomOnly = false;
+    let tunerUndo = null;
+    let assistPatchBusy = false;
+    let loreScanBusy = false;
+    const loreScanByRoom = new Map();
     let showConsultExport = false;
     let includePluginDiffSnippets = false;
     let selfDiagMode = 'otherAx';
@@ -18700,6 +21791,27 @@
       for (const id of postTurnSweepTimers.splice(0)) {
         clearTimeout(id);
         pendingTimers.delete(id);
+      }
+    }
+
+    function refreshPendingUsageLabels(rows) {
+      if (usageRefreshTimerId != null) {
+        clearTimeout(usageRefreshTimerId);
+        pendingTimers.delete(usageRefreshTimerId);
+        usageRefreshTimerId = null;
+      }
+      if (!isDashboardOpen || activeTab !== 'logs' || !rows?.length) return;
+      const now = Date.now();
+      let earliest = Infinity;
+      for (const row of rows) {
+        const arrival = deriveUsageArrival(row, now);
+        if (arrival.state === 'pending') earliest = Math.min(earliest, arrival.until);
+      }
+      if (Number.isFinite(earliest)) {
+        usageRefreshTimerId = scheduleTimer(() => {
+          usageRefreshTimerId = null;
+          if (isDashboardOpen && activeTab === 'logs') renderDashboard();
+        }, Math.max(1, earliest - now));
       }
     }
 
@@ -18808,7 +21920,8 @@
       ) {
         return;
       }
-      const alarmLeadMs = config.alertBubble && config.ttlAlarmSec > 0 ? config.ttlAlarmSec * 1000 : 0;
+      const alarmLeadMs = config.alertBubble && config.ttlAlarmSec > 0
+        ? ttlInfo.alarmLeadMs ?? config.ttlAlarmSec * 1000 : 0;
       const delayMs =
         ttlInfo.kind === 'elapsed'
           ? computeNextElapsedTickDelayMs(ttlInfo.elapsedMs)
@@ -18830,12 +21943,30 @@
     function evaluateMainGuardStatus(nowMs) {
       const opts = { assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) };
       if (typeof nowMs === 'number' && Number.isFinite(nowMs)) opts.nowMs = nowMs;
-      return evaluateGuardStatus(store.mainHistory, config, lastKnownChatKey, opts);
+      const room = evaluateGuardStatus(store.mainHistory, config, lastKnownChatKey, opts);
+      const window = store.sessionWindow;
+      if (room.severity !== 'idle' || !window || window.view !== lastKnownChatKey) return room;
+      // 현재 창 전부가 미귀속이면 세션 단위로 마지막 요청만 표시한다. 방별 합계·스트릭·보정 이력은 비운다.
+      const rows = store.mainHistory.filter((e) => window.ids.has(e.slotId) && !e.isError);
+      if (!rows.length || rows.some((e) => e.roomConfidence !== 'unresolved')) return room;
+      const latest = rows[0];
+      const safeLatest = { ...latest, diff: { ...latest.diff, causeLabel: '세션 프리픽스 변동', culpritLorebook: null } };
+      const view = evaluateGuardStatus([safeLatest], config, null, { nowMs, scope: 'session' });
+      return {
+        ...room, sessionEntryId: latest.id, sessionMeasuredCount: rows.filter((e) =>
+          hasMeasuredCacheRatio(e.usage) && !e.usageSuspicious).length,
+        mood: view.mood, severity: view.severity, pillText: view.pillText,
+        shortTitle: '세션 · 방 미확인 · ' + view.shortTitle,
+        bubbleText: view.bubbleText ? '세션 · 방 미확인 · ' + view.bubbleText : '',
+        alertId: view.alertId, ttlInfo: view.ttlInfo, deadzoneDiag: view.deadzoneDiag,
+        noCacheControlWarn: view.noCacheControlWarn, hasOpaqueStream: view.hasOpaqueStream,
+        measuredHitPct: view.measuredHitPct, lastPrefixPct: view.lastPrefixPct, lastPrefixTokenPct: view.lastPrefixTokenPct,
+      };
     }
 
     function evaluateActiveScopeStatus() {
       if (activeLaneId === 'plugin_summary') {
-        const sum = computePluginSummaryMetrics(store);
+        const sum = computePluginSummaryMetrics(store, showVerifiedRoomOnly ? lastKnownChatKey : undefined);
         return {
           mood: sum.parallelPrefixHints.length > 0 ? 'think' : sum.laneCount > 0 ? 'idle' : 'sleep',
           severity: sum.parallelPrefixHints.length > 0 ? 'info' : sum.laneCount > 0 ? 'ok' : 'idle',
@@ -18860,7 +21991,8 @@
       }
       if (activeLaneId !== 'main' && store.pluginLanes.has(activeLaneId)) {
         const lane = store.pluginLanes.get(activeLaneId);
-        return evaluateGuardStatus(lane.history, config, lastKnownChatKey, { scope: 'plugin', lane });
+        const rows = showVerifiedRoomOnly ? roomExportRows(lane.history, lastKnownChatKey) : lane.history;
+        return evaluateGuardStatus(rows, config, lastKnownChatKey, { scope: 'plugin', lane });
       }
       return evaluateMainGuardStatus();
     }
@@ -18943,6 +22075,10 @@
         stopTtlInterval();
         stopWidgetTtlTimer();
         cancelTtlPulse();
+        if (windowFocusHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          try { window.removeEventListener('focus', windowFocusHandler); } catch {}
+          windowFocusHandler = null;
+        }
         if (docVisibilityHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
           try {
             document.removeEventListener('visibilitychange', docVisibilityHandler);
@@ -18960,6 +22096,9 @@
           } catch {}
         }
         activeBlobUrls.clear();
+        clearObservedAlwaysLoreRamCache();
+        tunerUndo = null;
+        loreScanByRoom.clear();
         lastBeforeRequestHintByChat.clear();
         assistTelemetryHistoryByChat.clear();
         assistLastTelemetryByChat.clear();
@@ -19102,6 +22241,42 @@
           redactSensitiveText(err && err.message ? String(err.message) : '장치 설정 저장소 읽기 실패'),
           140
         );
+      }
+
+      // 3) 불투명 커스텀 슬롯(xcustom:::...) 모델 힌트 기기 로컬 캐시 로드 (손상 JSON·만료 항목 무시, 오직 { model, format, ts }만 유지)
+      try {
+        const ls = await loadLocalStore();
+        if (ls && typeof ls.getItem === 'function') {
+          const rawHints = await ls.getItem(STORAGE_KEY_SLOT_MODEL_HINTS);
+          if (rawHints != null && rawHints !== '') {
+            let parsedHints = null;
+            if (typeof rawHints === 'string') {
+              try {
+                parsedHints = JSON.parse(rawHints);
+              } catch {
+                parsedHints = null;
+              }
+            } else if (typeof rawHints === 'object' && !Array.isArray(rawHints)) {
+              parsedHints = rawHints;
+            }
+            if (parsedHints && typeof parsedHints === 'object' && !Array.isArray(parsedHints)) {
+              store.slotModelHints = normalizeSlotModelHintsMap(parsedHints, Date.now());
+            }
+          }
+        }
+      } catch {}
+    }
+
+    async function saveSlotModelHints() {
+      try {
+        const ls = await loadLocalStore();
+        if (!ls || typeof ls.setItem !== 'function') return false;
+        const clean = normalizeSlotModelHintsMap(store.slotModelHints, Date.now());
+        store.slotModelHints = clean;
+        await ls.setItem(STORAGE_KEY_SLOT_MODEL_HINTS, JSON.stringify(clean));
+        return true;
+      } catch {
+        return false;
       }
     }
 
@@ -19354,6 +22529,7 @@
         cachedChatIdxPair = hasStableCharId ? pair : '';
         lastKnownChatKey = nextKey;
         lastKnownChatKeyHasStableId = hasStableKey;
+        if (hasStableKey) noteGenericRoomVisit(nextKey);
         if (!hasStableKey) {
           addEphemeralAssistChatKey(nextKey);
         } else {
@@ -19444,8 +22620,10 @@
                 lastKnownChatObjKey = '';
               }
               lastKnownChatKeyHasStableId = isTrustedRamChatKey(lastKnownChatKey);
-              if (lastKnownChatKeyHasStableId) ephemeralAssistChatKeys.delete(lastKnownChatKey);
-              else addEphemeralAssistChatKey(lastKnownChatKey);
+              if (lastKnownChatKeyHasStableId) {
+                noteGenericRoomVisit(lastKnownChatKey);
+                ephemeralAssistChatKeys.delete(lastKnownChatKey);
+              } else addEphemeralAssistChatKey(lastKnownChatKey);
             } else {
               lastKnownChatKeyHasStableId = false;
               addEphemeralAssistChatKey(lastKnownChatKey);
@@ -19535,10 +22713,22 @@
     }
 
     async function getAssistStorageBackend() {
-      if (Risu.pluginStorage && typeof Risu.pluginStorage.getItem === 'function' && typeof Risu.pluginStorage.setItem === 'function') {
-        return Risu.pluginStorage;
-      }
-      return await loadLocalStore();
+      const storage = Risu.pluginStorage;
+      if (!deriveHostCaps({ pluginStorage: storage }).storage.available) return await loadLocalStore();
+      // 실제 저장 결과로만 호스트 동작을 기록한다. 별도 쓰기 시험은 하지 않는다.
+      return {
+        getItem: (key) => storage.getItem(key),
+        async setItem(key, value) {
+          try {
+            const result = await storage.setItem(key, value);
+            if (result === false) store.storageFailMode = 'returnsFalse';
+            return result;
+          } catch (err) {
+            store.storageFailMode = 'throws';
+            throw err;
+          }
+        },
+      };
     }
 
     async function loadAssistStorage() {
@@ -19643,7 +22833,7 @@
               persistableStates.set(k, v);
             }
           }
-          const normalizedCfg = normalizeAssistConfig(assistConfig);
+          const normalizedCfg = normalizeAssistConfig(opts?.candidateConfig || assistConfig);
           const overheadBytes = utf8ByteLength(
             JSON.stringify({ schemaVersion: 1, config: normalizedCfg, chatStates: {} })
           );
@@ -19709,29 +22899,7 @@
         const compact = compactAssistTelemetryForHistory(single);
         return compact ? [compact] : [];
       }
-      // 현재 키가 default이거나 이력이 비어 있으면 최신 다른 채팅 이력을 명시적 스코프 라벨과 함께 폴백 반환
-      let bestKey = '';
-      let bestList = null;
-      let bestTs = -1;
-      for (const [k, arr] of assistTelemetryHistoryByChat.entries()) {
-        if (!Array.isArray(arr) || arr.length === 0) continue;
-        const ts = Number(arr[0]?.ts) || 0;
-        if (ts > bestTs) {
-          bestTs = ts;
-          bestKey = k;
-          bestList = arr;
-        }
-      }
-      if (bestList && bestList.length > 0) {
-        const scopeLabel = `다른 채팅 이력 폴백:${bestKey}`;
-        return bestList.map((item) => ({ ...item, scopeFallbackLabel: scopeLabel }));
-      }
-      if (assistLastTelemetry) {
-        const compact = compactAssistTelemetryForHistory(assistLastTelemetry);
-        if (compact) {
-          return [{ ...compact, scopeFallbackLabel: `다른 채팅 이력 폴백:${compact.chatKey || 'unknown'}` }];
-        }
-      }
+      // 다른 방의 실행 상세와 방 ID는 현재 진단·설정 화면에 넘기지 않는다.
       return [];
     }
 
@@ -20118,7 +23286,8 @@
             if (isUnloaded || !assistConfig.enabled) return messages;
             if (yRes.reRegistered) {
               lastAssistEmitSnapByChat.clear();
-              const baselineMain = store.mainHistory.find((e) => e && e.isLikelyMain && e.laneKind !== 'plugin' && !e.isError);
+              const baselineMain = store.mainHistory.find((e) => e && hasRoomEvidence(e) &&
+                e.chatKey === room.key && e.isLikelyMain && !e.isError);
               const guard = {
                 ...identity, origMsgsRef: messages,
                 origKey: room.key,
@@ -20143,7 +23312,8 @@
         if (!(await isRequestRoomCurrent(room))) return messages;
         const luchanLeaseActive = await checkLuchanLeaseActiveSafe(chatObj);
         if (!(await verifyRequestRoom(room))) return messages;
-        const needLore = Boolean(assistConfig.modules.lorebookAnchor || assistConfig.modules.tailRelocation);
+        const needLore = Boolean(assistConfig.modules.lorebookAnchor || assistConfig.modules.tailRelocation ||
+          genericCorrectionEnabled(assistConfig));
         const lorebookEntries = needLore ? await fetchLorebookEntriesSafe(room) : null;
         if (needLore && (!(await verifyRequestRoom(room)) ||
             lorebookEntries?.some((lb) => lb?.chaId && lb.chaId !== room.charId))) return messages;
@@ -20185,6 +23355,7 @@
         const res = applyImplicitCacheAssist(messages, {
           type,
           chatKey: reqChatKey,
+          roomVerified: true,
           assistConfig,
           chatState: prevChatState,
           modelCtx,
@@ -20201,7 +23372,14 @@
         const finalMessages = res.modified ? res.messages : messages;
         // 보조 플러그인 프롬프트(aux_plugin_prompt)는 메인 텔레메트리·링 버퍼·화이트리스트 힌트를 오염시키지 않도록 완전 격리!
         if (res.telemetry.reason !== 'aux_plugin_prompt') {
-          recordAssistTelemetry(reqChatKey, res.telemetry);
+          const promptCaps = deriveHostCaps({
+            messages,
+            hostContextCut:
+              res.telemetry.hostContextCut ||
+              res.telemetry.windowSkippedLtmCut ||
+              (!res.telemetry.m4AbsorbedHostFrontCut && res.telemetry.genericPre?.reason === 'context_cut'),
+          }).prompt;
+          recordAssistTelemetry(reqChatKey, { ...res.telemetry, promptCaps });
           const emitSig = buildBeforeRequestMainFingerprint(finalMessages);
           const hintStr = cbsHints && typeof cbsHints.modelHint === 'string' ? cbsHints.modelHint.trim() : '';
           if (hintStr || emitSig) {
@@ -20225,8 +23403,15 @@
           const emitSnap = buildAssistEmitFingerprint(finalMessages, {
             ts: Date.now(),
             chatKey: reqChatKey,
+            originalMessages: messages, modelCtx,
+            telemetryTs: res.telemetry.ts,
+            appliedModules: res.telemetry.appliedModules,
+            promptCaps: getScopedAssistTelemetry(reqChatKey)?.promptCaps,
             customRules: assistConfig.customLtmRules,
           });
+          const priorEmit = lastAssistEmitSnapByChat.get(reqChatKey);
+          emitSnap.ambiguous = Boolean(priorEmit && !store.pairedEmits?.has(priorEmit) &&
+            priorEmit.originalUserHash === emitSnap.originalUserHash && emitSnap.ts - priorEmit.ts < 90000);
           setLru(lastAssistEmitSnapByChat, reqChatKey, emitSnap, 4);
           const stateChanged = !prevHadState || hasAssistStateChanged(prevChatState, res.nextChatState);
           setLru(assistChatStates, reqChatKey, res.nextChatState, MAX_ASSIST_CHATS);
@@ -20244,6 +23429,7 @@
         }
         return finalMessages;
       } catch (err) {
+        resetGenericRoomLearning(reqChatKey);
         if (stateCommitted) {
           if (prevHadState) {
             setLru(assistChatStates, reqChatKey, prevChatState, MAX_ASSIST_CHATS);
@@ -20399,6 +23585,7 @@
       }
 
       assistToggleEpoch++;
+      invalidateOriginalLearning();
       assistConfig.enabled = false;
       await unregisterAssistReplacer();
       await saveAssistStorage();
@@ -20813,6 +24000,8 @@
             !(await addLocalListener(elAvatar, 'pointerdown', async (ev) => {
               if (isMountStale() || !widgetAvatar || dragging || !rootDoc) return;
               const myDragEpoch = ++dragSessionEpoch;
+              const pointerId = ev.pointerId;
+              const ownsPointer = (event) => pointerId == null || event?.pointerId === pointerId;
               const isDragStale = () => isMountStale() || !dragging || myDragEpoch !== dragSessionEpoch;
               dragging = true;
               dragMoved = false;
@@ -20822,15 +24011,22 @@
               startRight = config.posRight;
               startBottom = config.posBottom;
               try {
+                if (dragWatchdogTimer != null && dragWatchdogEpoch === myDragEpoch) {
+                  clearTimeout(dragWatchdogTimer);
+                }
+                dragWatchdogEpoch = myDragEpoch;
+                dragWatchdogTimer = setTimeout(() => {
+                  finishDrag(true, myDragEpoch);
+                }, 60000);
                 // pointerup/pointercancel을 pointermove보다 먼저 등록해 고착 원천 방지
-                const upId = await rootDoc.addEventListener('pointerup', () => finishDrag(false, myDragEpoch));
+                const upId = await rootDoc.addEventListener('pointerup', (e) => ownsPointer(e) && finishDrag(false, myDragEpoch));
                 if (isDragStale()) {
                   await removeSingleListener(rootDoc, 'pointerup', upId);
                   await detachDragListeners(myDragEpoch);
                   return;
                 }
                 activeDragListeners.push({ target: rootDoc, type: 'pointerup', id: upId, epoch: myDragEpoch });
-                const cancelId = await rootDoc.addEventListener('pointercancel', () => finishDrag(true, myDragEpoch));
+                const cancelId = await rootDoc.addEventListener('pointercancel', (e) => ownsPointer(e) && finishDrag(true, myDragEpoch));
                 if (isDragStale()) {
                   await removeSingleListener(rootDoc, 'pointercancel', cancelId);
                   await detachDragListeners(myDragEpoch);
@@ -20838,7 +24034,7 @@
                 }
                 activeDragListeners.push({ target: rootDoc, type: 'pointercancel', id: cancelId, epoch: myDragEpoch });
                 const moveId = await rootDoc.addEventListener('pointermove', async (mvEv) => {
-                  if (isDragStale() || !widgetRoot) return;
+                  if (!ownsPointer(mvEv) || isDragStale() || !widgetRoot) return;
                   // 빠른 탭으로 pointerup 리스너 등록 직전에 손을 뗀 경우 비터치 buttons===0으로 즉시 복구
                   if (mvEv && mvEv.pointerType !== 'touch' && typeof mvEv.buttons === 'number' && mvEv.buttons === 0) {
                     await finishDrag(false, myDragEpoch);
@@ -20863,13 +24059,6 @@
                   return;
                 }
                 activeDragListeners.push({ target: rootDoc, type: 'pointermove', id: moveId, epoch: myDragEpoch });
-                if (dragWatchdogTimer != null && dragWatchdogEpoch === myDragEpoch) {
-                  clearTimeout(dragWatchdogTimer);
-                }
-                dragWatchdogEpoch = myDragEpoch;
-                dragWatchdogTimer = setTimeout(() => {
-                  finishDrag(true, myDragEpoch);
-                }, 60000);
                 const nextVp = await getRootViewportSize();
                 if (isDragStale() || !widgetAvatar) {
                   await detachDragListeners(myDragEpoch);
@@ -21193,6 +24382,28 @@
     let scanInFlight = false;
     let scanQueued = false;
 
+    async function readHostLogs() {
+      const caps = deriveHostCaps({ hasFetchLogs: typeof Risu.getFetchLogs === 'function',
+        permissionState: store.permissionState });
+      if (!caps.logs.available) throw new Error('getFetchLogs 미지원');
+      return caps.perm.fetchLogs === 'granted'
+        ? await Risu.getFetchLogs()
+        : await withSafePermissionPrompt(() => Risu.getFetchLogs());
+    }
+
+    async function refreshInterruptedScan(reason, nonHttpUrlBreaks = false) {
+      interruptLogObservation(store, reason);
+      store.hostCaps = deriveHostCaps({
+        hasFetchLogs: typeof Risu.getFetchLogs === 'function', nonHttpUrlBreaks,
+        permissionState: { ...store.permissionState, fetchLogs: store.diagnostics.lastScanStatus },
+        pluginStorage: Risu.pluginStorage, failMode: store.storageFailMode,
+        observedPrompt: getScopedAssistTelemetry(lastKnownChatKey)?.promptCaps,
+      });
+      if (isUnloaded) return;
+      if (isDashboardOpen) renderDashboard();
+      else if (typeof document === 'undefined' || !document.hidden) await updateFloatingWidget();
+    }
+
     async function scanFetchLogsNow(opts) {
       if (isUnloaded) return { ok: false, reason: 'unloaded' };
       if (scanInFlight) {
@@ -21203,23 +24414,23 @@
       const silent = Boolean(opts && opts.silent);
       const wave = opts && typeof opts.wave === 'number' ? opts.wave : 0;
       try {
-        const logs =
-          store.permissionState.fetchLogs !== 'granted'
-            ? await withSafePermissionPrompt(() => Risu.getFetchLogs())
-            : await Risu.getFetchLogs();
+        const logs = await readHostLogs();
+        const nowScanMs = Date.now();
+        const monotonicMs = typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now() : undefined;
         if (isUnloaded) return { ok: false, reason: 'unloaded' };
         if (logs === null) {
           store.permissionState.fetchLogs = 'denied';
           store.diagnostics.lastScanStatus = 'denied';
           store.diagnostics.lastScanError = 'fetchLogs 권한이 거부되었습니다.';
-          if (isDashboardOpen) renderDashboard();
+          await refreshInterruptedScan('permission');
           return { ok: false, reason: 'denied' };
         }
         if (!Array.isArray(logs)) {
-          store.permissionState.fetchLogs = 'granted';
+          store.permissionState.fetchLogs = 'error';
           store.diagnostics.lastScanStatus = 'error';
           store.diagnostics.lastScanError = `getFetchLogs 반환 형식이 배열이 아닙니다 (${typeof logs}).`;
-          if (isDashboardOpen) renderDashboard();
+          await refreshInterruptedScan('invalid_logs');
           return { ok: false, reason: 'invalid_logs' };
         }
         store.permissionState.fetchLogs = 'granted';
@@ -21246,7 +24457,6 @@
         }
         const chatDialogueSig = buildChatObjDialogueFingerprint(scanChatObj);
         const hintRec = lastBeforeRequestHintByChat.get(chatKey);
-        const nowScanMs = Date.now();
         // 이미 소비된(consumedSlotId) 레코드도 만료 전이면 그대로 전달 -> 지연 429/500 에러나 ignored_model 강등 시 소비 해제(롤백) 가능!
         const observedModelHintRec =
           hintRec &&
@@ -21255,27 +24465,49 @@
           nowScanMs - hintRec.ts <= 1800000
             ? hintRec
             : null;
+        const previousSeq = store._entrySeq;
         const res = ingestFetchLogs(store, logs, chatKey, {
           ignoredModels: config.ignoredModels,
           laneOverrides: config.laneOverrides,
           collectionMode: config.collectionMode,
           lorebookEntries: null,
+          wireLocalLore: Array.isArray(scanChatObj?.localLore) ? scanChatObj.localLore : null,
           customLtmRules: assistConfig.customLtmRules,
           observedModelHint: '',
           observedModelHintRec,
           observedModelHintRecMap: lastBeforeRequestHintByChat,
           chatDialogueSig,
+          sharedWindow: true,
+          assistEmit: lastAssistEmitSnapByChat.get(chatKey),
+          assistConfig,
+          authorized: true,
+          monotonicMs,
+          hidden: typeof document !== 'undefined' && Boolean(document.hidden),
+          alarmLeadSec: config.ttlAlarmSec,
+          pluginStorage: Risu.pluginStorage,
+          observedPrompt: getScopedAssistTelemetry(chatKey)?.promptCaps,
           assistReplacerActive: Boolean(assistReplacerFn),
           nowMs: nowScanMs,
         });
-        if (logs.length === 0) {
-          store.lastScanAt = Date.now();
+
+        let slotHintsChanged = Boolean(res.slotModelHintsDirty);
+        if ((res.addedMain > 0 || res.updated > 0) && Array.isArray(store.mainHistory)) {
+          for (let i = 0; i < Math.min(store.mainHistory.length, 4); i++) {
+            const e = store.mainHistory[i];
+            if (e && e.isLikelyMain && e.laneKind !== 'plugin' && !e.isError) {
+              if (recordSlotModelHint(store, e, nowScanMs)) slotHintsChanged = true;
+            }
+          }
+        }
+        if (slotHintsChanged) {
+          await saveSlotModelHints();
         }
 
         // 폐루프 플러그인 실행 순서(우선순위) 검증:
         // beforeRequest 직후 실제 HTTP 요청(fetchLogs)에 다른 LTM이 후행 주입되었으면 자동으로 맨 뒤 재배치!
         if (res.added > 0 && assistConfig.enabled) {
-          const latestMain = store.mainHistory.find((e) => e && e.isLikelyMain && e.laneKind !== 'plugin' && !e.isError);
+          const latestMain = store.mainHistory.find((e) => e && e._seq > previousSeq && e.isLikelyMain &&
+            e.chatKey === chatKey && hasRoomEvidence(e) && e.laneKind !== 'plugin' && !e.isError);
           if (
             res.addedMain > 0 &&
             latestMain &&
@@ -21296,7 +24528,8 @@
               latestMain.chatKey && latestMain.chatKey !== 'default'
                 ? lastAssistEmitSnapByChat.get(latestMain.chatKey) || null
                 : lastAssistEmitSnapByChat.get('default') || null;
-            if (emitSnap && latestMain.id && latestMain.id !== lastDriftCheckedEntryId) {
+            if (emitSnap && latestMain.id && latestMain.id !== lastDriftCheckedEntryId &&
+                latestMain.wireFidelity?.status !== 'incomparable' && latestMain.wireFidelity?.emitTs === emitSnap.ts) {
               lastDriftCheckedEntryId = latestMain.id;
               const drift = detectPostAssistOrderDrift(emitSnap, latestMain, assistConfig.customLtmRules);
               if (drift.drifted) {
@@ -21341,7 +24574,8 @@
                 e.isLikelyMain &&
                 e.laneKind !== 'plugin' &&
                 !e.isError &&
-                e.diff?.firstDiff &&
+                e._seq > previousSeq && e.chatKey === chatKey && hasRoomEvidence(e) &&
+                e.diff?.firstDiff && !e.boundaryEvent &&
                 !e.diff.culpritLorebook &&
                 !BENIGN_PREFIX_CODES.has(e.diff.causeCode)
             );
@@ -21349,7 +24583,13 @@
             const lorebookEntries = await fetchLorebookEntriesSafe();
             if (isUnloaded) return { ok: false, reason: 'unloaded' };
             if (lorebookEntries) {
-              for (const e of needsLore) enrichEntryWithLorebooks(e, lorebookEntries);
+              for (const e of needsLore) {
+                if (enrichEntryWithLorebooks(e, lorebookEntries) && e.genericPre && e.diff.firstDiff.segIndex === 0) {
+                  e.genericPre = { reason: 'known_lore', changes: 0 };
+                  e.simulations = e.simulations?.filter((s) => s.target === -1);
+                  genericWireBySession.get(store)?.delete(e.chatKey);
+                }
+              }
             }
           }
         }
@@ -21382,10 +24622,10 @@
       } catch (err) {
         const msg = err && err.message ? String(err.message) : String(err || 'unknown error');
         store.diagnostics.lastScanStatus = 'error';
-        store.diagnostics.lastScanError = msg.slice(0, 220);
+        store.diagnostics.lastScanError = redactSensitiveText(msg).slice(0, 220);
         store.lastScanAt = Date.now();
-        if (!silent) console.warn(`[${PLUGIN_ID}] getFetchLogs failed:`, err);
-        if (!isUnloaded && isDashboardOpen) renderDashboard();
+        if (!silent) console.warn(`[${PLUGIN_ID}] getFetchLogs failed:`, store.diagnostics.lastScanError);
+        await refreshInterruptedScan('scan_failed', isGetFetchLogsUrlBugError(msg));
         return { ok: false, reason: 'error', error: msg };
       } finally {
         scanInFlight = false;
@@ -21423,417 +24663,7 @@
       if (document.getElementById('anchan-guard-style')) return;
       const style = document.createElement('style');
       style.id = 'anchan-guard-style';
-      style.textContent = `
-        * { box-sizing: border-box; }
-        html, body {
-          margin: 0; padding: 0; width: 100%; height: 100%;
-          background: rgba(9, 12, 20, 0.82);
-          color: #e2e8f0;
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", sans-serif;
-          font-size: 13px;
-        }
-        .ag-backdrop {
-          width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
-          padding: 14px;
-        }
-        .ag-modal {
-          width: 100%; max-width: 860px; max-height: 92vh; min-width: 0;
-          --ag-diag-fg: #e2e8f0;
-          --ag-diag-strong: #f8fafc;
-          --ag-diag-heading: #bae6fd;
-          --ag-diag-code-bg: #151d2f;
-          --ag-diag-code-fg: #7dd3fc;
-          --ag-diag-code-border: #24314a;
-          --ag-diag-pre-bg: #080d18;
-          --ag-diag-hr: #24314a;
-          background: #111726; color: #e2e8f0; color-scheme: dark;
-          border: 1px solid #263147; border-radius: 16px;
-          display: flex; flex-direction: column; overflow: hidden;
-          box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
-        }
-        .ag-modal.ag-theme-light, :root[data-theme="light"] .ag-modal {
-          --ag-diag-fg: #1e293b;
-          --ag-diag-strong: #0f172a;
-          --ag-diag-heading: #0369a1;
-          --ag-diag-code-bg: #f1f5f9;
-          --ag-diag-code-fg: #0f172a;
-          --ag-diag-code-border: #cbd5e1;
-          --ag-diag-pre-bg: #f8fafc;
-          --ag-diag-hr: #cbd5e1;
-          background: #ffffff; color: #1e293b; color-scheme: light;
-          border-color: #cbd5e1;
-        }
-        .ag-modal.ag-theme-light .ag-header, :root[data-theme="light"] .ag-modal .ag-header,
-        .ag-modal.ag-theme-light .ag-tabs, :root[data-theme="light"] .ag-modal .ag-tabs {
-          background: #f8fafc; border-color: #e2e8f0;
-        }
-        .ag-modal.ag-theme-light .ag-title, :root[data-theme="light"] .ag-modal .ag-title,
-        .ag-modal.ag-theme-light .ag-tab.active, :root[data-theme="light"] .ag-modal .ag-tab.active,
-        .ag-modal.ag-theme-light .ag-card-val, :root[data-theme="light"] .ag-modal .ag-card-val {
-          color: #0f172a;
-        }
-        .ag-modal.ag-theme-light .ag-sub, :root[data-theme="light"] .ag-modal .ag-sub,
-        .ag-modal.ag-theme-light .ag-tab, :root[data-theme="light"] .ag-modal .ag-tab,
-        .ag-modal.ag-theme-light .ag-card-label, :root[data-theme="light"] .ag-modal .ag-card-label,
-        .ag-modal.ag-theme-light .ag-card-sub, :root[data-theme="light"] .ag-modal .ag-card-sub,
-        .ag-modal.ag-theme-light .ag-diag-notice, :root[data-theme="light"] .ag-modal .ag-diag-notice {
-          color: #475569;
-        }
-        .ag-modal.ag-theme-light .ag-btn, :root[data-theme="light"] .ag-modal .ag-btn {
-          background: #f1f5f9; border-color: #cbd5e1; color: #0f172a;
-        }
-        .ag-modal.ag-theme-light .ag-btn-primary, :root[data-theme="light"] .ag-modal .ag-btn-primary {
-          background: #2563eb; border-color: #2563eb; color: #ffffff;
-        }
-        .ag-modal.ag-theme-light .ag-export-box, :root[data-theme="light"] .ag-modal .ag-export-box,
-        .ag-modal.ag-theme-light .ag-diag-box, :root[data-theme="light"] .ag-modal .ag-diag-box,
-        .ag-modal.ag-theme-light .ag-card, :root[data-theme="light"] .ag-modal .ag-card,
-        .ag-modal.ag-theme-light .ag-item, :root[data-theme="light"] .ag-modal .ag-item,
-        .ag-modal.ag-theme-light .ag-assist-card, :root[data-theme="light"] .ag-modal .ag-assist-card,
-        .ag-modal.ag-theme-light .ag-setting-row, :root[data-theme="light"] .ag-modal .ag-setting-row {
-          background: #f8fafc; border-color: #cbd5e1; color: #1e293b;
-        }
-        .ag-modal.ag-theme-light .ag-diag-result, :root[data-theme="light"] .ag-modal .ag-diag-result,
-        .ag-modal.ag-theme-light .ag-export-ta, :root[data-theme="light"] .ag-modal .ag-export-ta,
-        .ag-modal.ag-theme-light .ag-select, :root[data-theme="light"] .ag-modal .ag-select,
-        .ag-modal.ag-theme-light .ag-input, :root[data-theme="light"] .ag-modal .ag-input {
-          background: #ffffff; border-color: #cbd5e1; color: #0f172a;
-        }
-        .ag-modal.ag-theme-light .ag-diag-details, :root[data-theme="light"] .ag-modal .ag-diag-details {
-          background: #f1f5f9; border-color: #cbd5e1;
-        }
-        .ag-modal.ag-theme-light .ag-diag-details > summary, :root[data-theme="light"] .ag-modal .ag-diag-details > summary {
-          color: #0369a1;
-        }
-        .ag-modal.ag-theme-light .ag-diag-details .ag-diag-pre, :root[data-theme="light"] .ag-modal .ag-diag-details .ag-diag-pre {
-          border-top-color: #cbd5e1; color: #334155;
-        }
-        .ag-modal.ag-theme-light .ag-badge-info, :root[data-theme="light"] .ag-modal .ag-badge-info {
-          background: rgba(2,132,199,0.1); color: #0369a1; border-color: rgba(2,132,199,0.35);
-        }
-        .ag-modal.ag-theme-light .ag-badge-amber, :root[data-theme="light"] .ag-modal .ag-badge-amber {
-          background: rgba(217,119,6,0.12); color: #b45309; border-color: rgba(217,119,6,0.35);
-        }
-        .ag-header {
-          flex-shrink: 0;
-          display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-          padding: 14px 18px; border-bottom: 1px solid #1f293d; background: #0d1320;
-        }
-        .ag-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
-        .ag-head-img {
-          width: 44px; height: 44px; border-radius: 9999px; flex: 0 0 auto;
-          background-color: #161b26; background-size: cover; background-position: center;
-          border: 2px solid #22c55e;
-        }
-        .ag-title { font-size: 15px; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-        .ag-sub { font-size: 12px; color: #94a3b8; margin-top: 2px; word-break: keep-all; }
-        .ag-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-        .ag-btn {
-          border: 1px solid #334155; background: #1e293b; color: #e2e8f0;
-          border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600;
-          cursor: pointer; transition: background 0.15s;
-        }
-        .ag-btn:hover { background: #293548; }
-        .ag-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-        .ag-btn-sm { padding: 3px 8px; font-size: 11px; }
-        .ag-btn-primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
-        .ag-btn-primary:hover { background: #1d4ed8; }
-        .ag-btn-accent { background: rgba(14,165,233,0.16); border-color: rgba(56,189,248,0.5); color: #bae6fd; }
-        .ag-btn-accent:hover { background: rgba(14,165,233,0.28); }
-        .ag-export-box {
-          background: #0f1729; border: 1px solid rgba(56,189,248,0.45); border-radius: 12px;
-          padding: 12px; display: flex; flex-direction: column; gap: 8px;
-        }
-        .ag-export-head {
-          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-        }
-        .ag-export-ta {
-          width: 100%; height: 176px; resize: vertical; padding: 9px 10px;
-          background: #080d18; border: 1px solid #24314a; border-radius: 8px;
-          color: #cbd5e1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          font-size: 11px; line-height: 1.48;
-        }
-        .ag-tabs {
-          flex-shrink: 0;
-          display: flex; gap: 4px; padding: 8px 18px 0; background: #0d1320; border-bottom: 1px solid #1f293d;
-          overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap; scrollbar-width: thin;
-        }
-        .ag-tab {
-          flex: 0 0 auto; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px;
-          background: transparent; border: none; color: #94a3b8; padding: 8px 13px;
-          font-size: 12.5px; font-weight: 600; cursor: pointer; border-bottom: 2px solid transparent;
-        }
-        .ag-tab.active { color: #f8fafc; border-bottom-color: #38bdf8; }
-        .ag-tab-pill {
-          display: inline-block; padding: 1px 6px; border-radius: 9999px; font-size: 10px; font-weight: 700;
-          line-height: 14px;
-        }
-        .ag-tab-pill-on { background: rgba(34,197,94,0.2); color: #86efac; border: 1px solid rgba(34,197,94,0.45); }
-        .ag-tab-pill-wait { background: rgba(245,158,11,0.2); color: #fde68a; border: 1px solid rgba(245,158,11,0.45); }
-        .ag-tab-pill-off { background: rgba(148,163,184,0.12); color: #94a3b8; border: 1px solid rgba(148,163,184,0.28); }
-        .ag-fix-card {
-          display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-          padding: 9px 12px; border-radius: 10px; background: rgba(14, 165, 233, 0.08);
-          border: 1px solid rgba(56, 189, 248, 0.35); color: #e0f2fe; font-size: 11.5px; line-height: 1.45;
-        }
-        .ag-assist-card {
-          display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%;
-          padding: 12px 14px; background: #151d2f; border: 1px solid #233048; border-radius: 10px;
-          color: #e2e8f0;
-          transition: border-color 0.2s, box-shadow 0.2s;
-        }
-        .ag-assist-card.focused {
-          border-color: #38bdf8;
-          box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28);
-        }
-        .ag-assist-card.master {
-          background: linear-gradient(135deg, rgba(22,31,50,0.98), rgba(14,26,46,0.98));
-          border-color: rgba(56, 189, 248, 0.42);
-        }
-        .ag-assist-row {
-          display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-          min-width: 0; max-width: 100%;
-        }
-        .ag-assist-row > div:first-child { min-width: 0 !important; max-width: 100%; }
-        .ag-assist-subcontrols {
-          display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0;
-          padding-top: 8px; border-top: 1px solid #202c44; font-size: 11.5px; color: #94a3b8;
-        }
-        .ag-assist-subcontrols label {
-          display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%;
-        }
-        .ag-assist-stat-grid {
-          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
-        }
-        @media (max-width: 640px) {
-          .ag-backdrop { padding: 6px; }
-          .ag-header { padding: 10px 12px; }
-          .ag-body { padding: 12px; }
-          .ag-tabs { padding: 6px 10px 0; }
-          .ag-tab { padding: 8px 10px; font-size: 12px; }
-          .ag-assist-stat-grid { grid-template-columns: 1fr; }
-          .ag-setting-row { flex-wrap: wrap; }
-        }
-        #ag-toast-slot { flex-shrink: 0; }
-        .ag-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
-        .ag-body > * { flex-shrink: 0; }
-        .ag-banner {
-          border-radius: 10px; padding: 10px 13px; font-size: 12px; line-height: 1.5;
-          border: 1px solid #334155; background: #172033; color: #cbd5e1;
-        }
-        .ag-banner-warn { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.1); color: #fde68a; }
-        .ag-banner-danger { border-color: rgba(239,68,68,0.55); background: rgba(239,68,68,0.12); color: #fecaca; }
-        .ag-banner-safe { border-color: rgba(34,197,94,0.35); background: rgba(34,197,94,0.08); color: #bbf7d0; }
-        .ag-watch-bar {
-          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-          padding: 7px 11px; border-radius: 9px;
-          background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.32);
-          font-size: 11.5px; color: #bae6fd;
-        }
-        .ag-watch-bar-note { font-size: 11px; color: #94a3b8; }
-        .ag-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-        @media (max-width: 640px) { .ag-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-        .ag-card {
-          background: #161f32; border: 1px solid #24314a; border-radius: 10px; padding: 10px 12px; min-width: 0;
-        }
-        .ag-card-label { font-size: 11px; color: #94a3b8; }
-        .ag-card-val { font-size: 17px; font-weight: 700; color: #f8fafc; margin-top: 4px; overflow-wrap: break-word; }
-        .ag-card-sub { font-size: 10.5px; color: #94a3b8; margin-top: 2px; line-height: 1.35; overflow-wrap: break-word; }
-        .ag-spark-wrap {
-          display: flex; align-items: flex-end; gap: 5px; height: 34px; padding: 6px 10px;
-          background: #131b2c; border: 1px solid #222e46; border-radius: 10px;
-        }
-        .ag-spark-col {
-          flex: 1; max-width: 36px; display: flex; flex-direction: column; align-items: center; gap: 2px; height: 100%; justify-content: flex-end;
-        }
-        .ag-spark-bar { width: 100%; border-radius: 3px 3px 1px 1px; min-height: 3px; }
-        .ag-list { display: flex; flex-direction: column; gap: 8px; }
-        .ag-item { background: #151d2f; border: 1px solid #233048; border-radius: 10px; overflow: hidden; }
-        .ag-item-head {
-          display: flex; align-items: center; justify-content: space-between; gap: 10px;
-          padding: 10px 12px; cursor: pointer; flex-wrap: wrap;
-        }
-        .ag-item-head:hover { background: #1a243a; }
-        .ag-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-        .ag-badge {
-          display: inline-block; padding: 2px 7px; border-radius: 9999px; font-size: 11px; font-weight: 600;
-          background: #1e293b; color: #cbd5e1; border: 1px solid #334155;
-        }
-        .ag-badge-ok { background: rgba(34,197,94,0.15); color: #86efac; border-color: rgba(34,197,94,0.4); }
-        .ag-badge-warn { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.45); }
-        .ag-badge-info { background: rgba(56,189,248,0.14); color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
-        .ag-badge-amber { background: rgba(245,158,11,0.15); color: #fde68a; border-color: rgba(245,158,11,0.45); }
-        .ag-badge-dim { background: rgba(148,163,184,0.12); color: #94a3b8; border-color: rgba(148,163,184,0.3); }
-        .ag-detail {
-          border-top: 1px solid #233048; padding: 12px; background: #0f1626;
-          display: flex; flex-direction: column; gap: 10px;
-        }
-        .ag-segmap {
-          display: flex; gap: 1.5px; width: 100%; height: 18px; border-radius: 6px;
-          overflow: hidden; background: #090e1a; border: 1px solid #233048; padding: 2px;
-        }
-        .ag-seg {
-          height: 100%; border-radius: 3px; min-width: 2px; position: relative;
-          display: flex; align-items: center; justify-content: center;
-          font-size: 9px; font-weight: 700; color: #0b1120; overflow: hidden;
-        }
-        .ag-seg-ok { background: #22c55e; }
-        .ag-seg-broken { background: #ef4444; color: #fff; }
-        .ag-seg-after { background: #475569; color: #e2e8f0; }
-        .ag-diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-        @media (max-width: 640px) { .ag-diff-grid { grid-template-columns: 1fr; } }
-        .ag-codebox {
-          background: #090e1a; border: 1px solid #233048; border-radius: 8px; padding: 8px 10px;
-          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; color: #94a3b8;
-        }
-        .ag-diff-del {
-          background: rgba(239, 68, 68, 0.28); color: #fecaca; border-radius: 3px;
-          padding: 0 3px; font-weight: 700; text-decoration: underline rgba(248, 113, 113, 0.7);
-        }
-        .ag-diff-ins {
-          background: rgba(250, 204, 21, 0.24); color: #fef08a; border-radius: 3px;
-          padding: 0 3px; font-weight: 700; text-decoration: underline rgba(250, 204, 21, 0.7);
-        }
-        .ag-setting-row {
-          display: flex; align-items: center; justify-content: space-between; gap: 12px;
-          padding: 10px 12px; background: #151d2f; border: 1px solid #233048; border-radius: 10px;
-        }
-        .ag-setting-row > div:first-child { flex: 1 1 190px; min-width: 0; }
-        .ag-setting-desc { font-size: 11.5px; color: #94a3b8; margin-top: 2px; overflow-wrap: anywhere; word-break: break-word; }
-        .ag-setting-desc code { overflow-wrap: anywhere; word-break: break-all; }
-        .ag-input, .ag-select, .ag-textarea {
-          width: 86px; max-width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid #334155;
-          background: #0b1120; color: #f8fafc; font-size: 12.5px;
-        }
-        .ag-input { text-align: right; }
-        .ag-textarea {
-          width: 100%; min-height: 62px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          font-size: 11.5px; line-height: 1.45; text-align: left;
-        }
-        .ag-empty {
-          text-align: center; padding: 36px 16px; color: #94a3b8; line-height: 1.65;
-          background: #131b2c; border: 1px dashed #2a3954; border-radius: 12px;
-        }
-        .ag-lane-rail {
-          display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
-          flex-shrink: 0; min-width: 0; width: 100%;
-          overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 4px;
-          scrollbar-width: thin;
-        }
-        .ag-lane-pill {
-          flex: 0 0 auto; max-width: 168px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-          padding: 5px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 600;
-          background: #161f32; color: #94a3b8; border: 1px solid #26344d; cursor: pointer;
-          transition: background 0.15s, color 0.15s, border-color 0.15s;
-        }
-        .ag-lane-pill:hover { background: #1e2940; color: #e2e8f0; }
-        .ag-lane-pill.active {
-          background: rgba(37, 99, 235, 0.24); color: #e0f2fe; border-color: #38bdf8;
-        }
-        .ag-plugin-table-wrap {
-          flex-shrink: 0; min-width: 0;
-          overflow-x: auto; border: 1px solid #233048; border-radius: 10px; background: #131b2c;
-        }
-        .ag-plugin-table {
-          width: 100%; border-collapse: collapse; font-size: 11.5px; min-width: 560px;
-        }
-        .ag-plugin-table th {
-          text-align: left; padding: 8px 10px; color: #94a3b8; font-weight: 600;
-          background: #0e1524; border-bottom: 1px solid #233048; white-space: nowrap;
-        }
-        .ag-plugin-table td {
-          padding: 8px 10px; border-bottom: 1px solid #1e293d; color: #e2e8f0; vertical-align: middle;
-        }
-        .ag-plugin-table tr.ag-plugin-row { cursor: pointer; transition: background 0.12s; }
-        .ag-plugin-table tr.ag-plugin-row:hover { background: #1a243a; }
-        .ag-link-chip {
-          display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 9999px;
-          font-size: 11.5px; font-weight: 600; cursor: pointer;
-          background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35);
-        }
-        .ag-link-chip:hover { background: rgba(56, 189, 248, 0.24); }
-        .ag-assist-history {
-          margin-top: 8px; border: 1px solid #24314a; border-radius: 8px; background: #131b2c;
-          overflow: hidden; min-width: 0;
-        }
-        .ag-assist-history > summary {
-          cursor: pointer; list-style: none; padding: 7px 10px; font-size: 11.5px; font-weight: 600;
-          color: #93c5fd; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-          user-select: none;
-        }
-        .ag-assist-history > summary::-webkit-details-marker { display: none; }
-        .ag-assist-history > summary::after { content: '▾'; font-size: 11px; color: #64748b; }
-        .ag-assist-history[open] > summary::after { content: '▴'; }
-        .ag-assist-history-list {
-          border-top: 1px solid #202c44; padding: 6px 10px; display: flex; flex-direction: column; gap: 6px;
-          min-width: 0;
-        }
-        .ag-assist-history-row {
-          display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 6px; font-size: 11px; line-height: 1.45;
-          color: #cbd5e1; border-bottom: 1px dashed #1e293d; padding-bottom: 5px;
-          min-width: 0; word-break: break-word; overflow-wrap: anywhere;
-        }
-        .ag-assist-history-row:last-child { border-bottom: none; padding-bottom: 0; }
-        .ag-assist-history-time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: #94a3b8; white-space: nowrap; }
-        .ag-diag-box {
-          margin-top: 8px; padding: 10px 12px; border-radius: 9px;
-          background: #101829; border: 1px solid rgba(56, 189, 248, 0.34);
-          display: flex; flex-direction: column; gap: 8px; min-width: 0;
-        }
-        .ag-diag-controls {
-          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-        }
-        .ag-diag-notice { font-size: 11px; color: #94a3b8; line-height: 1.45; }
-        .ag-diag-result {
-          background: #0b1120; border: 1px solid #24314a; border-radius: 8px; padding: 10px 12px;
-          display: flex; flex-direction: column; gap: 8px; min-width: 0;
-        }
-        .ag-diag-details {
-          border: 1px solid #24314a; border-radius: 7px; background: #111a2d; overflow: hidden;
-        }
-        .ag-diag-details > summary {
-          cursor: pointer; padding: 6px 10px; font-size: 11.5px; font-weight: 600; color: #93c5fd; user-select: none;
-        }
-        .ag-diag-pre {
-          margin: 0; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
-          font-family: inherit; font-size: 12px; line-height: 1.55; color: #e2e8f0;
-        }
-        .ag-diag-details .ag-diag-pre {
-          padding: 8px 10px; border-top: 1px solid #202c44; font-size: 11.5px; color: #94a3b8;
-        }
-        .ag-diag-md {
-          font-size: 12px; line-height: 1.58; color: var(--ag-diag-fg);
-          word-break: break-word; overflow-wrap: anywhere; min-width: 0;
-        }
-        .ag-diag-md .ag-diag-h {
-          font-size: 12.5px; font-weight: 700; color: var(--ag-diag-heading);
-          margin: 8px 0 4px;
-        }
-        .ag-diag-md .ag-diag-h:first-child { margin-top: 0; }
-        .ag-diag-md .ag-diag-p { margin: 0 0 6px; }
-        .ag-diag-md .ag-diag-p:last-child { margin-bottom: 0; }
-        .ag-diag-md strong { color: var(--ag-diag-strong); font-weight: 700; }
-        .ag-diag-md em { font-style: italic; }
-        .ag-diag-md code {
-          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          font-size: 11px; padding: 1px 4px; border-radius: 4px;
-          background: var(--ag-diag-code-bg); color: var(--ag-diag-code-fg);
-          border: 1px solid var(--ag-diag-code-border); overflow-wrap: anywhere;
-        }
-        .ag-diag-md .ag-diag-code {
-          margin: 6px 0; padding: 8px 10px; border-radius: 7px; max-width: 100%;
-          overflow-x: auto; background: var(--ag-diag-pre-bg);
-          border: 1px solid var(--ag-diag-code-border);
-        }
-        .ag-diag-md .ag-diag-code code {
-          padding: 0; border: none; background: transparent; white-space: pre;
-        }
-        .ag-diag-md .ag-diag-list { margin: 4px 0 6px; padding-left: 18px; }
-        .ag-diag-md .ag-diag-list li { margin: 2px 0; }
-        .ag-diag-md .ag-diag-hr { border: none; border-top: 1px solid var(--ag-diag-hr); margin: 8px 0; }
-        .ag-assist-history-diag { font-size: 10.5px; color: #94a3b8; word-break: break-all; }
-      `;
+      style.textContent = getDashboardStyles();
       document.head.appendChild(style);
     }
 
@@ -21846,11 +24676,13 @@
       if (recent.length < 2) return '';
       const bars = recent
         .map((t) => {
-          const useMeasured = !prefixOnly && Boolean(t.usage?.found);
-          const val = useMeasured ? t.usage.hitPct ?? 0 : t.diff?.comparable ? t.diff.prefixMatchPct ?? 100 : 100;
-          const h = Math.max(12, Math.min(100, Math.round(val)));
-          const color = val >= 70 ? '#22c55e' : val >= 30 ? '#f59e0b' : '#ef4444';
-          const tip = `${formatTimeLocal(t.ts)} · ${useMeasured ? '실측' : '프리픽스'} ${formatPct(val)}`;
+          const useMeasured = !prefixOnly && hasMeasuredCacheRatio(t.usage) && !t.usageSuspicious;
+          const val = useMeasured ? t.usage.hitPct : t.diff?.comparable ? t.diff.prefixMatchPct : null;
+          const known = Number.isFinite(val);
+          const h = known ? Math.max(12, Math.min(100, Math.round(val))) : 12;
+          const color = !known ? '#94a3b8' : val >= 70 ? '#22c55e' : val >= 30 ? '#f59e0b' : '#ef4444';
+          const tip = known ? `${formatTimeLocal(t.ts)} · ${useMeasured ? '실측' : '프리픽스'} ${formatPct(val)}`
+            : `${formatTimeLocal(t.ts)} · 미측정 · 비교 기준 없음`;
           return `<div class="ag-spark-col" title="${escapeHtml(tip)}"><div class="ag-spark-bar" style="height:${h}%;background:${color};"></div></div>`;
         })
         .join('');
@@ -21932,6 +24764,12 @@
     function buildDashboardBannersHtml(ctx, assistActive) {
       const { activePluginLane, isPluginSummaryView, isPluginSubLaneView, st, isPrefixWatchMode, buildScopeExportOpts } = ctx;
       let bannersHtml = '';
+      if (store.diagnostics.possibleMissingLogs) {
+        bannersHtml += '<div class="ag-banner ag-banner-warn">로그 창 포화 · 일부 요청 기록 누락 가능</div>';
+      }
+      if (st.sessionEntryId) {
+        bannersHtml += '<div class="ag-banner">이번 챗 실측 합계 미확인 · 대화가 확인되면 이번 챗 캐시 히트와 이번 챗 캐시 절감을 따로 표시합니다. 현재 수치는 세션 기준입니다.</div>';
+      }
       if (showConsultExport) {
         const consultText = buildAiConsultExport(
           isPluginSubLaneView ? activePluginLane.history : store.history,
@@ -22103,7 +24941,7 @@
           </div>`;
       }
       const latestActivePluginTurn = isPluginSubLaneView
-        ? (activePluginLane.history || []).find((h) => !h.isError) || null
+        ? ctx.visibleLogs.find((h) => !h.isError) || null
         : null;
       if (isPluginSubLaneView && latestActivePluginTurn?.pluginDiag?.parallelPrefixInverted) {
         const ph = latestActivePluginTurn.pluginDiag;
@@ -22151,7 +24989,7 @@
           laneSwitcherHtml = `
             <div class="ag-lane-rail" id="ag-lane-rail">
               <button class="ag-lane-pill ${activeLaneId === 'main' ? 'active' : ''}" data-lane-id="main">메인 채팅 (${store.mainHistory.length})</button>
-              <button class="ag-lane-pill ${activeLaneId === 'plugin_summary' ? 'active' : ''}" data-lane-id="plugin_summary">플러그인 요약 (${store.pluginLanes.size})</button>
+              <button class="ag-lane-pill ${activeLaneId === 'plugin_summary' ? 'active' : ''}" data-lane-id="plugin_summary">플러그인 요약 (${pluginSummary.laneCount})</button>
               ${pluginPills}
             </div>`;
         }
@@ -22168,7 +25006,8 @@
           pNetSavedUsd > 0
             ? Math.round((pNetSavedUsd / pluginSummary.totalUncachedSpendUsd) * 100)
             : 0;
-        const useChatScope = !isPluginSubLaneView && (st.chatMeasuredCount || 0) > 0;
+        const useChatScope = !isPluginSubLaneView && (st.chatUsageCount ?? st.chatMeasuredCount ?? 0) > 0;
+        const cacheUnknown = (useChatScope ? st.chatMeasuredCount : st.totalMeasuredCount) === 0;
         const cardSavedTokens = useChatScope ? (st.chatSavedTokens || 0) : (st.totalSavedTokens || 0);
         const cardSavedUsd = useChatScope ? (st.chatSavedUsd || 0) : (st.totalSavedUsd || 0);
         const cardNetSavedUsd = useChatScope ? (st.chatNetSavedUsd || 0) : (st.totalNetSavedUsd || 0);
@@ -22187,8 +25026,8 @@
         if (isPrefixWatchMode) {
           const mainPool = (store.mainHistory || []).filter((h) => h && !h.isError && h.isLikelyMain);
           const hasScopedKey = Boolean(lastKnownChatKey && lastKnownChatKey !== 'default');
-          const scopedMainPool = hasScopedKey ? mainPool.filter((h) => h.chatKey === lastKnownChatKey) : mainPool;
-          const latestWatchTurn = (scopedMainPool.length > 0 ? scopedMainPool : mainPool)[0] || null;
+          const scopedMainPool = mainPool.filter((h) => hasRoomEvidence(h) && (!hasScopedKey || h.chatKey === lastKnownChatKey));
+          const latestWatchTurn = st.sessionEntryId ? mainPool.find((e) => e.id === st.sessionEntryId) : scopedMainPool[0];
           const ld = latestWatchTurn?.diff || null;
 
           const isBenignWatch = BENIGN_PREFIX_CODES.has(ld?.causeCode);
@@ -22225,7 +25064,11 @@
           let breakValColor = '#cbd5e1';
           let breakSubText = '다음 턴부터 파손 지점 추적';
           if (ld?.comparable) {
-            if (ld.afterBreakpoint) {
+            if (latestWatchTurn.boundaryEvent) {
+              breakValText = '캐시 경계 확인';
+              breakSubText = describeBoundary(latestWatchTurn);
+              breakValColor = '#fde68a';
+            } else if (ld.afterBreakpoint) {
               breakValText = 'BP 뒤 변경';
               breakValColor = '#86efac';
               breakSubText = `캐시 핀(#${(latestWatchTurn?.lastBpIdx ?? 0) + 1}) 앞 100% 보호`;
@@ -22237,7 +25080,7 @@
               const fd = ld.firstDiff;
               breakValText = `#${fd.segIndex + 1} (${fd.role})`;
               breakValColor = (ld.prefixMatchPct ?? 100) < config.prefixWarnPct && !isBenignWatch ? '#fca5a5' : '#fde68a';
-              breakSubText = ld.culpritLorebook
+              breakSubText = !hasRoomEvidence(latestWatchTurn) ? '방 미확인 · 세션 수치만 표시' : ld.culpritLorebook
                 ? `로어북: ${ld.culpritLorebook}`
                 : sanitizeCauseLabelForSafeReport(ld);
             }
@@ -22312,8 +25155,8 @@
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">플러그인 추정 절감액</div>
-                <div class="ag-card-val" style="color:#86efac;">${formatUsd(pHeadlineUsd)}${pSavePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${pSavePct}%)</span>` : ''}</div>
-                <div class="ag-card-sub">캐시 히트 ${formatNumber(pluginSummary.totalCachedTokens)} tok</div>
+                <div class="ag-card-val" style="color:#86efac;">${pluginSummary.weightedHitPct == null ? '미측정' : formatUsd(pHeadlineUsd)}${pSavePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${pSavePct}%)</span>` : ''}</div>
+                <div class="ag-card-sub">캐시 히트 ${pluginSummary.weightedHitPct == null ? '미측정' : formatNumber(pluginSummary.totalCachedTokens) + ' tok'}</div>
                 ${pHasWriteExtra ? `<div class="ag-card-sub">${pShowNet ? `총할인 ${formatUsd(pSavedUsd)} · 쓰기 +${formatUsd(pWriteExtraUsd)}` : `순절감 ${formatUsd(pNetSavedUsd)} · 쓰기 +${formatUsd(pWriteExtraUsd)}`}</div>` : ''}
               </div>
             </div>`
@@ -22333,12 +25176,12 @@
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">${useChatScope ? '이번 챗 캐시 히트' : '누적 캐시 히트 토큰'}</div>
-                <div class="ag-card-val">${formatNumber(cardSavedTokens)}</div>
+                <div class="ag-card-val">${cacheUnknown ? '미측정' : formatNumber(cardSavedTokens)}</div>
                 <div class="ag-card-sub">${isPluginSubLaneView ? '이 레인 실측 합계' : useChatScope ? '이번 챗 실측 합계' : '이 세션 실측 합계'}</div>
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">${useChatScope ? '이번 챗 캐시 절감' : '추정 캐시 절감액'}</div>
-                <div class="ag-card-val" style="color:#86efac;">${formatUsd(headlineUsd)}${savePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${savePct}%)</span>` : ''}</div>
+                <div class="ag-card-val" style="color:#86efac;">${cacheUnknown ? '미측정' : formatUsd(headlineUsd)}${savePct > 0 ? `<span style="font-size:12px;font-weight:700;opacity:0.88;margin-left:4px;white-space:nowrap;">(-${savePct}%)</span>` : ''}</div>
                 <div class="ag-card-sub">${cardUncachedUsd > 0.00001 ? `${aggregateSpendLabel(st, useChatScope)} ${formatUsd(cardSpendUsd)} / 비캐시 ${formatUsd(cardUncachedUsd)}` : '주요 모델 단가 기준'}</div>
                 ${hasWriteExtra ? `<div class="ag-card-sub">${showNetHeadline ? `총할인 ${formatUsd(cardSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}` : `순절감 ${formatUsd(cardNetSavedUsd)} · 쓰기 +${formatUsd(cardWriteExtraUsd)}`}</div>` : ''}
               </div>
@@ -22404,8 +25247,8 @@
           const rightControls = !isPluginSubLaneView
             ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                  ${
-                   store.pluginLanes.size > 0
-                     ? `<button class="ag-link-chip" id="ag-jump-plugins-chip">분리된 플러그인 레인 ${store.pluginLanes.size}개 보기 →</button>`
+                   pluginSummary.laneCount > 0
+                     ? `<button class="ag-link-chip" id="ag-jump-plugins-chip">분리된 플러그인 레인 ${pluginSummary.laneCount}개 보기 →</button>`
                      : ''
                  }
                  ${
@@ -22417,7 +25260,7 @@
                      : ''
                  }
                </div>`
-            : `<div style="font-size:11.5px;color:#94a3b8;">서브레인: <b style="color:#e0f2fe;">${escapeHtml(activePluginLane.displayName)}</b></div>`;
+            : `<div style="font-size:11.5px;color:#94a3b8;">서브레인: <b style="color:#e0f2fe;">${escapeHtml(safePluginLaneName(activePluginLane))}</b></div>`;
 
           const filterBar = `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
@@ -22458,8 +25301,8 @@
                 ? `<div style="margin-top:6px;color:#fde68a;font-size:11px;font-family:monospace;word-break:break-all;">미인식 샘플: ${escapeHtml(diag.unrecognizedSamples.join(' | '))}</div>`
                 : '';
             const pluginHintHtml =
-              !isPluginSubLaneView && store.pluginLanes.size > 0
-                ? `<div style="margin-top:6px;color:#7dd3fc;font-size:11.5px;">분리된 플러그인 레인 ${store.pluginLanes.size}개가 수집되어 있습니다. 위 레인 스위처에서 확인해 주세요.</div>`
+              !isPluginSubLaneView && pluginSummary.laneCount > 0
+                ? `<div style="margin-top:6px;color:#7dd3fc;font-size:11.5px;">분리된 플러그인 레인 ${pluginSummary.laneCount}개가 수집되어 있습니다. 위 레인 스위처에서 확인해 주세요.</div>`
                 : '';
             listHtml = `
               <div class="ag-empty">
@@ -22478,16 +25321,24 @@
           } else {
             listHtml = `<div class="ag-list">${visibleLogs
               .map((item) => {
-                const isExpanded = expandedEntryId === item.id;
+                const privateRow = item.roomConfidence != null &&
+                  (item.roomConfidence !== 'matched' || item.chatKey !== lastKnownChatKey);
+                const sessionOnly = privateRow && (isPluginSubLaneView
+                  ? item.roomConfidence !== 'matched'
+                  : item.roomConfidence === 'unresolved' && Boolean(st.sessionEntryId));
+                const isExpanded = expandedEntryId === item.id && (!privateRow || sessionOnly);
                 const u = item.usage || {};
-                const d = item.diff || {};
+                const d = privateRow ? { ...item.diff, causeLabel: '미귀속 · 세션 수치만 표시',
+                  firstDiff: null, culpritLorebook: null, segmentMap: [] } : item.diff || {};
                 const costM = estimateTurnCostMetrics(item);
 
                 let usageBadge = `<span class="ag-badge ag-badge-dim">실측 없음</span>`;
                 if (item.isError) {
                   usageBadge = `<span class="ag-badge ag-badge-warn">HTTP ${escapeHtml(item.status ?? 'ERR')} 오류</span>`;
                 } else if (u.found) {
-                  if (item.usageSuspicious) {
+                  if (!hasMeasuredCacheRatio(u)) {
+                    usageBadge = '<span class="ag-badge ag-badge-dim">캐시 적중률 미측정</span>';
+                  } else if (item.usageSuspicious) {
                     usageBadge = `<span class="ag-badge ag-badge-amber">실측 ${formatPct(u.hitPct)} (응답 매칭 의심)</span>`;
                   } else if (item.pluginDiag?.belowMinCacheTokens) {
                     usageBadge = `<span class="ag-badge ag-badge-info">실측 0.0% (최소토큰 미달 ${formatNumber(u.promptTokens)}/${formatNumber(item.pluginDiag.minCacheTokens)})</span>`;
@@ -22509,6 +25360,10 @@
                   usageBadge = `<span class="ag-badge ag-badge-dim">SSE(usage 미포함)</span>`;
                 }
 
+                const arrival = deriveUsageArrival(item);
+                if (arrival.state === 'pending' || arrival.state === 'unavailable' || arrival.delayMs) {
+                  usageBadge += '<span class="ag-badge ag-badge-dim">' + escapeHtml(arrival.label) + '</span>';
+                }
                 const benignCause = BENIGN_PREFIX_CODES.has(d.causeCode);
                 let pfBadge = `<span class="ag-badge ag-badge-dim">기준 턴</span>`;
                 if (item.isError) {
@@ -22538,6 +25393,13 @@
                 const rescuedTag = item.usageRescued
                   ? `<span class="ag-badge ag-badge-info" title="RisuAI Tauri pipeFetchLog 인덱스 밀림으로 비채팅·빈 바디 슬롯에 기록된 서버 실측 usage를 안전 가드 검증 후 복구했습니다.">밀림 복구</span>`
                   : '';
+                if (privateRow && !sessionOnly) {
+                  const group = item.roomConfidence === 'matched' ? '다른 방' : '미귀속';
+                  return `<div class="ag-item"><div class="ag-item-head ag-v1-private">
+                    <div class="ag-badges"><span class="ag-badge ag-badge-dim">${escapeHtml(group)} · 본문 비공개</span>
+                    <span>${escapeHtml(formatTimeLocal(item.ts))}</span></div>
+                    <div class="ag-badges">${usageBadge}${rescuedTag}${pfBadge}</div></div></div>`;
+                }
                 const isIgnored = config.ignoredModels.includes(item.model);
                 const modelInMainWarn = !isIgnored && activeMainModels.has(item.model);
                 const targetRole = item.laneKind === 'main' ? 'plugin' : 'main';
@@ -22545,8 +25407,8 @@
                   item.laneKind === 'main' ? '이 레인을 플러그인으로 분리' : '이 레인을 메인 채팅으로 지정';
                 const safeOverrideHeader =
                   item.laneKind === 'main'
-                    ? item._pluginSig?.displayName || item.model || ''
-                    : item.laneLabel || item.model || '';
+                    ? sessionOnly ? item.model : item._pluginSig?.displayName || item.model || ''
+                    : item.laneKind === 'plugin' ? safePluginLaneName(activePluginLane) : item.laneLabel || item.model || '';
 
                 const detailHtml = isExpanded
                   ? `
@@ -22684,6 +25546,7 @@
                         <span style="color:#94a3b8;font-size:11.5px;font-family:monospace;">${escapeHtml(formatTimeLocal(item.ts))}</span>
                         <span class="ag-badge">${escapeHtml(item.format)}</span>
                         <span style="font-weight:600;color:#f1f5f9;">${escapeHtml(item.model.slice(0, 34))}</span>
+                        ${sessionOnly ? '<span class="ag-badge ag-badge-dim">미귀속 · 본문 비공개</span>' : ''}
                         ${rerollTag}
                         ${repairedTag}
                       </div>
@@ -22700,11 +25563,12 @@
               .join('')}</div>`;
           }
 
-          return `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${sparkHtml}${filterBar}${listHtml}`;
+          const flagshipHtml = !isPluginSubLaneView ? renderFlagshipHtml(ctx.flagshipView, 'logs') : '';
+          return `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${flagshipHtml}${sparkHtml}${filterBar}${listHtml}`;
         }
     }
 
-    function buildDashboardAssistTabHtml() {
+    function buildDashboardAssistTabHtml(flagshipView) {
         const curModelCtx = resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints);
         const curElig = evaluateAssistEligibility(assistConfig, lastKnownChatKey, curModelCtx);
         const curChatState = assistChatStates.get(lastKnownChatKey) || null;
@@ -22859,6 +25723,7 @@
             </div>
           </div>
 
+          ${renderFlagshipHtml(flagshipView, 'assist')}
           <div class="ag-assist-card">
             <div class="ag-assist-row">
               <div style="font-weight:600;color:#e0f2fe;">현재 방 보정 상태 & 최근 실행 결과</div>
@@ -23337,6 +26202,7 @@
               lane: curLane,
               includePluginDiffSnippets: false,
               assistSummary: buildAssistExportSummary(),
+              assistConfig, assistTelemetry: getScopedAssistTelemetry(lastKnownChatKey),
               assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
             }
           );
@@ -23414,7 +26280,7 @@
           config,
           lastKnownChatKey,
           store.diagnostics,
-          { scope: activeLaneId, store, lane: curLane, includePluginDiffSnippets, assistSummary: buildAssistExportSummary(), assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) }
+          { scope: activeLaneId, store, lane: curLane, includePluginDiffSnippets, assistSummary: buildAssistExportSummary(), assistConfig, assistTelemetry: getScopedAssistTelemetry(lastKnownChatKey), assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) }
         );
         const ok = await copyTextToClipboard(text);
         if (!ok) selectConsultTextarea();
@@ -23436,7 +26302,7 @@
             config,
             lastKnownChatKey,
             store.diagnostics,
-            { scope: activeLaneId, store, lane: curLane, includePluginDiffSnippets, assistSummary: buildAssistExportSummary(), assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) }
+            { scope: activeLaneId, store, lane: curLane, includePluginDiffSnippets, assistSummary: buildAssistExportSummary(), assistConfig, assistTelemetry: getScopedAssistTelemetry(lastKnownChatKey), assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) }
           );
           const now = new Date();
           const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
@@ -23481,7 +26347,7 @@
           config,
           lastKnownChatKey,
           store.diagnostics,
-          { scope: activeLaneId, store, lane: curLane, assistSummary: buildAssistExportSummary(), assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) }
+          { scope: activeLaneId, store, lane: curLane, assistSummary: buildAssistExportSummary(), assistConfig, assistTelemetry: getScopedAssistTelemetry(lastKnownChatKey), assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey) }
         );
         const ok = await copyTextToClipboard(text);
         showTempToast(
@@ -23494,15 +26360,16 @@
       document.getElementById('ag-clear-btn')?.addEventListener('click', async () => {
         let currentLogs = [];
         try {
-          const fetched =
-            store.permissionState.fetchLogs !== 'granted'
-              ? await withSafePermissionPrompt(() => Risu.getFetchLogs())
-              : await Risu.getFetchLogs();
+          const fetched = await readHostLogs();
           if (Array.isArray(fetched)) currentLogs = fetched;
         } catch {}
         cancelTtlPulse();
         stopWidgetTtlTimer();
         markClearWatermark(store, currentLogs);
+        loreScanByRoom.clear();
+        showVerifiedRoomOnly = false;
+        originalPreviewRooms.clear();
+        lastAssistEmitSnapByChat.clear();
         lastDriftCheckedEntryId = '';
         if (assistReplacerActiveCount === 0) {
           lastBeforeRequestHintByChat.clear();
@@ -23536,6 +26403,11 @@
     }
 
     function bindDashboardLogsAndNavigationEvents(ctx) {
+      document.getElementById('ag-v1-room-filter')?.addEventListener('click', () => {
+        showVerifiedRoomOnly = !showVerifiedRoomOnly;
+        expandedEntryId = null;
+        renderDashboard();
+      });
       const { activeMainModels } = ctx;
       document.querySelectorAll('.ag-tab').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -23840,7 +26712,116 @@
       });
     }
 
-    function bindDashboardAssistTabEvents() {
+    function currentFlagshipView() {
+      return buildFlagshipViewModel({
+        history: store.mainHistory, chatKey: lastKnownChatKey, roomVerified: lastKnownChatKeyHasStableId,
+        assistConfig, telemetry: getScopedAssistTelemetry(lastKnownChatKey), promptCaps: {},
+        hostCaps: store.hostCaps, diagnostics: store.diagnostics, storageLocked: assistStorageLoadFailed,
+        undo: tunerUndo, busy: assistPatchBusy, loreScan: loreScanByRoom.get(lastKnownChatKey),
+        scanning: loreScanBusy, verifiedOnly: showVerifiedRoomOnly,
+      });
+    }
+
+    function invalidateOriginalLearning() {
+      genericOriginalRooms.clear();
+      activeGenericOriginalRoom = null;
+      originalPreviewRooms.clear();
+      for (const tel of assistLastTelemetryByChat.values()) {
+        delete tel.genericPre;
+        delete tel.simulations;
+        tel.mutationEligible = false;
+      }
+    }
+
+    async function saveReviewedConfig(candidate, chatKey) {
+      const saved = await saveAssistStorage({ candidateConfig: candidate, activeChatKey: chatKey });
+      if (!saved || isUnloaded) return false;
+      assistConfig = candidate;
+      invalidateOriginalLearning();
+      return true;
+    }
+
+    async function applyTunerAction(view, reverting) {
+      if (assistPatchBusy || assistStorageLoadFailed) return;
+      const key = lastKnownChatKey;
+      const action = reverting ? undoAssistRecommendation(assistConfig, tunerUndo) :
+        applyAssistRecommendation(assistConfig, view.tuner);
+      if (!action.changed) {
+        if (reverting) tunerUndo = null;
+        renderDashboard();
+        showTempToast('직접 바꾼 설정을 유지했습니다.');
+        return;
+      }
+      assistPatchBusy = true;
+      renderDashboard();
+      let result = '저장에 실패해 이전 설정을 유지했습니다.';
+      try {
+        if (!reverting && (await readRequestRoom())?.key !== key) {
+          result = '현재 방을 다시 확인한 뒤 적용해 주세요.';
+        } else if (await saveReviewedConfig(action.config, reverting ? undefined : key)) {
+          tunerUndo = action.undo;
+          result = reverting ? (action.skipped ? '직접 바꾼 값을 제외하고 되돌렸습니다.' : '추천 적용 전 설정으로 되돌렸습니다.') :
+            '추천 설정을 적용했습니다. 이 세션에서 되돌릴 수 있습니다.';
+        }
+      } catch {
+        // 저장 전까지 동작 중인 설정과 기존 되돌리기 기록은 바뀌지 않는다.
+      } finally {
+        assistPatchBusy = false;
+        if (!isUnloaded && isDashboardOpen) {
+          renderDashboard();
+          showTempToast(result);
+        }
+      }
+    }
+
+    async function runRoomLoreScan() {
+      if (loreScanBusy) return;
+      loreScanBusy = true;
+      const key = lastKnownChatKey;
+      renderDashboard();
+      try {
+        const room = await readRequestRoom();
+        if (!room || !isTrustedRamChatKey(key) || room.key !== key) {
+          loreScanByRoom.delete(key);
+          showTempToast('현재 방을 확인하지 못했습니다.');
+          return;
+        }
+        const entries = await fetchLorebookEntriesSafe(room);
+        if (!await isRequestRoomCurrent(room, false) || key !== lastKnownChatKey) return;
+        const report = scanLorebookPreflight(entries, store.mainHistory, key);
+        setLru(loreScanByRoom, key, report, 4);
+      } catch {
+        loreScanByRoom.delete(key);
+        showTempToast('로어북을 읽지 못했습니다. 원문과 설정은 그대로입니다.');
+      } finally {
+        loreScanBusy = false;
+        if (!isUnloaded && isDashboardOpen) renderDashboard();
+      }
+    }
+
+    async function resetCurrentGenericLearning() {
+      const key = lastKnownChatKey;
+      const room = await readRequestRoom();
+      if (!room || room.key !== key || !isTrustedRamChatKey(key)) {
+        showTempToast('학습을 초기화할 방을 확인하지 못했습니다.');
+        return;
+      }
+      resetGenericRoomLearning(key);
+      const tel = getScopedAssistTelemetry(key);
+      if (tel) {
+        tel.genericPre = { reason: 'room_reset', changes: 0 };
+        tel.mutationEligible = false;
+        tel.simulations = [];
+      }
+      renderDashboard();
+      showTempToast('이 방의 데이터 보정 학습만 초기화했습니다. 로어북 앵커와 청크 기준은 그대로입니다.');
+    }
+
+    function bindDashboardAssistTabEvents(view) {
+      document.getElementById('ag-v1-tune')?.addEventListener('click', () => applyTunerAction(view, false));
+      document.getElementById('ag-v1-undo')?.addEventListener('click', () => applyTunerAction(view, true));
+      document.getElementById('ag-v1-scan-lore')?.addEventListener('click', runRoomLoreScan);
+      document.getElementById('ag-v1-reset-generic')?.addEventListener('click', resetCurrentGenericLearning);
       const guardAssistEdit = (opts) => {
         if (!assistStorageLoadFailed) return false;
         if (opts?.toast !== false) {
@@ -23866,6 +26847,9 @@
       document.getElementById('ag-assist-reset-corrupt-storage')?.addEventListener('click', async () => {
         assistConfig = createDefaultAssistConfig();
         assistChatStates.clear();
+        clearObservedAlwaysLoreRamCache();
+        tunerUndo = null;
+        loreScanByRoom.clear();
         assistLastTelemetryByChat.clear();
         assistTelemetryHistoryByChat.clear();
         assistLastTelemetry = null;
@@ -23885,6 +26869,9 @@
         await fetchCurrentChatObjSafe();
         const ck = lastKnownChatKey || 'default';
         assistChatStates.delete(ck);
+        observedAlwaysLoreRamCache.delete(ck);
+        genericWireBySession.get(store)?.delete(ck);
+        resetGenericRoomLearning(ck);
         assistLastTelemetryByChat.delete(ck);
         assistTelemetryHistoryByChat.delete(ck);
         lastAssistEmitSnapByChat.delete(ck);
@@ -23923,6 +26910,7 @@
           delete nextMap[ck];
         }
         assistConfig.roomOverrides = pruneAssistRoomOverrides(nextMap);
+        resetGenericRoomLearning(ck);
         await saveAssistStorage({ activeChatKey: ck });
         renderDashboard();
         showTempToast(
@@ -23951,20 +26939,30 @@
       const bindAssistModuleToggle = (elemId, modKey, label) => {
         document.getElementById(elemId)?.addEventListener('change', async (e) => {
           if (guardAssistEdit({ rerender: true })) return;
-          assistConfig.modules[modKey] = Boolean(e.target.checked);
-          await saveAssistStorage();
-          renderDashboard();
-          showTempToast(`${label}: ${assistConfig.modules[modKey] ? 'ON' : 'OFF'}`);
+          if (assistPatchBusy) { renderDashboard(); return; }
+          assistPatchBusy = true;
+          const modules = { ...assistConfig.modules, [modKey]: Boolean(e.target.checked) };
+          let ok = false;
+          try {
+            ok = await saveReviewedConfig({ ...assistConfig, modules });
+          } finally {
+            assistPatchBusy = false;
+            renderDashboard();
+            showTempToast(ok ? label + ' ' + (modules[modKey] ? 'ON' : 'OFF') : '저장에 실패해 이전 설정을 유지했습니다.');
+          }
         });
       };
       bindAssistModuleToggle('ag-assist-mod-lorebook', 'lorebookAnchor', '턴-앵커 로어북 승격');
       bindAssistModuleToggle('ag-assist-mod-tail', 'tailRelocation', 'Depth·장기기억 꼬리 재배치 & 정적 앵커');
       bindAssistModuleToggle('ag-assist-mod-window', 'quantizedWindow', '청크 단위 슬라이딩 윈도우');
       bindAssistModuleToggle('ag-assist-mod-sysfreeze', 'systemFreeze', '시스템 미세변동 동결 [실험적]');
+      bindAssistModuleToggle('ag-assist-mod-generic-tail', 'genericTailStrip', '변동 데이터 이동');
+      bindAssistModuleToggle('ag-assist-mod-generic-split', 'genericSmartSplit', '추가 기록 분리');
       document.getElementById('ag-assist-mod-promote-sys')?.addEventListener('change', async (e) => {
         if (guardAssistEdit({ rerender: true })) return;
         const nextOn = Boolean(e.target.checked);
         assistConfig.modules.promoteStaticToSystem = nextOn;
+        invalidateOriginalLearning();
         // 토글 전환 시 모든 방의 체크포인트 #1 승격 상태·M3 동결 기준선을 안전 초기화해 즉시 롤백/재적용 보장
         for (const st of assistChatStates.values()) {
           if (!st || typeof st !== 'object') continue;
@@ -24093,9 +27091,13 @@
     function renderDashboard(opts) {
       ensureDashboardStyles();
       const prevScrollTop = opts && opts.resetScroll ? 0 : document.querySelector('.ag-body')?.scrollTop || 0;
+      const openDetails = opts?.resetScroll ? [] :
+        Array.from(document.querySelectorAll('.ag-v1-details')).filter((node) => node.open).map((node) => node.id);
 
-      // 활성 레인이 초기화·만료되었으면 메인으로 자동 복귀
-      if (activeLaneId !== 'main' && activeLaneId !== 'plugin_summary' && !store.pluginLanes.has(activeLaneId)) {
+      // 방 필터에서 제외되거나 만료된 레인은 메인으로 복귀한다.
+      const pluginSummary = computePluginSummaryMetrics(store, showVerifiedRoomOnly ? lastKnownChatKey : undefined);
+      if (activeLaneId !== 'main' && activeLaneId !== 'plugin_summary' &&
+          !pluginSummary.rows.some(row => row.laneId === activeLaneId)) {
         activeLaneId = 'main';
       }
       if (activeLaneId === 'plugin_summary' && store.pluginLanes.size === 0) {
@@ -24109,7 +27111,6 @@
       const st = evaluateActiveScopeStatus();
       const ring = RING_COLORS[st.severity] || RING_COLORS.idle;
       const headUri = ANCHAN_HEADS[st.mood] || ANCHAN_HEADS.sleep;
-      const pluginSummary = computePluginSummaryMetrics(store);
       const activeMainModels = new Set((store.mainHistory || []).filter((h) => !h.isError).map((h) => h.model));
 
       const buildScopeExportOpts = () => ({
@@ -24118,6 +27119,7 @@
         lane: activePluginLane,
         includePluginDiffSnippets,
         assistSummary: buildAssistExportSummary(),
+        assistConfig, assistTelemetry: getScopedAssistTelemetry(lastKnownChatKey),
         assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
       });
 
@@ -24131,19 +27133,23 @@
         return slug || 'plugin';
       };
 
-      const visibleLogs = isPluginSummaryView
+      const sessionLogs = isPluginSummaryView
         ? []
         : isPluginSubLaneView
           ? activePluginLane.history
           : showIgnoredAuxLogs
             ? [...store.mainHistory, ...store.ignoredAuxHistory].sort((a, b) => (b._seq || 0) - (a._seq || 0))
             : store.mainHistory;
+      const visibleLogs = showVerifiedRoomOnly
+        ? sessionLogs.filter((row) => row.roomConfidence === 'matched' && row.chatKey === lastKnownChatKey)
+        : sessionLogs;
+      const flagshipView = currentFlagshipView();
 
       const isPrefixWatchMode =
         activeLaneId === 'main' &&
         Boolean(st.hasOpaqueStream) &&
         st.measuredHitPct == null &&
-        (st.chatMeasuredCount || 0) === 0;
+        (st.sessionMeasuredCount ?? st.chatMeasuredCount ?? 0) === 0;
 
       const ctx = {
         activePluginLane,
@@ -24154,6 +27160,7 @@
         pluginSummary,
         activeMainModels,
         visibleLogs,
+        flagshipView,
         buildScopeExportOpts,
         getScopeFileSlug,
       };
@@ -24190,7 +27197,7 @@
         activeTab === 'logs'
           ? buildDashboardLogsTabHtml(ctx, bannersHtml)
           : activeTab === 'assist'
-            ? buildDashboardAssistTabHtml()
+            ? buildDashboardAssistTabHtml(flagshipView)
             : buildDashboardSettingsTabHtml();
 
       const assistTabPill = assistTabElig.active
@@ -24237,7 +27244,12 @@
 
       // 스크롤 위치 보존 또는 리셋 (+ 진단 카드 점프 시 포커스 모듈 카드 자동 스크롤)
       const bodyEl = document.querySelector('.ag-body');
+      for (const id of openDetails) {
+        const node = document.getElementById(id);
+        if (node) node.open = true;
+      }
       if (bodyEl) bodyEl.scrollTop = prevScrollTop;
+      refreshPendingUsageLabels(visibleLogs);
       if (activeTab === 'assist' && assistFocusModule) {
         try {
           const focusedCard = document.querySelector(`[data-assist-module="${assistFocusModule}"]`);
@@ -24253,7 +27265,7 @@
       bindDashboardHeaderAndExportEvents(ctx);
       bindDashboardLogsAndNavigationEvents(ctx);
       bindDashboardSettingsTabEvents();
-      bindDashboardAssistTabEvents();
+      bindDashboardAssistTabEvents(flagshipView);
     }
 
     async function openDashboard(openOpts) {
@@ -24303,10 +27315,8 @@
       if (st.alertId) store.ackedAlertId = st.alertId;
       if (activeLaneId === 'main' && st.severity === 'warn') {
         const hasScopedKey = Boolean(lastKnownChatKey && lastKnownChatKey !== 'default');
-        const latestMain =
-          store.mainHistory.find(
-            (h) => h.isLikelyMain && !h.isError && (!hasScopedKey || h.chatKey === lastKnownChatKey)
-          ) || store.mainHistory.find((h) => h.isLikelyMain && !h.isError);
+        const latestMain = store.mainHistory.find((h) => h.isLikelyMain && !h.isError &&
+          (st.sessionEntryId ? h.id === st.sessionEntryId : hasRoomEvidence(h) && (!hasScopedKey || h.chatKey === lastKnownChatKey)));
         if (latestMain) {
           expandedEntryId = latestMain.id;
         }
@@ -24316,6 +27326,7 @@
 
     async function closeDashboard() {
       isDashboardOpen = false;
+      refreshPendingUsageLabels();
       includePluginDiffSnippets = false;
       abortActiveSelfDiag();
       stopTtlInterval();
@@ -24429,7 +27440,16 @@
             assistPriorityState.hostSnapshotIteration = true;
             assistPriorityState.lastDetail = '호스트 스냅샷 순회 감지(새 입력 전 Pass 2 미호출) — 지연 재배치 모드로 자동 전환됨';
           }
-          scheduleTimer(() => scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 0 }), 0);
+          const inputTs = Date.now();
+          scheduleTimer(async () => {
+            if (isUnloaded) return;
+            const chatKey = await getCurrentChatKey();
+            if (isUnloaded) return;
+            if (isTrustedRamChatKey(chatKey) && lastKnownChatKeyHasStableId) {
+              store.inputAnchor = { chatKey, ts: inputTs };
+            }
+            await scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 0 });
+          }, 0);
         }
       } catch {}
       return content;
@@ -24481,20 +27501,40 @@
     }
 
     if (!isUnloaded && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      docVisibilityHandler = async () => {
+      let wasHidden = Boolean(document.hidden);
+      let lastRecoveryAt = null;
+      docVisibilityHandler = async (focusReturn = false) => {
         if (isUnloaded) return;
-        if (document.hidden) {
+        const focusOnly = focusReturn === true && !document.hidden && !wasHidden;
+        if (!focusOnly && wasHidden === Boolean(document.hidden)) return;
+        wasHidden = Boolean(document.hidden);
+        if (wasHidden) {
+          interruptLogObservation(store, 'hidden');
           stopWidgetTtlTimer();
           cancelTtlPulse();
+          return;
+        }
+        const nowMs = Date.now();
+        if (focusOnly && lastRecoveryAt != null && Math.abs(nowMs - lastRecoveryAt) < 1000) return;
+        lastRecoveryAt = nowMs;
+        if (!focusOnly || nowMs - store.lastScanAt > 15000) {
+          store.visibleSince = nowMs;
+          if (focusOnly) interruptLogObservation(store, 'focus');
+        }
+        const caps = deriveHostCaps({ hasFetchLogs: typeof Risu.getFetchLogs === 'function',
+          permissionState: store.permissionState });
+        if (caps.perm.fetchLogs === 'granted') {
+          await scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 0 });
         } else if (!isDashboardOpen && config.showFloating && widgetRoot) {
-          try {
-            await getCurrentChatKey();
-          } catch {}
-          if (isUnloaded || isDashboardOpen || !config.showFloating || !widgetRoot || document.hidden) return;
-          await updateFloatingWidget();
+          await getCurrentChatKey();
+          if (!isUnloaded && !document.hidden) await updateFloatingWidget();
         }
       };
       document.addEventListener('visibilitychange', docVisibilityHandler);
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        windowFocusHandler = () => docVisibilityHandler(true);
+        window.addEventListener('focus', windowFocusHandler);
+      }
     }
   })();
 })();
