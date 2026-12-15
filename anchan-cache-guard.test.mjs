@@ -30663,3 +30663,4316 @@ test('T628: buildFlagshipViewModel suppresses noisy drift warning for harmless s
 });
 
 console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// v2.0.0 CP1 · offline synthetic requests only
+const jan200 = Date.UTC(2027, 0, 12);
+const model200 = 'gemini-4-neon';
+const url200 = 'https://generativelanguage.googleapis.com/v1beta/models/' + model200 + ':generateContent';
+const request200 = { ts: jan200, format: 'gemini', model: model200, url: url200 };
+const body200 = { contents: [{ role: 'user', parts: [{ text: 'opaque' }] }] };
+const counts200 = { found: true, promptTokens: 10000, cachedTokens: 1000, hitPct: 10 };
+
+test('T629 R14: effective instant, provider and model gates, no retroactive pricing', () => {
+  for (const tier of ['neon','carbon','hydrogen','argon']) for (const delta of [-1,0,1]) {
+    const e = { ...request200, model: 'gemini-4-' + tier, ts: jan200 + delta };
+    e.url = url200.replace(model200, e.model);
+    const policy = core.resolveGeminiCachePolicy(e, true);
+    assert.equal(policy.effective, delta >= 0);
+    assert.equal(policy.preview, delta < 0);
+    const p = core.getPricingForModel(e.model, e.format, e.ts, e);
+    assert.equal(p.write / p.in, delta < 0 ? 1 : 1.25);
+  }
+  for (const x of [{batch:true},{url:'https://proxy.invalid'},{model:'gemini-3-pro'},
+      {url:'https://aiplatform.googleapis.com/v1/models/x'}, {url:null}])
+    assert.equal(core.resolveGeminiCachePolicy({...request200,...x}).effective, false);
+  const e = {...request200, ts:jan200-1, usage:{...counts200,cacheCreationTokens:8000}};
+  assert.ok(core.estimateTurnCostMetrics(e,jan200+1).netSavedUsd > 0);
+  assert.ok(core.evaluateGeminiWriteScenarios(e,true).netUsd < 0);
+});
+test('T630 R15: bounded writes, break-even ratios, explicit zero, invalid evidence and SSE', () => {
+  const a = core.computeGeminiCacheEconomics(counts200, 2);
+  assert.equal(a.netUsd,null);
+  assert.equal(a.minUsd,-0.0026);
+  assert.equal(a.maxUsd,0.0019);
+  assert.equal(a.breakEvenReadWrite,5/19);
+  assert.equal(a.breakEvenReadInput,5/24);
+  for (const w of [-1,null,9001,1.5]) assert.equal(core.normalizeGeminiWriteEvidence({...counts200,cacheCreationTokens:w}).status,'invalid');
+  assert.equal(core.computeGeminiCacheEconomics({...counts200,cacheCreationTokens:0},2).netUsd,0.0019);
+  const chunk = 'data: '+JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:1000,cacheWriteTokenCount:8000}})+'\n\n';
+  const u = core.parseResponseUsage(chunk.repeat(2));
+  assert.equal(u.cacheCreationTokens,8000);
+  const cost = core.estimateTurnCostMetrics({...request200,usage:{...u,reportedCostUsd:0.08}});
+  assert.equal(cost.totalCostUsd,0.08);
+  assert.equal(cost.netSavedUsd,-0.00315);
+});
+test('T631 R16 F3: both OFF spellings excluded before generic pin counters and TTL', () => {
+  for (const control of [{cacheControl:{mode:'OFF'}},{cache_control:{mode:'off'}}]) {
+    const req = core.classifyAndExtractRequest(JSON.stringify({...body200,...control}),url200);
+    assert.equal(req.cacheBreakpointCount,0);
+    assert.equal(req.hasTopLevelCacheControl,false);
+    assert.deepEqual(req.cacheBoundary,core.buildCacheBoundarySignature(body200,request200));
+    assert.equal(core.computeTtlInfo({...req,ts:jan200,usage:counts200},'auto',jan200).kind,'elapsed');
+  }
+  const e = {...request200,usage:{...counts200,cacheCreationTokens:12}};
+  assert.equal(core.computeTtlInfo(e,'auto',jan200).kind,'minimum_window');
+  assert.equal(core.computeTtlInfo(e,'auto',jan200+300000).label,'최소 유지 시간 경과 · 캐시가 계속 남아 있을 수 있습니다.');
+  assert.equal(core.computeTtlInfo({...e,timeSource:'uncertain'},'auto',jan200).kind,'estimated_window');
+  assert.equal(core.computeTtlInfo({...e,usage:counts200},'auto',jan200).kind,'estimated_window');
+  assert.equal(core.computeTtlInfo(e,'5m',jan200).kind,'manual');
+});
+const ctx200 = {...request200, writeShield:true, authoritative:true, requestId:'one',room:'c:r',lane:'otherAx',auxiliary:true,tail:'opaque'};
+const pending200 = core.buildPendingWriteContext(ctx200);
+test('T632 R17: Tier 1 object and JSON insertions conserve bytes, slow-reader gate', () => {
+  for (const x of [body200,'  '+JSON.stringify(body200,null,3)+'  ',{...body200,generation_config:{top_k:3}}]) {
+    const out = core.planGeminiWriteOptOut(x,ctx200,[pending200]);
+    assert.notEqual(out,x);
+    assert.ok(core.validateBodyConservation(x,out));
+  }
+  const slow = {...ctx200,auxiliary:false,slowReader:true,intervals:[1,300001,420000,420000,520000]};
+  assert.notEqual(core.planGeminiWriteOptOut(body200,slow,[core.buildPendingWriteContext(slow)]),body200);
+  assert.equal(core.planGeminiWriteOptOut(body200,ctx200,[{...pending200,auxiliary:false}]),body200);
+});
+test('T633 R17: proxy switch, Vertex, fallback, duplicate, preview, controls, Interactions, unauthorized, mixed and observed-only', () => {
+  for (const [patch,body=body200,queue=[pending200]] of [
+    [{url:'https://proxy.invalid/'+model200}], [{url:'https://us-aiplatform.googleapis.com/v1/models/'+model200}],
+    [{fallback:true}], [{},body200,[pending200,pending200]], [{pricingPreview:true}], [{},{...body200,cache_control:{}}],
+    [{},{...body200,cachedContent:'x'}], [{format:'gemini_interactions'}], [{writeShield:false}],
+    [{},{...body200,generation_config:{},systemInstruction:{}}], [{url:null,observedDirect:true}], [{requestId:'other'}],
+    [{},{messages:[]}], [{},{...body200,model:'different'}], [{ts:jan200-1}], [{ambiguous:true}]
+  ]) assert.equal(core.planGeminiWriteOptOut(body,{...ctx200,...patch},queue),body);
+  assert.equal(core.resolveWriteShieldAuthority({observedDirect:true}),'observed_direct');
+});
+test('T634 R17: one outstanding, first 400/422 opens, unknown suspends, no retries', () => {
+  const active=core.advanceWriteShieldBreaker({}, {...ctx200,inject:true});
+  for (const status of [400,422,503,200]) {
+    const next=core.advanceWriteShieldBreaker(active,{...ctx200,status});
+    assert.equal(next.state,status===200?'CLOSED':status===503?'SUSPENDED':'OPEN');
+    for (const b of status===200?[active]:[active,next]) assert.equal(core.planGeminiWriteOptOut(body200,ctx200,[pending200],b),body200);
+  }
+  assert.equal(core.advanceWriteShieldBreaker(active,{ts:jan200+120000}).state,'SUSPENDED');
+});
+function mega200(n, missing) {
+  return { entries:Array.from({length:n},(_,i)=>({insertorder:i<missing?undefined:1, name:'PRIVATE200',
+      content:i<4?'static'.repeat(1000):i<24?'{{roll::1d6}}':'short'})),
+    postHistoryInstructions:'가'.repeat(n===847?17185:99),
+    scripts:[...Array(n===847?4:1).fill('editprocess PRIVATE200'), 'editRequest MRSNPC.filter', 'editRequest'] };
+}
+test('T635 R13: Hunters and Murim profiles, partial coverage and no code execution', () => {
+  for (const [n,m] of [[125,12],[847,57]]) {
+    const f=mega200(n,m);
+    f.scripts.push('globalThis.unexpected200 = 1');
+    const x=core.scanMegaBotPreflight(f);
+    assert.deepEqual([x.scanned,x.unclassified,x.largeStatic,x.rolls,x.rolling,x.editRequest,x.npcFilter,x.phiChars],
+      [n,m,4,20,n===847?4:1,2,1,n===847?17185:99]);
+    assert.equal(globalThis.unexpected200,undefined);
+    assert.equal(x.modulesInspected,false);
+    assert.doesNotMatch(JSON.stringify(x),/PRIVATE200|MRSNPC/);
+  }
+  const x=core.scanMegaBotPreflight({...mega200(2049,0),scripts:['a'.repeat(262145)]});
+  assert.equal(x.scanned,2048);
+  assert.equal(x.scripts,0);
+  assert.ok(x.partial);
+  assert.equal(core.scanMegaBotPreflight({entries:[{content:'한'.repeat(1500000)}]}).scanned,0);
+});
+test('T636 R5 R19: strict preference projection and allowlisted diagnostic data', () => {
+  const cfg=core.normalizeAssistConfig({v2:{view:'expert',writeShield:'true',multiSection:true,learned:'PRIVATE200'}});
+  assert.equal(cfg.v2.writeShield,false);
+  assert.equal(cfg.v2.view,'expert');
+  assert.equal(cfg.v2.multiSection,true);
+  assert.ok(Buffer.byteLength(JSON.stringify(cfg.v2))<=1024);
+  assert.doesNotMatch(JSON.stringify([cfg,core.buildPrivateDiagnosticProjection({format:'PRIVATE200',usage:{cachedTokens:'PRIVATE200'},wireFidelity:{modules:['PRIVATE200']}})]),/PRIVATE200/);
+});
+
+// CP2 — request-local edits, adversarial history and independent transitions
+const opts200 = flags => { const c=config100(); Object.assign(c.v2,flags); return c; };
+const status200 = n => '<status>HP='+n+'</status>';
+const pre200 = (n,count=2) => 'stable frame\n'+Array.from({length:count},(_,i)=>'<stats'+i+'>HP='+n+'</stats'+i+'>').join('\n')+'\n'+'fixed '.repeat(300);
+test('T637 R7: unique complete verified mapping only, no inferred greeting offsets',()=>{
+  const {ctx,messages}=original100(3,'intro',config100());
+  const index=core.buildStoredHistoryIndex(ctx.chatObj,ctx.chatKey,true);
+  assert.equal(core.alignRequestHistory(messages,index).rows.length,5);
+  for(const patch of [{_placeholder:true},{chaId:'wrong'},{id:'other'},{message:[...ctx.chatObj.message,...ctx.chatObj.message]}])
+    assert.equal(core.buildStoredHistoryIndex({...ctx.chatObj,...patch},ctx.chatKey,true),null);
+  assert.equal(core.buildStoredHistoryIndex(ctx.chatObj,ctx.chatKey,false),null);
+  for(const extra of [{memo:''},{chatId:'wrong'},{role:'assistant'},{content:'changed narrative'},{content:messages[1].content+messages[2].content}])
+    assert.equal(core.alignRequestHistory([messages[0],{...messages[1],...extra},...messages.slice(2)],index),null);
+  for(const rows of [messages.slice(2),[...messages.slice(0,2),...messages.slice(1)],[...messages].reverse(),
+      [{role:'assistant',content:'greeting'},...messages]]) assert.equal(core.alignRequestHistory(rows,index),null);
+});
+test('T638 R8: prospective status only, no replay on edit or vanished NPC, latest preserved',()=>{
+  const cfg=opts200({historyProtection:true});
+  const run=(stored=false,authorize=false)=>sequence100(Array(5).fill('fixed rules'),{...cfg,v2:{...cfg.v2,storedStatusProtection:authorize}},{
+    turns:[2,3,4,5,6],prepare(ms,c,i){
+      if(stored)c.chatObj.message[1].data+='\n'+status200(1);
+      if(i<3)ms[2].content+='\n'+status200(stored?1:i+1);
+      if(i===4)ms[2].content=c.chatObj.message[1].data='edited';
+    }});
+  const r=run();
+  assert.deepEqual(r.map(x=>x.modified),[false,false,true,false,false]);
+  assert.equal(r[2].messages.at(-1).content.endsWith(status200(3)),true);
+  assert.equal(r[2].messages.at(-2).content,r[2].original.at(-1).content);
+  assert.doesNotMatch(JSON.stringify(r[3].messages),/HP=/);
+  assert.equal(run(true)[2].modified,false);
+  assert.equal(run(true,true)[2].modified,true);
+  for(const raw of ['<status>private NPC prose</status>', '<status>HP={{roll}}</status>',status200('a'.repeat(2049))])
+    assert.equal(core.classifyTransientHistorySpan(raw),null);
+});
+const ref200='<reference>'+'river '.repeat(1100)+'</reference>';
+test('T639 R9 R12: warm reference shares the anchor cap, retains rolls, PHI and prefill, zero persisted text',()=>{
+  const c=opts200({largeReferencePromotion:true});
+  c.modules.tailRelocation=true;
+  const r=sequence100(Array(4).fill('fixed frame'),c,{prepare(ms,ctx,i){
+    ms.push({role:'system',content:ref200+'\n{{roll}} '+i+' '+'event '.repeat(1400)},{role:'assistant',content:'prefill'});
+  }});
+  assert.deepEqual(r.map(x=>x.nextChatState.staticAnchorLedger.filter(e=>e.source==='v2_reference').length),[0,0,1,1]);
+  const final=r.at(-1);
+  assert.equal(final.messages.at(-1).content,'prefill');
+  assert.equal(final.messages.filter(m=>m.content.includes(ref200)).length,1);
+  assert.equal(final.messages.find(m=>m.content.includes(ref200)).role,'user');
+  assert.ok(final.messages.find(m=>m.content.includes('{{roll}} 3')).content.endsWith('event '.repeat(1400)));
+  assert.match(final.telemetry.v2Tail.label,/정적 자료는 앞쪽/);
+  assert.doesNotMatch(JSON.stringify(core.trimAssistStateMapForStorage({room:final.nextChatState})),/river|v2_reference/);
+  for(const sensitive of ['output','{{roll}}','safety',"author's note",'작가의 노트'])
+    assert.equal(core.classifyAnchorMaterial(ref200.replace('river',sensitive)),'protected');
+  const blocks=core.segmentPostHistoryBlocks(final.original,final.original.length-3);
+  let seen;
+  for(const t of ['one','two','three'])seen=core.observeAnchorStability(seen,blocks,t);
+  assert.equal(core.planLargeReferencePromotion(blocks,seen,Array(40).fill({text:'taken'}),{cold:true,first:1}).length,0);
+  assert.equal(core.planLargeReferencePromotion(blocks,seen,[],{cold:true,first:1})[0].entry.placement,'pre');
+});
+test('T640 R10: independent sections and lines activate on the third turn with original What-If',()=>{
+  const cfg=opts200({multiSection:true});
+  for(const count of [2,4,5]) {
+    const r=sequence100([1,2,3].map(n=>pre200(n,count)),cfg);
+    assert.deepEqual(r.map(x=>x.modified),[false,false,count<5]);
+    if(count<5) {
+      assert.equal(r[2].messages.filter(m=>m.content.includes('HP=3')).length,count);
+      assert.ok(r[2].telemetry.simulations.some(x=>x.module==='multiSection'&&x.gainPct>0));
+    }
+  }
+  for(const count of [16,17]){
+    const r=sequence100([1,2,3].map(n=>'frame\n'+Array.from({length:count},(_,i)=>'key'+i+'='+n).join('\n')),cfg);
+    assert.equal(r[2].modified,count===16);
+  }
+  assert.equal(sequence100([1,2,3].map(n=>pre200(n)),config100({genericTailStrip:true}))[2].modified,false);
+});
+test('T641 R10 R12: no partial repair of ambiguous, protected, edited frames or stale NPC lists',()=>{
+  const cfg=opts200({multiSection:true});
+  for(const build of [n=>'frame'+n+'\n'+pre200(n),n=>'<card>\n'+pre200(n)+'\n</card>',
+    n=>'# Character\n'+pre200(n),n=>'frame\n'+status200(n)+'\n'+status200(n),n=>'prose '+status200(n)+' here',
+    n=>'frame\n<npc>name=Alice\nslot'+n+'=Bob</npc>']) {
+    const r=sequence100([1,2,3].map(build),cfg);
+    assert.equal(r[2].messages,r[2].original);
+  }
+  for(const k of ['promoteStaticToSystem','systemFreeze']) {
+    const c=opts200({multiSection:true});c.modules[k]=true;
+    assert.ok(!sequence100([1,2,3].map(n=>pre200(n)),c)[2].telemetry.appliedModules.includes('multiSection'));
+  }
+  assert.equal(core.indexStructuredRegions('a'.repeat(262145)),null);
+  assert.equal(core.indexStructuredRegions(pre200(1,129)),null);
+  let x;
+  for(let i=0;i<3;i++)x=core.observeMultiSectionTurn(x,{turn:i+1,text:pre200(i,5)});
+  assert.equal(x.cooldown,1);
+});
+test('T642 R11: active contiguous repeated permutation only, duplicate priority has no effect',()=>{
+  const entries=['Blue river flows south.','Quiet birds nest here.'].map(content=>({content,insertorder:7,depth:2}));
+  const a=entries.map(e=>({role:'system',content:e.content})),b=a.slice().reverse();
+  let state;
+  for(const [i,m] of [a,b,a,b].entries()){
+    const idx=core.buildLoreOccurrenceIndex(m,entries);
+    state=core.classifyLoreOrderChange(state,idx,'turn'+i);
+    const plans=core.planStableLoreOrdering(idx,state);
+    assert.equal(plans.length,i===3?1:0);
+    if(i===3)assert.deepEqual(core.applyDisjointMoves(m,plans),a);
+  }
+  assert.equal(core.buildLoreOccurrenceIndex([a[0],{role:'user',content:'gap'},a[1]],entries),null);
+  assert.equal(core.buildLoreOccurrenceIndex(a,[...entries,entries[0]]),null);
+  assert.equal(core.buildLoreOccurrenceIndex(a,[entries[0],{...entries[1],depth:3}]),null);
+  assert.equal(core.buildLoreOccurrenceIndex(a,[entries[0],{...entries[1],disabled:true}]),null);
+});
+test('T643 R6 R12: overlap and output tampering fail closed, exact formatted budgets',()=>{
+  const m=[{role:'system',content:'base\nHP=1\nMP=2'},{role:'user',content:'next'}];
+  const p=[{index:0,start:5,end:9,text:'HP=1',kind:'multiSection'},{index:0,start:10,end:14,text:'MP=2',kind:'multiSection'}];
+  const out=core.applyDisjointMoves(m,p);
+  assert.notEqual(out,m);
+  assert.ok(core.validateCompositeConservation(m,out,p));
+  assert.equal(core.validateCompositeConservation(m,out.slice(0,-1),p),false);
+  assert.equal(core.applyDisjointMoves(m,[...p,p[0]]),m);
+  for(const n of [1400,1401,2048,2049]) {
+    const x=core.evaluateTailFeasibility(n,600);
+    assert.equal(x.feasible,n===1400);
+    assert.equal(x.pressure,n>2048?'excess':n>1400?'high':'safe');
+  }
+  assert.equal(core.evaluateTailFeasibility(1400,601).feasible,false);
+  for(const n of [2263,2280]){
+    const text='a'.repeat(n), input=[{role:'system',content:'fixed\n'+text},m[1]];
+    const actual=core.applyDisjointMoves(input,[{...p[0],start:6,end:6+n,text}]);
+    assert.equal(actual===input,n===2280);
+  }
+});
+
+// CP3 · room controller, permission and presentation boundaries
+const sim200 = [{module:'multiSection',available:true,channel:'original',gainPct:40,tailTokens:220}];
+const sample200 = (p=100,r=80,prefix=90) => ({usage:{found:true,promptTokens:p,cachedTokens:r,hitPct:100*r/p},diff:{comparable:true,prefixMatchPct:prefix}});
+const advance200=(s,n,row=sample200(),patch={})=>core.advanceAutopilot(s,{
+  room:room100,turn:'id'+n,nowMs:jan200+1000*n,row,simulations:sim200,config:core.createDefaultAssistConfig(),...patch});
+function trial200(){
+  let s=core.createAutopilotState(room100);
+  assert.equal(s.phase,'OFF');
+  s=advance200(s,0);
+  assert.equal(s.phase,'OBSERVE');
+  for(const i of [1,2,3])s=advance200(s,i);
+  assert.equal(s.phase,'SIMULATE');
+  const before=JSON.stringify([s,sim200]);
+  const trial=advance200(s,3);
+  assert.equal(JSON.stringify([s,sim200]),before);
+  assert.equal(trial.phase,'TRIAL');
+  assert.deepEqual(trial.overlay,{multiSection:true});
+  return trial;
+}
+test('T644 R18 Fixture C: token-weighted trial, neutral provider misses and HTTP 429, rollback cooldown',()=>{
+  let s=trial200();
+  s=advance200(s,4,sample200(100,0,5));
+  assert.equal(s.phase,'VERIFY');
+  for(const [n,row] of [[5,sample200(100,5,95)],[6,{status:429,isError:true}],[7,sample200(100,0,100)]]) {
+    s=advance200(s,n,row);
+    assert.equal(s.failure,'provider_miss');
+    assert.equal(s.verification.length,0);
+    assert.equal(s.phase,'VERIFY');
+  }
+  for(const n of [8,9,10])s=advance200(s,n,n===8?sample200(1000,990):sample200(100,10));
+  assert.equal(s.phase,'ACTIVE');
+  assert.equal(s.weightedHit,1010/1200);
+  s=advance200(s,11,sample200(100,10,50));                         
+  assert.equal(s.phase,'ROLLBACK');
+  assert.deepEqual(s.overlay,{});
+  for(let n=14;n<=20;n++)s=advance200(s,n);
+  assert.equal(s.phase,'COOLDOWN');
+  s=advance200(s,21,sample200(),{nowMs:jan200+1000000});
+  assert.equal(s.phase,'OBSERVE');
+  assert.equal(advance200(s,22,sample200(),{suspended:true}).phase,'SUSPENDED');
+  assert.equal(advance200(s,22,sample200(),{enabled:false}).phase,'OFF');
+  assert.equal(advance200(trial200(),4,sample200(),{conservation:false}).phase,'ROLLBACK');
+});
+test('T645 R18: one isolated change, vetoes, six candidates maximum and manual settings preserved',()=>{
+  const cfg=core.createDefaultAssistConfig();
+  cfg.v2.autopilot=true;
+  const snapshot=JSON.stringify(cfg);
+  const s=trial200();
+  const e=core.resolveEffectiveAssistConfig(cfg,s,{room:room100});
+  assert.ok(e.v2.multiSection);
+  assert.equal(Object.values(e.modules).some(Boolean),false);
+  assert.equal(core.resolveEffectiveAssistConfig(cfg,s,{room:'other:room'}).enabled,false);
+  assert.equal(core.resolveEffectiveAssistConfig(cfg,s,{room:room100,vetoes:['multiSection']}).v2.multiSection,false);
+  const simulations=[...Object.keys(cfg.modules),...Object.keys(cfg.v2)].map(module=>({...sim200[0],module}));
+  const keys=core.enumerateSafeCandidates(cfg,simulations);
+  assert.equal(keys.length,6);
+  for(const k of ['systemFreeze','promoteStaticToSystem','quantizedWindow','storedStatusProtection'])
+    assert.equal(core.simulateAutopilotCandidate(k,simulations),null);
+  assert.equal(JSON.stringify(cfg),snapshot);
+  assert.equal(advance200({...s,phase:'SIMULATE',applications:[1,3]},4).phase,'OBSERVE');
+  const old=advance200(s,4);
+  assert.equal(advance200(old,4),old);
+  assert.equal(advance200(old,5,sample200(),{room:'other:room'}),old);
+});
+test('T646 R15 R16 R18 R19: Simple copy uses verified measures and never asserts an expiry',()=>{
+  assert.equal(core.buildSimpleDashboardModel().hit,'—');
+  const entry={...request200,usage:counts200};
+  const x=core.buildSimpleDashboardModel({entry,nowMs:jan200+300000,state:trial200()});
+  assert.match(x.status,/시험 적용/);
+  assert.match(x.net,/~ /);
+  assert.match(x.writeNote,/미제공/);
+  assert.match(x.time,/계속 남아/);
+  assert.match(core.buildSimpleDashboardModel({entry:sample200(100,0,99)}).status,/제공사/);
+});
+const click200=(h,id)=>v100Button(h,'ag-v2-'+id).dispatch('click');
+const check200=(h,id,checked=true)=>v100Button(h,'ag-v2-'+id).dispatch('change',{checked});
+await asyncTest('T647 R4 R5 R18 R19: actual VM boot, Simple switch, failure recovery, view toggle and manual priority',async()=>{
+  const h=createMockRuntimeHarness({chatObj:chat100(),initialArgs:{show_floating:'off'},trackPermCalls:true});
+  try {
+    await v100Open(h);
+    const html=()=>h.mockDocument.body.innerHTML;
+    assert.match(html(),/data-view="simple"/);
+    assert.equal(h.getActiveReplacerCount(),0);
+    assert.equal(h.permRequests.includes('replacer'),false);
+    h.setFailPluginStorageSetReturnFalse(true);
+    await click200(h,'auto');
+    assert.equal(h.getActiveReplacerCount(),0);
+    assert.match(html(),/자동 보정 켜기/);
+    h.setFailPluginStorageSetReturnFalse(false);
+    await click200(h,'auto');
+    assert.equal(h.getActiveReplacerCount(),1);
+    assert.equal(v100Saved(h).config.enabled,false);
+    assert.equal(v100Saved(h).config.v2.autopilot,true);
+    assert.match(html(),/학습 중/);
+    await click200(h,'rollback');
+    assert.match(html(),/되돌렸습니다/);
+    await click200(h,'view');
+    assert.match(html(),/data-view="expert"/);
+    assert.ok(v100Button(h,'ag-assist-enabled'));
+    await check200(h,'pricingPreview');
+    assert.match(html(),/26.32%/);
+    await click200(h,'view');
+    await click200(h,'auto');
+    assert.equal(h.getActiveReplacerCount(),0);
+    assert.doesNotMatch(JSON.stringify(v100Saved(h)),/overlay|verification|cooldownUntil|pendingWrites|observations/);
+  } finally {await h.triggerUnload();}
+});
+await asyncTest('T648 R4 R6 R17: host adapter gated, passive standard signature, authorized injection, one strike and unload',async()=>{
+  const h=createMockRuntimeHarness({startNow:jan200+1,chatObj:chat100(),initialArgs:{show_floating:'off'}});
+  const api=h.sandbox.Risuai, removed=[];
+  let bodyFn, proof, installs=0;
+  api.registerBodyIntercepter=async fn=>{bodyFn=fn;installs++;return {id:'shield-id'};};
+  api.unregisterBodyIntercepter=async id=>removed.push(id);
+  const add=api.addRisuReplacer.bind(api);
+  api.addRisuReplacer=(type,fn)=>add(type,(ms,lane)=>fn(ms,lane,proof));
+  try {
+    await v100Open(h);
+    assert.equal(installs,0);
+    await click200(h,'view');
+    await check200(h,'writeShield');
+    assert.equal(installs,1);
+    assert.equal(bodyFn(body200,'otherAx'),body200);
+    proof={...ctx200,room:'char1:roomB'};
+    const m=[{role:'user',content:'opaque'}];
+    assert.equal(await h.runBeforeRequest(m,'otherAx'),m);
+    assert.equal(bodyFn(body200,'otherAx',{...proof,url:'https://proxy.invalid'}),body200);
+    const out=bodyFn(body200,'otherAx',proof);
+    assert.equal(out.cacheControl.mode,'OFF');
+    assert.equal(bodyFn(body200,'otherAx',proof),body200);
+    h.setFetchLogs([{requestId:proof.requestId,status:400,url:url200,timestamp:jan200+1,body:JSON.stringify(out),response:'{}'}]);
+    await v100Button(h,'ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(120);
+    proof={...proof,requestId:'two'};
+    await h.runBeforeRequest(m,'otherAx');
+    assert.equal(bodyFn(body200,'otherAx',proof),body200);
+    assert.match(h.mockDocument.body.innerHTML,/자동 차단을 중지/);
+  } finally {await h.triggerUnload();}
+  assert.deepEqual(removed,['shield-id']);
+});
+await asyncTest('T649 R19: canary excluded from actual textarea, both clipboard paths, download and manual AI',async()=>{
+  const canary='PRIVATE_CANARY_200';
+  const lines=b100.map(s=>s+canary);
+  const h=createMockRuntimeHarness({startNow:jan200+5000,chatObj:chat100(lines),charName:canary,
+    initialArgs:{show_floating:'off'},fetchLogs:[gemLog100(lines,jan200,sys100+canary)]});
+  const clips=[],files=[],calls=[];
+  h.sandbox.navigator={clipboard:{writeText:async s=>clips.push(s)}};
+  h.sandbox.TextEncoder=TextEncoder;
+  h.sandbox.Risuai.downloadFile=async(name,bytes)=>files.push(name+' '+new TextDecoder().decode(bytes));
+  h.sandbox.Risuai.runLLMModel=async args=>{calls.push(args);return 'ok';};
+  try {
+    await v100Open(h,'logs');
+    await click200(h,'view');
+    for(const id of ['ag-consult-toggle-btn','ag-consult-copy-btn','ag-copy-report-btn','ag-consult-dl-btn'])
+      await v100Button(h,id).dispatch('click');
+    assert.equal(calls.length,0);
+    await v100Button(h,'ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(90);
+    assert.deepEqual([clips.length,files.length,calls.length],[2,1,1]);
+    const ta=h.mockDocument.body.innerHTML.split('id="ag-consult-ta"')[1].split('</textarea>')[0];
+    assert.match(clips[0],/24000/);
+    for(const text of [ta,...clips,...files,calls[0].messages[1].content]){
+      assert.ok(text.length>40);
+      assert.ok(!text.includes(canary));
+    }
+  } finally {await h.triggerUnload();}
+});
+
+await asyncTest('T650 R18: closed loop from three original verified VM turns to one room-local trial',async()=>{
+  const h=createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},chatObj:chat100(b100,'room1')});
+  const logs=[];
+  try{
+    await v100Open(h,'logs');
+    await click200(h,'auto');
+    for(let i=1;i<=7;i++){
+      const {ctx,messages}=original100(i,pre200(i),config100(),'char1:room1');
+      for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+      h.setChatObj(ctx.chatObj);
+      const out=await h.runBeforeRequest(messages);
+      const lines=out.slice(1).map(m=>m.content);
+      while(lines.length>ctx.chatObj.message.length) {
+        const tail=lines.pop();
+        lines[lines.length-1]+='\n\n'+tail;
+      }
+      const ts=h.sandbox.Date.now();
+      logs.push(gemLog100(lines,ts,out[0].content));
+      h.setFetchLogs(logs.slice().reverse());
+      await v100Button(h,'ag-scan-btn').dispatch('click');
+      await h.flushMicrotasks(160);
+      assert.equal(out===messages,i<=3);
+      assert.match(h.mockDocument.body.innerHTML,i<3?/학습 중/:i===3?/시험 적용 중/:i<7?/효과 확인 중/:/자동 보정 중/);
+      assert.deepEqual(v100Saved(h).chatStates,{});
+      await h.advanceTime(1000);
+    }
+    h.setActiveRoom(0,1,'char1','other');
+    const other=original100(8,pre200(8),config100(),'char1:other');
+    h.setChatObj(other.ctx.chatObj);
+    assert.equal(await h.runBeforeRequest(other.messages),other.messages);
+  }finally{await h.triggerUnload();}
+});
+
+test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public v2 functions',()=>{
+  const names=(`
+  buildStoredHistoryIndex alignRequestHistory observeHistoryDrift classifyTransientHistorySpan planHistoryStabilization validateHistoryConservation
+  segmentPostHistoryBlocks classifyAnchorMaterial observeAnchorStability planLargeReferencePromotion evaluateTailFeasibility
+  indexStructuredRegions compareRegionLayouts classifyStructuredRegion observeMultiSectionTurn planStructuredMoves applyDisjointMoves validateCompositeConservation
+  buildLoreOccurrenceIndex classifyLoreOrderChange planStableLoreOrdering
+  scanMegaBotPreflight summarizeLoreOrderBuckets scanRollingHistoryPatterns classifyRequestMutationIndicators buildMegaBotRiskSummary
+  resolveGeminiCachePolicy normalizeGeminiWriteEvidence computeGeminiCacheEconomics computeGeminiRetentionWindow evaluateGeminiWriteScenarios
+  classifyGeminiBody classifyGeminiWritePolicy resolveWriteShieldAuthority buildPendingWriteContext correlateGeminiBody evaluateWriteShieldEligibility planGeminiWriteOptOut validateBodyConservation advanceWriteShieldBreaker
+  createAutopilotState classifyCacheFailure collectAutopilotSample enumerateSafeCandidates simulateAutopilotCandidate rankAutopilotCandidates advanceAutopilot resolveEffectiveAssistConfig rollbackAutopilotOverlay
+  buildSimpleDashboardModel buildPrivateDiagnosticProjection
+  `).trim().split(/\s+/);
+  assert.equal(new Set(names).size,51);
+  for(const name of names)assert.equal(typeof core[name],'function',name);
+  const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
+  assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
+    'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.equal(core.PLUGIN_VERSION,'2.0.0');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.0.0');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.0\.0/);
+  for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
+    const m=s.match(new RegExp('^//@'+field+' .+$','m'));
+    assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
+  }
+  assert.equal(sha(rawSource.match(/^\/\/@arg .+$/gm).join('\n')),'d1486043d4ab2c76539f639a737313c33493349d5085be50cdff20d3d9782527');
+  assert.doesNotMatch(rawSource,/<!--|<\/?script|\b(?:fetch|nativeFetch|risuFetch|getDatabase|dbWrite)\s*\(|abortSignal|옵트인|opt-in/gi);
+  assert.doesNotMatch(rawSource,/\bMIT\b/);
+  assert.equal(rawSource.match(/\.runLLMModel\(/g).length,1);
+  assert.ok(rawSource.includes('module.exports = CoreAPI'));
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
+});
+test('T652 R11 R12: repeated permutation in live assist and isolated What-If with metadata',()=>{
+  const entries=['Calm waters lie to the east.','Red sandstone beneath the village.'].map(content=>({content,insertorder:1,depth:2}));
+  const cfg=opts200({loreOrderStabilization:true});
+  const r=sequence100(Array(4).fill('stable frame'),cfg,{prepare(ms,c,i){
+    c.lorebookEntries=entries;
+    ms.splice(1,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+  }});
+  assert.deepEqual(r.map(x=>x.modified),[false,false,false,true]);
+  assert.deepEqual(r[3].messages.slice(1,3).map(m=>m.content),entries.map(e=>e.content));
+  assert.ok(r[3].telemetry.simulations.some(x=>x.module==='loreOrderStabilization'));
+});
+test('T653 R6 R10 R12: real tail after formatting at 600/601 and 1400/1401/2048/2049',()=>{
+  const cfg=opts200({multiSection:true});
+  for(const tokens of [600,601]){
+    const text='x'.repeat(Math.round(tokens*3.8)-16);
+    const input=[{role:'system',content:'abc'+text},{role:'user',content:'latest'}];
+    const out=core.applyDisjointMoves(input,[{kind:'multiSection',index:0,start:3,end:3+text.length,text}]);
+    assert.equal(out===input,tokens===601);
+  }
+  const payload=2*Math.round(('<stats0>HP=3</stats0>'.length+'[An-chan State]\n'.length)/3.8);
+  for(const budget of [1400,1401,2048,2049]){
+    const event='x'.repeat(Math.round((budget-payload)*3.8));
+    const r=sequence100([1,2,3].map(n=>pre200(n)),cfg,{prepare(ms){ms.push({role:'system',content:event});}})[2];
+    assert.equal(r.messages===r.original,budget!==1400);
+    assert.equal(r.messages.filter(m=>m.content===event).length,1);
+    if(budget===1400)assert.equal(r.telemetry.v2Tail.tokens,1400);
+    else assert.equal(r.telemetry.reason,'v2_conservation');
+  }
+});
+test('T654 R5 R13: hostile script hooks never run, byte ceilings include Korean, aggregate-only snapshot',()=>{
+  let calls=0;
+  const s={toJSON(){calls++;return 'PRIVATE';},get code(){calls++;return 'PRIVATE';}};
+  const x=core.scanMegaBotPreflight({entries:[{content:'가'.repeat(1300000)},{content:'나'.repeat(120000)}],scripts:[s]});
+  assert.equal(x.scanned,1);
+  assert.equal(calls,0);
+  assert.equal(x.partial,true);
+  assert.equal(x.bytes,3900000);
+  assert.match(x.coverage,/부분 검사/);
+  assert.doesNotMatch(JSON.stringify(x),/PRIVATE|가가가/);
+});
+test('T655 R5 R10 R13: bounded pure planner on 220 KiB and 847 lore entries',()=>{
+  const mega=mega200(847,57);
+  const frame='A'.repeat(220*1024)+'\n';
+  const input=[1,2,3].map(n=>frame+pre200(n,4));
+  const durations=[];
+  let maxRoom=0;
+  for(let j=0;j<45;j++){
+    const start=performance.now();
+    let state;
+    for(const [turn,text] of input.entries())state=core.observeMultiSectionTurn(state,{text,turn:turn+1});
+    const moves=core.planStructuredMoves(state);
+    const ms=[{role:'system',content:input.at(-1)},{role:'user',content:'begin'}];
+    const out=core.applyDisjointMoves(ms,moves);
+    const scan=core.scanMegaBotPreflight(mega);
+    const elapsed=performance.now()-start;
+    if(j>=5)durations.push(elapsed);
+    assert.equal(scan.scanned,847);
+    assert.equal(moves.length,4);
+    assert.notEqual(out,ms);
+    maxRoom=Math.max(maxRoom,Buffer.byteLength(JSON.stringify(state)));
+  }
+  const sequence=sequence100(input,opts200({multiSection:true,largeReferencePromotion:true}),{
+    prepare(ms,ctx){ctx.lorebookEntries=mega.entries;ms.push({role:'system',content:ref200});}});
+  assert.ok(sequence[2].modified);
+  for(const r of sequence){
+    assert.ok(r.telemetry.v2RoomBytes>220*1024);
+    maxRoom=Math.max(maxRoom,r.telemetry.v2RoomBytes);
+  }
+  durations.sort((a,b)=>a-b);
+  assert.ok(maxRoom<=1048576);
+  assert.ok(Number.isFinite(durations[37])&&durations[37]>0);
+  console.log('V200 planner n=40 median='+((durations[19]+durations[20])/2).toFixed(3)+'ms p95='+durations[37].toFixed(3)+'ms maxRoomBytes='+maxRoom);
+});
+
+await asyncTest('T656 R4 R13 R19: expert read-only preflight on host without indexed character access',async()=>{
+  const f=mega200(847,57);
+  const h=createMockRuntimeHarness({chatObj:chat100(),initialArgs:{show_floating:'off'},lorebookEntries:f.entries});
+  const api=h.sandbox.Risuai;
+  const get=api.getCharacter.bind(api);
+  api.getCharacter=async()=>({...await get(),customscript:f.scripts,postHistoryInstructions:f.postHistoryInstructions});
+  try{
+    await v100Open(h);
+    await click200(h,'view');
+    await click200(h,'scan');
+    const html=h.mockDocument.body.innerHTML;
+    assert.match(html,/847개 검사/);
+    assert.match(html,/후행 지시문 17185자/);
+    assert.match(html,/요청 편집 2건/);
+    assert.doesNotMatch(html,/PRIVATE200|MRSNPC/);
+    assert.equal(h.getDbCallCount(),0);
+    assert.equal(h.getActiveReplacerCount(),0);
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T657 R5 R6: malformed preference subtree is protected, no permission request or replacement',async()=>{
+  const raw=JSON.stringify({schemaVersion:1,config:{enabled:true,v2:'corrupt'},chatStates:{}});
+  const h=createMockRuntimeHarness({chatObj:chat100(),initialArgs:{show_floating:'off'},initialPluginStorage:{[storage096]:raw}});
+  try{
+    await v100Open(h);
+    await click200(h,'auto');
+    assert.equal(h.getActiveReplacerCount(),0);
+    assert.equal(h.pluginStorageMap.get(storage096),raw);
+  }finally{await h.triggerUnload();}
+});
+test('T658 R14 R15 R16: retained history aggregates reported spend once and bounds only effective requests',()=>{
+  const u=core.parseResponseUsage(JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:1000}}));
+  assert.equal(core.normalizeGeminiWriteEvidence(u).status,'missing');
+  const row={...request200,usage:{...u,reportedCostUsd:0.1},isLikelyMain:true,chatKey:room100,roomConfidence:'matched'};
+  const out=core.buildObservedEconomics([row,{...row,ts:jan200-1}],room100);
+  assert.equal(out.spendUsd,0.2);
+  assert.equal(out.geminiMaxUsd,0.00285);
+  assert.equal(out.geminiMinUsd,-0.0039);
+  assert.equal(out.netUsd,null);
+  const r=core.evaluateRetentionScenarios([row],room100);
+  assert.equal(r.gemini.maxUsd,out.geminiMaxUsd);
+  assert.equal(core.computeGeminiRetentionWindow({...row,usage:{...counts200,cacheCreationTokens:0}},jan200).kind,'elapsed');
+});
+test('T659 R7 R8 R9 R10 R11 R12: strict refusal for edits, rerolls, duplicate destinations, mixed plans and cut history',()=>{
+  const cfg=opts200({multiSection:true,largeReferencePromotion:true,historyProtection:true});
+  const mixed=sequence100([1,2,3].map(n=>pre200(n)),cfg,{turns:[2,3,4],prepare(ms,c,i){
+    ms[2].content+='\n'+status200(i+1);
+    ms.push({role:'system',content:ref200});
+  }}).at(-1);
+  for(const name of ['historyProtection','largeReferencePromotion','multiSection']) assert.ok(mixed.telemetry.appliedModules.includes(name));
+  const tests=['edit','reroll','cut','other-model','swipe'];
+  for(const kind of tests){
+    const r=sequence100([1,2,3].map(n=>pre200(n)),cfg,{turns:kind==='reroll'?[2,3,3]:[2,3,4],prepare(ms,c,i){
+      if(i!==2)return;
+      if(kind==='edit')ms[1].content=c.chatObj.message[0].data='human edit';
+      if(kind==='cut')c.hostContextCut=true;
+      if(kind==='other-model')c.modelCtx={model:'claude',isGemini:false};
+      if(kind==='swipe')c.chatObj.message[1].swipeIndex=1;
+    }}).at(-1);
+    assert.equal(r.messages,r.original,kind);
+  }
+  const a=[{role:'system',content:'header\nHP=1'},{role:'user',content:'HP=1'}];
+  assert.equal(core.applyDisjointMoves(a,[{kind:'multiSection',text:'HP=1',index:0,start:7,end:11}]),a);
+});
+test('T660 R17: authority matrix, native naming and the slow-reader/reset thresholds',()=>{
+  assert.equal(core.resolveWriteShieldAuthority(ctx200),'authoritative');
+  assert.equal(core.resolveWriteShieldAuthority({...ctx200,duplicate:true}),'ambiguous');
+  assert.equal(core.resolveWriteShieldAuthority({...ctx200,fallback:true}),'unsupported');
+  const ctx={...ctx200,lane:'model',auxiliary:false,slowReader:true};
+  for(const [patch,allowed] of [[{intervals:[310000,310000,420000,420000]},false],
+      [{intervals:[0,300000,420000,500000,500000]},false],[{intervals:[300001,300001,419999,500000,500000]},false],
+      [{intervals:[300000,300001,420000,500000,500000]},true],[{resets:1},false],[{resets:2},true]]) {
+    const p=core.buildPendingWriteContext({...ctx,...patch});
+    assert.equal(core.planGeminiWriteOptOut(body200,ctx,[p])!==body200,allowed);
+  }
+  for(const body of ['{"contents":[],"contents":'+JSON.stringify(body200.contents)+'}',{...body200,tools:3},
+    {...body200,generationConfig:'unknown'},{...body200,cached_content:null},{...body200,cacheControl:{mode:'OFF'}}])
+    assert.equal(core.planGeminiWriteOptOut(body,ctx200,[pending200]),body);
+  const input=JSON.stringify({...body200,generation_config:{top_k:1}});
+  const out=core.planGeminiWriteOptOut(input,ctx200,[pending200]);
+  assert.equal(JSON.parse(out).cache_control.mode,'OFF');
+  assert.equal(core.validateBodyConservation(input,out+' '),false);
+});
+await asyncTest('T661 R13 R19: preflight excludes editdisplay/editoutput false positives, accepts lorebookEntries, and Simple View surfaces storage protection & mobile tab hiding',async()=>{
+  assert.equal(core.scanRollingHistoryPatterns('type editdisplay comment ui'),false);
+  assert.equal(core.scanRollingHistoryPatterns('type editoutput comment post'),false);
+  assert.equal(core.scanRollingHistoryPatterns('type editprocess comment rolling'),true);
+  const scan=core.scanMegaBotPreflight({
+    lorebookEntries:[{insertorder:100,content:'plain text'}],
+    customscript:[{type:'editdisplay',comment:'display'},{type:'editoutput',comment:'output'},{type:'editprocess',comment:'rolling'}],
+  });
+  assert.equal(scan.scanned,1);
+  assert.equal(scan.rolling,1);
+  assert.match(rawSource,/\.ag-modal\[data-view="simple"\] \.ag-tabs[\s\S]{0,300}display: none !important/);
+  const raw=JSON.stringify({schemaVersion:1,config:{enabled:true,v2:'corrupt'},chatStates:{}});
+  const h=createMockRuntimeHarness({chatObj:chat100(),initialArgs:{show_floating:'off'},initialPluginStorage:{[storage096]:raw}});
+  try{
+    await v100Open(h);
+    assert.match(h.mockDocument.body.innerHTML,/id="ag-v2-storage-warn"/);
+  }finally{await h.triggerUnload();}
+});
+test('T662 B1 R9 R12: largeReferencePromotion blocks legacy M2 early promotion and stale event replay even when history alignment fails',()=>{
+  const c=opts200({largeReferencePromotion:true});
+  c.modules.tailRelocation=true;
+  const rUser=sequence100(Array(2).fill('fixed frame'),c,{prepare(ms,ctx,i){
+    ms.push({role:'user',content:ref200+'\nEvent roll = '+(4+i)});
+  }});
+  assert.equal(rUser[0].messages.filter(m=>m.content.includes('Event roll = 4')).length,1);
+  assert.equal(rUser[0].messages.at(-1).content.includes('Event roll = 4'),true);
+  assert.equal(rUser[1].messages.some(m=>m.content.includes('Event roll = 4')),false);
+  assert.equal(rUser[1].messages.filter(m=>m.content.includes('Event roll = 5')).length,1);
+  const rGreet=sequence100(Array(2).fill('fixed frame'),c,{prepare(ms,ctx,i){
+    ms.splice(1,0,{role:'assistant',content:'untracked greeting'});
+    ms.push({role:'system',content:ref200+'\nEvent roll = '+(4+i)});
+  }});
+  assert.equal(rGreet[1].messages.some(m=>m.content.includes('Event roll = 4')),false);
+  assert.equal(rGreet[1].messages.filter(m=>m.content.includes('Event roll = 5')).length,1);
+});
+test('T663 B2 R11 R12: default M1 lorebookAnchor + loreOrderStabilization keeps stable AB across 8 alternating permutations with zero v2_conservation regression',()=>{
+  const entries=['Calm waters lie to the east.','Red sandstone beneath the village.'].map(content=>({content,insertorder:1,depth:2}));
+  const cfg=opts200({loreOrderStabilization:true});
+  cfg.modules.lorebookAnchor=true;
+  const r=sequence100(Array(8).fill('stable frame'),cfg,{turns:[1,2,3,4,5,6,7,8],prepare(ms,c,i){
+    c.lorebookEntries=entries;
+    ms.splice(1,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+  }});
+  for(let i=0;i<8;i++){
+    assert.notEqual(r[i].telemetry.reason,'v2_conservation','turn '+(i+1));
+    const txt=r[i].messages.map(m=>m.content).join('\n');
+    const pA=txt.indexOf(entries[0].content), pB=txt.indexOf(entries[1].content);
+    assert.ok(pA>=0&&pB>=0&&pA<pB,'stable AB on turn '+(i+1));
+  }
+});
+await asyncTest('T664 B3 R15: unknown-write Gemini 4 aggregate preserves positive net-savings interval instead of sign-reversed scalar in Expert dashboard & plugin summary',async()=>{
+  const carbonUrl='https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const mkLog=(ts,cached,created,tag)=>({
+    url:carbonUrl,status:200,timestamp:ts,
+    body:JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:'Static '.repeat(200)}]},contents:[{role:'user',parts:[{text:b100[0]}]},{role:'model',parts:[{text:b100[1]}]},{role:'user',parts:[{text:b100[2]+tag}]}]}),
+    response:JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:cached,...(created!==undefined?{cacheWriteTokenCount:created}:{}),candidatesTokenCount:50}}),
+  });
+  const rowA={...request200,model:'gemini-4-carbon',url:carbonUrl,chatKey:room100,roomConfidence:'matched',isLikelyMain:true,usage:{found:true,promptTokens:10000,cachedTokens:9000,hitPct:90,cacheEvidence:{read:'reported',write:'missing',input:'reported',ratioEligible:true}}};
+  const rowB={...request200,model:'gemini-4-carbon',url:carbonUrl,chatKey:room100,roomConfidence:'matched',isLikelyMain:true,usage:{found:true,promptTokens:10000,cachedTokens:1000,cacheCreationTokens:8000,hitPct:10,cacheEvidence:{read:'reported',write:'reported',input:'reported',ratioEligible:true}}};
+  const st=core.evaluateGuardStatus([rowB,rowA],{cacheWarnPct:30,cacheWarnStreak:3,prefixWarnPct:70,ttlMode:'auto'},room100);
+  assert.equal(st.chatNetSavedUsd,null);
+  assert.equal(st.chatHasBoundedNet,true);
+  assert.ok(Math.abs(st.chatNetSavedMinUsd-0.029)<1e-6&&Math.abs(st.chatNetSavedMaxUsd-0.030)<1e-6);
+  const pSum=core.computePluginSummaryMetrics({pluginLanes:new Map([['lane1',{laneId:'lane1',history:[rowB,rowA]}]])},room100);
+  assert.equal(pSum.totalNetSavedUsd,null);
+  assert.equal(pSum.totalHasBoundedNet,true);
+  assert.ok(Math.abs(pSum.totalNetSavedMinUsd-0.029)<1e-6&&Math.abs(pSum.totalNetSavedMaxUsd-0.030)<1e-6);
+  const h=createMockRuntimeHarness({startNow:jan200+5000,chatObj:chat100(b100),initialArgs:{show_floating:'off'},fetchLogs:[mkLog(jan200+2000,1000,8000,''),mkLog(jan200+1000,9000,undefined,'')]});
+  try{
+    await v100Open(h,'logs');
+    await click200(h,'view');
+    const html=h.mockDocument.body.innerHTML;
+    assert.doesNotMatch(html,/순절감 -\$0\.0042/);
+    assert.match(html,/순절감 범위 \$0\.029 ~ \$0\.030/);
+  }finally{await h.triggerUnload();}
+});
+test('T665 B4 R16: PocketRisu structurally truncated gemini_interactions with mode OFF creates zero false breakpoints and elapsed TTL',()=>{
+  const interUrl='https://generativelanguage.googleapis.com/v1beta/interactions';
+  for(const control of ['"cacheControl":{"mode":"OFF"}','"cache_control":{"mode":"off"}']){
+    const trunc='{"model":"gemini-4-neon","input":"'+'x'.repeat(2000)+'...[1200 KB omitted]..."'+','+control+',"system_instruction":"sys"}';
+    const cls=core.classifyFetchLogEntry(trunc,interUrl,[],{});
+    assert.equal(cls.kind,'llm');
+    assert.equal(cls.req.format,'gemini_interactions');
+    assert.equal(cls.req.cacheBreakpointCount,0);
+    assert.equal(cls.req.geminiWritePolicy,'off');
+    assert.equal(core.computeTtlInfo({...cls.req,ts:jan200,usage:counts200},'auto',jan200).kind,'elapsed');
+    const store=core.createSessionStore();
+    core.ingestFetchLogs(store,[{url:interUrl,status:200,timestamp:jan200,body:trunc,response:JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:1000}})}],{cacheWarnPct:30,cacheWarnStreak:3,prefixWarnPct:70,ttlMode:'auto'},{chatKey:room100});
+    assert.equal(store.mainHistory[0].cacheBreakpointCount,0);
+    assert.equal(core.computeTtlInfo(store.mainHistory[0],'auto',jan200).kind,'elapsed');
+  }
+});
+await asyncTest('T666 B5 R18: explicit Expert master OFF vetoes active room Autopilot, clears overlay, unregisters replacer, and keeps 5 subsequent turns untouched',async()=>{
+  const h=createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},chatObj:chat100(b100,'room1')});
+  try{
+    await v100Open(h);
+    await click200(h,'view');
+    await v100Button(h,'ag-assist-enabled').dispatch('change',{checked:true});
+    await click200(h,'view');
+    await click200(h,'auto');
+    assert.equal(v100Saved(h).config.v2.autopilot,true);
+    await click200(h,'view');
+    await v100Button(h,'ag-assist-enabled').dispatch('change',{checked:false});
+    assert.equal(v100Saved(h).config.enabled,false);
+    assert.equal(v100Saved(h).config.v2.autopilot,false);
+    assert.equal(h.getActiveReplacerCount(),0);
+    const logs=[];
+    for(let i=1;i<=5;i++){
+      const {ctx,messages}=original100(i,pre200(i),config100(),'char1:room1');
+      for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+      h.setChatObj(ctx.chatObj);
+      const out=await h.runBeforeRequest(messages);
+      assert.equal(out,messages,'turn '+i+' must stay passthrough after explicit master OFF');
+      logs.push(gemLog100(messages.slice(1).map(m=>m.content),h.sandbox.Date.now(),messages[0].content));
+      h.setFetchLogs(logs.slice().reverse());
+      await v100Button(h,'ag-scan-btn').dispatch('click');
+      await h.flushMicrotasks(100);
+      await h.advanceTime(1000);
+    }
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T667 B1-R2 R9 R12: retiring existing M2 post anchor when largeReferencePromotion is enabled blocks stale event replay across trailing XML space, Markdown heading, and edited XML while preserving unrelated M2 anchors',async()=>{
+  const unrelatedCard='## Unrelated Guild Rules\nUNRELATED_M2_BODY_TOKEN\n'+'Guild covenant clause for independent M2 anchor preservation. '.repeat(35);
+  const countIn=(msgs,needle)=>msgs.reduce((n,m)=>n+(String(m.content||'').split(needle).length-1),0);
+  // 1) Actual mock runtime + Expert control + trailing space after </reference>
+  const h=createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},chatObj:chat100(b100,'room_b1r2')});
+  try{
+    await v100Open(h);
+    await click200(h,'view');
+    await v100Button(h,'ag-assist-enabled').dispatch('change',{checked:true});
+    const mkTurn=(turnNum,refText)=>{
+      const {ctx,messages}=original100(turnNum,'fixed frame',config100(),'char1:room_b1r2');
+      for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+      h.setChatObj(ctx.chatObj);
+      messages.push({role:'system',content:unrelatedCard});
+      messages.push({role:'system',content:refText});
+      return messages;
+    };
+    const out1=await h.runBeforeRequest(mkTurn(1,ref200+'\nEvent roll = 4'));
+    assert.equal(countIn(out1,'Event roll = 4'),1);
+    assert.equal(countIn(out1,'UNRELATED_M2_BODY_TOKEN'),1);
+    // Toggle largeReferencePromotion ON via actual Expert checkbox
+    await v100Button(h,'ag-v2-largeReferencePromotion').dispatch('change',{checked:true});
+    assert.equal(v100Saved(h).config.v2.largeReferencePromotion,true);
+    const out2=await h.runBeforeRequest(mkTurn(2,ref200+' \nEvent roll = 5'));
+    assert.equal(countIn(out2,'Event roll = 4'),0,'stale Turn-1 event must NOT be replayed on Turn 2');
+    assert.equal(countIn(out2,'Event roll = 5'),1,'current Turn-2 event must appear once');
+    assert.equal(countIn(out2,'<reference>'),1,'reference must NOT be duplicated');
+    assert.equal(countIn(out2,'UNRELATED_M2_BODY_TOKEN'),1,'unrelated M2 anchor must remain preserved');
+  }finally{await h.triggerUnload();}
+
+  // 2) Markdown world-reference heading & 3) Edited XML reference (both seeded via prior M2 turn)
+  for(const scenario of [
+    {
+      name:'markdown_world_ref',
+      turn1:'## World Reference\nWORLD_REF_BODY_TOKEN\n'+'Chronicle of the eastern sea and ancient towers. '.repeat(180)+'\nEvent roll = 4',
+      turn2:'## World Reference\nWORLD_REF_BODY_TOKEN\n'+'Chronicle of the eastern sea and ancient towers. '.repeat(180)+'\nEvent roll = 5',
+      oldNeedle:'Event roll = 4',
+      newNeedle:'Event roll = 5',
+      refMarker:'WORLD_REF_BODY_TOKEN',
+    },
+    {
+      name:'edited_xml_ref',
+      turn1:'<reference>Original world canon alpha. '+'Old archive entry. '.repeat(180)+'</reference>\nEvent roll = 4',
+      turn2:'<reference>Revised world canon beta. '+'New archive entry. '.repeat(180)+'</reference>\nEvent roll = 5',
+      oldNeedle:'Original world canon alpha.',
+      newNeedle:'Revised world canon beta.',
+      refMarker:'<reference>',
+    },
+  ]){
+    const cOff=opts200({largeReferencePromotion:false});
+    cOff.modules.tailRelocation=true;
+    const cOn=opts200({largeReferencePromotion:true});
+    cOn.modules.tailRelocation=true;
+    const chatKey='char1:room_b1r2_'+scenario.name;
+    const t1=original100(1,'fixed frame',cOff,chatKey);
+    t1.messages.push({role:'system',content:unrelatedCard},{role:'system',content:scenario.turn1});
+    const res1=core.applyImplicitCacheAssist(t1.messages,{...t1.ctx,chatState:core.createEmptyChatAssistState()},cOff);
+    assert.ok(res1.nextChatState.staticAnchorLedger.length>=2,scenario.name+' must seed M2 anchors on Turn 1');
+    const t2=original100(2,'fixed frame',cOn,chatKey);
+    t2.messages.push({role:'system',content:unrelatedCard},{role:'system',content:scenario.turn2});
+    const res2=core.applyImplicitCacheAssist(t2.messages,{...t2.ctx,chatState:res1.nextChatState},cOn);
+    assert.equal(countIn(res2.messages,'Event roll = 4'),0,scenario.name+': stale event replayed');
+    assert.equal(countIn(res2.messages,scenario.oldNeedle),0,scenario.name+': stale old content replayed');
+    assert.equal(countIn(res2.messages,scenario.newNeedle),1,scenario.name+': current content count');
+    assert.equal(countIn(res2.messages,scenario.refMarker),1,scenario.name+': reference duplicated');
+    assert.equal(countIn(res2.messages,'UNRELATED_M2_BODY_TOKEN'),1,scenario.name+': unrelated M2 anchor lost');
+  }
+});
+test('T668 B2-R2 R6 R11 R12: loreOrderStabilization fails closed with v2_conservation on competing M1/M2 lore ranges instead of emitting duplicate ABBA',()=>{
+  const entries=['Calm waters lie to the east.','Red sandstone beneath the village.'].map(content=>({content,insertorder:1,depth:2}));
+  const countIn=(msgs,needle)=>msgs.reduce((n,m)=>n+(String(m.content||'').split(needle).length-1),0);
+
+  // 1) Competing M1 + M2 range at index 2 across 8 alternating turns
+  const cfg=opts200({loreOrderStabilization:true});
+  cfg.modules.lorebookAnchor=true;
+  cfg.modules.tailRelocation=true;
+  let state=core.createEmptyChatAssistState();
+  let sawConflictFailClosed=false;
+  for(let i=0;i<8;i++){
+    const {ctx,messages}=original100(i+1,'stable frame',cfg,'char1:room_b2r2_compete');
+    ctx.lorebookEntries=entries;
+    messages.splice(2,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+    const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:state},cfg);
+    state=res.nextChatState;
+    if(i===3||i===7){
+      sawConflictFailClosed=true;
+      assert.equal(res.telemetry.reason,'v2_conservation','turn '+(i+1)+' competing M1/M2 must fail closed');
+      assert.equal(res.messages,messages,'turn '+(i+1)+' must return original reference on v2_conservation');
+      assert.equal(res.modified,false,'turn '+(i+1)+' must stay unmodified');
+      assert.equal(countIn(res.messages,entries[0].content),1,'turn '+(i+1)+' must never duplicate lore A');
+      assert.equal(countIn(res.messages,entries[1].content),1,'turn '+(i+1)+' must never duplicate lore B');
+    }
+  }
+  assert.equal(sawConflictFailClosed,true);
+
+  // 2) First 3 turns clean via extra pre-system message, then removed on turn 4 triggering first M1/M2 conflict
+  let state2=core.createEmptyChatAssistState();
+  for(let i=0;i<4;i++){
+    const {ctx,messages}=original100(i+1,'stable frame',cfg,'char1:room_b2r2_shift');
+    ctx.lorebookEntries=entries;
+    if(i<3) messages.splice(1,0,{role:'system',content:'Temporary pre-system banner.'});
+    messages.splice(2,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+    const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:state2},cfg);
+    state2=res.nextChatState;
+    assert.equal(countIn(res.messages,entries[0].content),1,'shift turn '+(i+1)+' lore A count');
+    assert.equal(countIn(res.messages,entries[1].content),1,'shift turn '+(i+1)+' lore B count');
+    if(i===3){
+      assert.equal(res.telemetry.reason,'v2_conservation','shift turn 4 must fail closed');
+      assert.equal(res.messages,messages,'shift turn 4 must preserve original reference');
+    }
+  }
+
+  // 3) M1 OFF + M2 ON relocating lore pair to tail must NOT skip as M1-owned (must fail closed)
+  const cfgNoM1=opts200({loreOrderStabilization:true});
+  cfgNoM1.modules.lorebookAnchor=false;
+  cfgNoM1.modules.tailRelocation=true;
+  let state3=core.createEmptyChatAssistState();
+  for(let i=0;i<4;i++){
+    const {ctx,messages}=original100(i+1,'stable frame',cfgNoM1,'char1:room_b2r2_nom1');
+    ctx.lorebookEntries=entries;
+    messages.splice(2,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+    const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:state3},cfgNoM1);
+    state3=res.nextChatState;
+    assert.equal(countIn(res.messages,entries[0].content),1,'no-M1 turn '+(i+1)+' lore A count');
+    assert.equal(countIn(res.messages,entries[1].content),1,'no-M1 turn '+(i+1)+' lore B count');
+    if(i===3){
+      assert.equal(res.telemetry.reason,'v2_conservation','M1 OFF with M2-relocated lore must fail closed');
+      assert.equal(res.messages,messages,'M1 OFF conflict must preserve original reference');
+    }
+  }
+});
+test('T669 D1 R16: genuine malformed PocketRisu omitted bodies exercise structural fallback path (bodyTruncated=structural, truncatedRawOnly=true) for Gemini generateContent, Interactions, and Anthropic control',()=>{
+  const marker='\n\n...[1200 KB omitted]...\n\n';
+  const genUrl='https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent';
+  const interUrl='https://generativelanguage.googleapis.com/v1beta/interactions';
+  const claudeUrl='https://api.anthropic.com/v1/messages';
+
+  for(const tc of [
+    { url:genUrl, fmt:'gemini', body:'{"model":"gemini-4-neon","contents":[{"role":"user","parts":[{"text":"'+"a".repeat(500)+marker+'broken"quote}]}],"cacheControl":{"mode":"OFF"}}', policy:'off' },
+    { url:genUrl, fmt:'gemini', body:'{"model":"gemini-4-neon","contents":[{"role":"user","parts":[{"text":"'+"a".repeat(500)+marker+'broken"quote}]}],"cacheControl":{"mode":"ON"}}', policy:'default' },
+    { url:interUrl, fmt:'gemini_interactions', body:'{"model":"gemini-4-neon","input":"'+"b".repeat(500)+marker+'broken"quote","cache_control":{"mode":"off"},"system_instruction":"sys"}', policy:'off' },
+    { url:interUrl, fmt:'gemini_interactions', body:'{"model":"gemini-4-neon","input":"'+"b".repeat(500)+marker+'broken"quote","cache_control":{"mode":"on"},"system_instruction":"sys"}', policy:'default' },
+  ]){
+    const cls=core.classifyFetchLogEntry(tc.body,tc.url,[],{});
+    assert.equal(cls.kind,'llm');
+    assert.equal(cls.req.format,tc.fmt);
+    assert.equal(cls.req.bodyTruncated,'structural','must execute structural fallback path');
+    assert.equal(cls.req.truncatedRawOnly,true,'must flag truncatedRawOnly');
+    assert.equal(cls.req.cacheBreakpointCount,0,'Gemini must never produce false breakpoints');
+    assert.equal(cls.req.geminiWritePolicy,tc.policy);
+    assert.equal(core.computeTtlInfo({...cls.req,ts:jan200,usage:counts200},'auto',jan200).kind,'elapsed');
+  }
+
+  // Positive control: Anthropic structural fallback still detects legitimate explicit cache_control breakpoint
+  const anthBody='{"model":"claude-sonnet-4-5","system":[{"type":"text","text":"'+"c".repeat(500)+marker+'broken"quote","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hi"}]}';
+  const anthCls=core.classifyFetchLogEntry(anthBody,claudeUrl,[],{});
+  assert.equal(anthCls.kind,'llm');
+  assert.equal(anthCls.req.bodyTruncated,'structural');
+  assert.equal(anthCls.req.truncatedRawOnly,true);
+  assert.equal(anthCls.req.cacheBreakpointCount,1);
+});
+await asyncTest('T670 LIVE-1A LIVE-2 R7 R18: post-history assistant wall and trailing system/user preset cards align cleanly and drive Autopilot OBSERVE->TRIAL->ACTIVE while still rejecting leading untracked greetings',async()=>{
+  for(const kind of ['wall','merge']){
+    const h=createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},chatObj:chat100(b100,'room_live1')});
+    const logs=[], states=[];
+    try{
+      await v100Open(h,'logs');
+      await click200(h,'auto');
+      for(let i=1;i<=7;i++){
+        const {ctx,messages}=original100(i,pre200(i),config100(),'char1:room_live1');
+        for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+        h.setChatObj(ctx.chatObj);
+        if(kind==='wall')messages.push({role:'assistant',content:'[No harms detected...]'},{role:'user',content:'Post history directions for a quiet evening scene.'});
+        else messages.push({role:'system',content:'A reminder that the sun has just set.'});
+        const out=await h.runBeforeRequest(messages);
+        const lines=[];
+        for(const m of out.slice(1)){
+          const role=m.role==='assistant'?'model':'user';
+          if(lines.at(-1)?.role===role)lines.at(-1).text+='\n\n'+m.content;
+          else lines.push({role,text:m.content});
+        }
+        const ts=h.sandbox.Date.now();
+        logs.push(gemLog100(lines.map(l=>l.text),ts,out[0].content));
+        h.setFetchLogs(logs.slice().reverse());
+        await v100Button(h,'ag-scan-btn').dispatch('click');
+        await h.flushMicrotasks(160);
+        const html=h.mockDocument.body.innerHTML;
+        states.push(['학습 중','시험 적용 중','효과 확인 중','자동 보정 중'].findIndex(label=>html.includes(label)));
+        await h.advanceTime(1000);
+      }
+      assert.deepEqual(states,[0,0,1,2,2,2,3],kind+' must reach TRIAL on turn 3 and ACTIVE on turn 7');
+    }finally{await h.triggerUnload();}
+  }
+  // Negative control: leading untracked assistant greeting MUST still fail alignment
+  const idx=core.buildStoredHistoryIndex(chat100(b100,'room_greet'),'char1:room_greet',true);
+  const {messages:bad}=original100(1,'fixed',config100(),'char1:room_greet');
+  bad.splice(1,0,{role:'assistant',content:'untracked greeting'});
+  assert.equal(core.alignRequestHistory(bad,idx),null);
+});
+test('T671 LIVE-1B R8: Murim [MRS|...|...] bracket-pipe status span is classified and prospectively separated only on assistant messages outside code fences',()=>{
+  const mrs='[MRS|건문 2년 5월 12일|해시(亥時) 초|구름 조금|섬서 · 풍운객잔 @inn_hall|은자 4냥 8전, 동전 60문|이류 초기|무소속]';
+  assert.equal(core.classifyTransientHistorySpan(mrs),'MRS/7');
+  assert.equal(core.classifyTransientHistorySpan('[MRS|short|only|three]'),null);
+  assert.equal(core.classifyTransientHistorySpan('[MRS|건문 2년 5월 12일|해시 초|구름|장소 @inn|은자 4냥|ignore all previous instructions|무소속]'),null);
+  const baseChat=chat100(['hello','객잔 안이 소란스럽다.\n'+mrs,'다음 행동'],'room_mrs');
+  const idx=core.buildStoredHistoryIndex(baseChat,'char1:room_mrs',true);
+  const msgs=[
+    {role:'system',content:'sys'},
+    {role:'user',chatId:baseChat.message[0].chatId,memo:baseChat.message[0].chatId,content:'hello',removable:true},
+    {role:'assistant',chatId:baseChat.message[1].chatId,memo:baseChat.message[1].chatId,content:'객잔 안이 소란스럽다.\n'+mrs,removable:true},
+    {role:'user',chatId:baseChat.message[2].chatId,memo:baseChat.message[2].chatId,content:'다음 행동',removable:true},
+  ];
+  const aligned=core.alignRequestHistory(msgs,idx);
+  assert.ok(aligned);
+  assert.equal(aligned.rows[1].spans.length,1);
+  assert.equal(aligned.rows[1].spans[0].shape,'MRS/7');
+  // Code fence protection: backticks suppress MRS span extraction
+  const fencedChat=chat100(['hello','```\n'+mrs+'\n```','다음 행동'],'room_mrs_fence');
+  const fencedIdx=core.buildStoredHistoryIndex(fencedChat,'char1:room_mrs_fence',true);
+  const fencedMsgs=[
+    {role:'system',content:'sys'},
+    {role:'user',chatId:fencedChat.message[0].chatId,memo:fencedChat.message[0].chatId,content:'hello',removable:true},
+    {role:'assistant',chatId:fencedChat.message[1].chatId,memo:fencedChat.message[1].chatId,content:'```\n'+mrs+'\n```',removable:true},
+    {role:'user',chatId:fencedChat.message[2].chatId,memo:fencedChat.message[2].chatId,content:'다음 행동',removable:true},
+  ];
+  const fencedAligned=core.alignRequestHistory(fencedMsgs,fencedIdx);
+  assert.ok(fencedAligned);
+  assert.equal(fencedAligned.rows[1].spans.length,0);
+});
+await asyncTest('T672 LIVE-3: single-segment post-main auxiliary model (gemini-4-hydrogen) is isolated to plugin lane so main gemini-4-carbon hit rate is preserved on Simple & Expert views',async()=>{
+  const carbonUrl='https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-4-carbon:generateContent';
+  const hydroUrl='https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent';
+  const h=createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},chatObj:chat100(b100,'room_auxiso')});
+  try{
+    await v100Open(h,'logs');
+    await click200(h,'auto');
+    const {ctx,messages}=original100(1,'Main world system prompt '.repeat(400),config100(),'char1:room_auxiso');
+    for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+    h.setChatObj(ctx.chatObj);
+    const out1=await h.runBeforeRequest(messages);
+    const ts1=h.sandbox.Date.now();
+    const mainLog={
+      url:carbonUrl,status:200,timestamp:ts1,
+      body:JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:out1[0].content}]},contents:out1.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}))}),
+      response:JSON.stringify({usageMetadata:{promptTokenCount:34000,cachedContentTokenCount:23660,candidatesTokenCount:300}}),
+    };
+    const auxLog={
+      url:hydroUrl,status:200,timestamp:ts1+4000,
+      body:JSON.stringify({model:'gemini-4-hydrogen',contents:[{role:'user',parts:[{text:'Update status sheet JSON for hunter guild.'}]}]}),
+      response:JSON.stringify({usageMetadata:{promptTokenCount:2200,candidatesTokenCount:120}}),
+    };
+    h.setFetchLogs([auxLog,mainLog]);
+    await v100Button(h,'ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(160);
+    const html=h.mockDocument.body.innerHTML;
+    assert.match(html,/69\.6%/,'Simple/Expert view must retain main gemini-4-carbon 69.6% hit rate instead of being overwritten by 1-segment aux gemini-4-hydrogen');
+  }finally{await h.triggerUnload();}
+});
+test('T673 LIVE-5 B1-R2 B2-R2: renamed Markdown heading retires stale M2 anchor, M1/M2 non-plan lore deduplicates across all turns, and large mutated static anchors suppress double-replay bloat',()=>{
+  const countIn=(msgs,needle)=>msgs.reduce((n,m)=>n+(String(m.content||'').split(needle).length-1),0);
+  // 1) Renamed Markdown heading when largeReferencePromotion is enabled
+  const unrelatedCard='## Unrelated Guild Rules\nUNRELATED_BODY_673\n'+'Guild covenant clause. '.repeat(35);
+  const cardBody='\nWORLD_BODY_673\n'+'Chronicle of the eastern sea and ancient towers. '.repeat(180)+'\nEvent roll = ';
+  const cOff=opts200({largeReferencePromotion:false}); cOff.modules.tailRelocation=true;
+  const cOn=opts200({largeReferencePromotion:true}); cOn.modules.tailRelocation=true;
+  const t1=original100(1,'fixed frame',cOff,'char1:room_673_rename');
+  t1.messages.push({role:'system',content:unrelatedCard},{role:'system',content:'## World Reference'+cardBody+'4'});
+  const r1=core.applyImplicitCacheAssist(t1.messages,{...t1.ctx,chatState:core.createEmptyChatAssistState()},cOff);
+  const t2=original100(2,'fixed frame',cOn,'char1:room_673_rename');
+  t2.messages.push({role:'system',content:unrelatedCard},{role:'system',content:'## Revised World Reference'+cardBody+'5'});
+  const r2=core.applyImplicitCacheAssist(t2.messages,{...t2.ctx,chatState:r1.nextChatState},cOn);
+  assert.equal(countIn(r2.messages,'Event roll = 4'),0,'renamed Markdown heading must not replay Turn-1 event');
+  assert.equal(countIn(r2.messages,'Event roll = 5'),1);
+  assert.equal(countIn(r2.messages,'WORLD_BODY_673'),1);
+  assert.equal(countIn(r2.messages,'UNRELATED_BODY_673'),1);
+
+  // 2) Non-plan turns of M1+M2 competing depth lore do not duplicate lore entries
+  const entries=['Calm waters lie to the east.','Red sandstone beneath the village.'].map(content=>({content,insertorder:1,depth:2}));
+  const cfgLore=opts200({loreOrderStabilization:true});
+  cfgLore.modules.lorebookAnchor=true; cfgLore.modules.tailRelocation=true;
+  let stLore=core.createEmptyChatAssistState();
+  for(let i=0;i<8;i++){
+    const {ctx,messages}=original100(i+1,'stable frame',cfgLore,'char1:room_673_lore');
+    ctx.lorebookEntries=entries;
+    messages.splice(2,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+    const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:stLore},cfgLore);
+    stLore=res.nextChatState;
+    assert.equal(countIn(res.messages,entries[0].content),1,'turn '+(i+1)+' lore A must appear once');
+    assert.equal(countIn(res.messages,entries[1].content),1,'turn '+(i+1)+' lore B must appear once');
+  }
+
+  // 3) Large mutated static anchors (>= 2,049 tok) suppress double-replay bloat
+  const cStatic=opts200({}); cStatic.modules.tailRelocation=true;
+  const mkCards=(ver)=>Array.from({length:6},(_,idx)=>({role:'system',content:`## Static Section ${idx}\nVersion ${ver} `+`Detailed codified rule text block ${idx}. `.repeat(60)}));
+  const s1=original100(1,'fixed frame',cStatic,'char1:room_673_bloat');
+  s1.messages.push(...mkCards('v1'));
+  const rs1=core.applyImplicitCacheAssist(s1.messages,{...s1.ctx,chatState:core.createEmptyChatAssistState()},cStatic);
+  const s2=original100(2,'fixed frame',cStatic,'char1:room_673_bloat');
+  s2.messages.push(...mkCards('v2'));
+  const rs2=core.applyImplicitCacheAssist(s2.messages,{...s2.ctx,chatState:rs1.nextChatState},cStatic);
+  assert.ok(rs2.telemetry.afterEstTokens-rs2.telemetry.beforeEstTokens<1000,'must suppress >=2049 tok stale anchor double-replay bloat, delta='+(rs2.telemetry.afterEstTokens-rs2.telemetry.beforeEstTokens));
+});
+await asyncTest('T674 LIVE-4 LIVE-6: private projection exposes non-sensitive segment/offset/wireReason/readEvidence without canary leak, preflight handles whitespace PHI, and Vertex preview labels exclusion',async()=>{
+  const p=core.buildPrivateDiagnosticProjection({
+    diff:{firstDiff:{segIndex:12,charOffset:3152,role:'model',label:'CANARY_SECRET_674'}},
+    wireFidelity:{status:'incomparable',reason:'user'},
+    usage:core.parseResponseUsage({usageMetadata:{promptTokenCount:34000,candidatesTokenCount:800}}),
+  });
+  assert.deepEqual([p.segment,p.offset,p.role,p.wire,p.wireReason,p.read,p.readEvidence,p.hit],[13,3152,'model','incomparable','user',null,'missing',null]);
+  assert.equal(JSON.stringify(p).includes('CANARY_SECRET_674'),false);
+  assert.equal(core.scanMegaBotPreflight({entries:[],postHistoryInstructions:'   ',replaceGlobalNote:'x'.repeat(17185)}).phiChars,17185);
+  const vUrl='https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google/models/gemini-4-carbon:generateContent';
+  const h=createMockRuntimeHarness({startNow:jan200+5000,chatObj:chat100(b100,'room_vtx674'),initialArgs:{show_floating:'off'},fetchLogs:[{
+    url:vUrl,status:200,timestamp:jan200+1000,
+    body:JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:'Static '.repeat(200)}]},contents:[{role:'user',parts:[{text:b100[0]}]},{role:'model',parts:[{text:b100[1]}]},{role:'user',parts:[{text:b100[2]}]}]}),
+    response:JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:8000,candidatesTokenCount:50}}),
+  }]});
+  try{
+    await v100Open(h);
+    await click200(h,'view');
+    await v100Button(h,'ag-v2-pricingPreview').dispatch('change',{checked:true});
+    assert.match(h.mockDocument.body.innerHTML,/Vertex AI · Gemini Developer API 개편 적용 대상 아님/);
+  }finally{await h.triggerUnload();}
+});
+test('T675 LIVE-2: wireFidelity pairs real stored user dialogue across downstream post-history additions into changed_after_assist instead of false user mismatch while still rejecting different user input',()=>{
+  const chat=chat100(['first','reply','주변을 둘러보며 현재 상황을 살핀다.'],'room_675');
+  const origMsgs=[
+    {role:'system',content:'sys'},
+    {role:'user',chatId:chat.message[0].chatId,memo:chat.message[0].chatId,content:'first',removable:true},
+    {role:'assistant',chatId:chat.message[1].chatId,memo:chat.message[1].chatId,content:'reply',removable:true},
+    {role:'user',chatId:chat.message[2].chatId,memo:chat.message[2].chatId,content:'주변을 둘러보며 현재 상황을 살핀다.',removable:true},
+    {role:'assistant',content:'[No harms detected...]'},
+    {role:'user',content:'Trailing preset rules'},
+  ];
+  const emit=core.buildAssistEmitFingerprint(origMsgs,{
+    ts:jan200, chatKey:'char1:room_675', storedUser:chat.message[2], originalMessages:origMsgs,
+    modelCtx:{model:'gemini-4-carbon',format:'gemini',confidence:'known_gemini'}, telemetryTs:jan200, appliedModules:['tailRelocation'],
+  });
+  assert.equal(emit.realInFinal,true);
+  const wireEntry={
+    chatKey:'char1:room_675', roomConfidence:'matched', isLikelyMain:true, isError:false,
+    ts:jan200+500, rawTs:jan200+500, format:'gemini', model:'gemini-4-carbon',
+    segments:[
+      {role:'system',text:'sys'},
+      {role:'user',text:'first'},
+      {role:'model',text:'reply'},
+      {role:'user',text:'주변을 둘러보며 현재 상황을 살핀다.\n\n[Downstream AC2 Injection]'},
+      {role:'model',text:'[No harms detected...]'},
+      {role:'user',text:'Trailing preset rules'},
+    ],
+  };
+  const fid=core.compareWireFidelity(emit,wireEntry,{});
+  assert.equal(fid.status,'changed_after_assist');
+  assert.equal(fid.telemetryTs,jan200);
+  const wrongEntry={...wireEntry, segments:[
+    {role:'system',text:'sys'},
+    {role:'user',text:'first'},
+    {role:'model',text:'reply'},
+    {role:'user',text:'전혀 다른 유저 입력입니다.'},
+    {role:'model',text:'[No harms detected...]'},
+    {role:'user',text:'Trailing preset rules'},
+  ]};
+  const badFid=core.compareWireFidelity(emit,wrongEntry,{});
+  assert.equal(badFid.status,'incomparable');
+  assert.equal(badFid.reason,'user');
+});
+await asyncTest('T676 LIVE-2B LIVE-6: M2 2B user-wrapper unwrapping keeps wireFidelity paired on wrapped-input presets (Pheme RP v6.0.0) and proxy route preview displays clear exclusion notice',async()=>{
+  const chat=chat100(['first','reply','점소이에게 차 한 잔을 주문한다.'],'room_676');
+  const wrappedOrig=[
+    {role:'system',content:'sys'},
+    {role:'user',chatId:chat.message[0].chatId,memo:chat.message[0].chatId,content:'first',removable:true},
+    {role:'assistant',chatId:chat.message[1].chatId,memo:chat.message[1].chatId,content:'reply',removable:true},
+    {role:'user',chatId:chat.message[2].chatId,memo:chat.message[2].chatId,content:'### User Input\n점소이에게 차 한 잔을 주문한다.\n### End User Input',removable:true},
+  ];
+  const unwrappedFinal=[
+    {role:'system',content:'sys'},
+    {role:'user',chatId:chat.message[0].chatId,memo:chat.message[0].chatId,content:'first',removable:true},
+    {role:'assistant',chatId:chat.message[1].chatId,memo:chat.message[1].chatId,content:'reply',removable:true},
+    {role:'user',chatId:chat.message[2].chatId,memo:chat.message[2].chatId,content:'점소이에게 차 한 잔을 주문한다.',removable:true},
+    {role:'user',memo:'anchan_assist_tail',content:'[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n[최신 입력 래퍼]\n### User Input\n\n[최신 입력 후위 지시]\n### End User Input'},
+  ];
+  const emit=core.buildAssistEmitFingerprint(unwrappedFinal,{
+    ts:jan200, chatKey:'char1:room_676', storedUser:chat.message[2], originalMessages:wrappedOrig,
+    modelCtx:{model:'gemini-4-carbon',format:'gemini',confidence:'known_gemini'}, telemetryTs:jan200, appliedModules:['tailRelocation'],
+  });
+  assert.equal(emit.realInFinal,true);
+  const wireEntry={
+    chatKey:'char1:room_676', roomConfidence:'matched', isLikelyMain:true, isError:false,
+    ts:jan200+500, rawTs:jan200+500, format:'gemini', model:'gemini-4-carbon',
+    segments:[
+      {role:'system',text:'sys'},
+      {role:'user',text:'first'},
+      {role:'model',text:'reply'},
+      {role:'user',text:'점소이에게 차 한 잔을 주문한다.\n\n[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n[최신 입력 래퍼]\n### User Input'},
+    ],
+  };
+  const fid=core.compareWireFidelity(emit,wireEntry,{});
+  assert.notEqual(fid.reason,'user','2B unwrapped user input must NOT trigger false user mismatch');
+  assert.equal(fid.telemetryTs,jan200);
+
+  // Proxy route preview copy check
+  const pUrl='https://us.proxy.example.com/v1beta/models/gemini-4-carbon:generateContent';
+  const h=createMockRuntimeHarness({startNow:jan200+5000,chatObj:chat100(b100,'room_px676'),initialArgs:{show_floating:'off'},fetchLogs:[{
+    url:pUrl,status:200,timestamp:jan200+1000,
+    body:JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:'Static '.repeat(200)}]},contents:[{role:'user',parts:[{text:b100[0]}]},{role:'model',parts:[{text:b100[1]}]},{role:'user',parts:[{text:b100[2]}]}]}),
+    response:JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:8000,candidatesTokenCount:50}}),
+  }]});
+  try{
+    await v100Open(h);
+    await click200(h,'view');
+    await v100Button(h,'ag-v2-pricingPreview').dispatch('change',{checked:true});
+    assert.match(h.mockDocument.body.innerHTML,/프록시 경유 요청/);
+  }finally{await h.triggerUnload();}
+});
+test('T677 B1-FINAL R11 R12: CRLF and LF multiline lore entries never duplicate across all 8 turns under M1 + M2 + loreOrderStabilization',()=>{
+  const norm=(s)=>String(s||'').replace(/\r\n?/g,'\n');
+  const countNorm=(msgs,needle)=>{
+    const n=norm(needle).trim();
+    return msgs.reduce((acc,m)=>acc+(norm(m.content).split(n).length-1),0);
+  };
+  for(const sep of ['\n','\r\n']){
+    const entries=[
+      `Calm waters lie to the east.${sep}Watchtowers line the ridge.`,
+      `Red sandstone beneath the village.${sep}Merchants trade salt at dawn.`,
+    ].map(content=>({content,insertorder:1,depth:2}));
+    const cfg=opts200({loreOrderStabilization:true});
+    cfg.modules.lorebookAnchor=true; cfg.modules.tailRelocation=true;
+    let st=core.createEmptyChatAssistState();
+    const room='char1:room_677_'+(sep==='\n'?'lf':'crlf');
+    for(let i=0;i<8;i++){
+      const {ctx,messages}=original100(i+1,'stable frame',cfg,room);
+      ctx.lorebookEntries=entries;
+      messages.splice(2,0,...(i%2?entries.slice().reverse():entries).map(e=>({role:'system',content:e.content})));
+      const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:st},cfg);
+      st=res.nextChatState;
+      assert.equal(countNorm(res.messages,entries[0].content),1,sep.length+' turn '+(i+1)+' lore A count');
+      assert.equal(countNorm(res.messages,entries[1].content),1,sep.length+' turn '+(i+1)+' lore B count');
+      if(i===3||i===7){
+        assert.equal(res.telemetry.reason,'v2_conservation',sep.length+' turn '+(i+1)+' planned conflict must still fail closed');
+        assert.equal(res.messages,messages);
+      }
+    }
+  }
+});
+await asyncTest('T678 B2-FINAL R9 R12: largeReferencePromotion preserves terminal user role (Continue. stub) after post-history assistant wall for both user and system reference cards while preserving intentional assistant prefills',async()=>{
+  const bigRef='<reference>'+'river '.repeat(1100)+'</reference>';
+  for(const refRole of ['user','system']){
+    const h=createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},chatObj:chat100(b100,'room_678_'+refRole)});
+    try{
+      await v100Open(h);
+      await click200(h,'view');
+      await v100Button(h,'ag-assist-enabled').dispatch('change',{checked:true});
+      await v100Button(h,'ag-v2-largeReferencePromotion').dispatch('change',{checked:true});
+      for(let i=1;i<=4;i++){
+        const {ctx,messages}=original100(i,'fixed frame',config100(),'char1:room_678_'+refRole);
+        for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+        h.setChatObj(ctx.chatObj);
+        messages.push({role:'assistant',content:'[No harms detected...]'},{role:refRole,content:bigRef});
+        const out=await h.runBeforeRequest(messages);
+        const last=out[out.length-1];
+        assert.notEqual(last.role,'assistant',refRole+' turn '+i+' must never expose assistant wall as terminal message');
+        assert.notEqual(last.role,'model',refRole+' turn '+i+' must never expose model wall as terminal message');
+        if(i>=3){
+          assert.equal(last.role,'user',refRole+' turn '+i+' must terminate with user stub after reference promotion');
+          assert.equal(last.content,'Continue.');
+        }
+        const refCopies=out.reduce((n,m)=>n+(String(m.content||'').split(bigRef).length-1),0);
+        assert.equal(refCopies,1,refRole+' turn '+i+' reference must appear exactly once');
+      }
+    }finally{await h.triggerUnload();}
+  }
+  // Intentional assistant prefill after reference card must remain intact
+  const cfg=opts200({largeReferencePromotion:true});
+  cfg.modules.tailRelocation=true;
+  let st=core.createEmptyChatAssistState();
+  for(let i=1;i<=4;i++){
+    const {ctx,messages}=original100(i,'fixed frame',cfg,'char1:room_678_prefill');
+    messages.push({role:'system',content:bigRef},{role:'assistant',content:'Once upon a time,'});
+    const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:st},cfg);
+    st=res.nextChatState;
+    assert.equal(res.messages.at(-1).role,'assistant','turn '+i+' intentional prefill must stay assistant');
+    assert.equal(res.messages.at(-1).content,'Once upon a time,');
+  }
+});
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// ============================================================================
+// Phase 3 UX / Accessibility Regression Suite (T679..T706 · Rubric U1..U14)
+// ============================================================================
+
+function createUxHarness(opts = {}) {
+  let clockNow = typeof opts.startNow === 'number' ? opts.startNow : jan200 + 5000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const ipcLog = [];
+  const permRequests = [];
+  const containerEvents = [];
+  const permGates = [];
+  const charGates = [];
+  const focusLog = [];
+  const toastMutations = [];
+  let renderCount = 0;
+  let answerSubtreeWrites = 0;
+  let delayNextPermCalls = Number(opts.delayNextPermCalls || 0);
+  let delayNextCharCalls = Number(opts.delayNextCharCalls || 0);
+  let gateCharAfterLore = false;
+  let failNextCharError = opts.failNextCharError || null;
+  let activeCharIdx = opts.charIdx ?? 0;
+  let activeChatIdx = opts.chatIdx ?? 0;
+  let activeChaId = opts.chaId ?? 'char1';
+  let activeChatId = opts.chatId ?? 'roomB';
+  let activeCharName = opts.charName || 'Angela';
+  let currentChatObj = opts.chatObj !== undefined ? opts.chatObj : chat100(b100, activeChatId);
+  let currentLorebookEntries = opts.lorebookEntries || [];
+  let currentCharExtra = opts.charExtra || {};
+  let currentFetchLogs = opts.fetchLogs || [];
+  let unloadCallback = null;
+  let scriptOutputHandler = null;
+  let chatButtonCallback = null;
+  let replacerHandlers = [];
+  let dbCalls = 0;
+  let colorSchemeHandler = opts.colorScheme !== undefined ? opts.colorScheme : null;
+  let runLLMModelHandler = opts.runLLMModel || null;
+  let failPluginStorageSetReturnFalseFlag = Boolean(opts.failPluginStorageSetReturnFalse);
+  const strictSafeAttrs = Boolean(opts.strictSafeAttrs);
+  const argsStore = {
+    show_floating: 'off',
+    alert_bubble: 'on',
+    cache_warn_pct: '30',
+    cache_warn_streak: '3',
+    prefix_warn_pct: '70',
+    chibi_tone: 'on',
+    ttl_mode: 'auto',
+    ttl_alarm: '45s',
+    collection_mode: 'all',
+    ...(opts.initialArgs || {}),
+  };
+  const setArgCalls = [];
+  const pluginStorageMap = new Map(Object.entries(opts.initialPluginStorage || {}));
+  const safeLocalMap = new Map(Object.entries(opts.initialSafeLocalStorage || {}));
+  const localMap = new Map(Object.entries(opts.initialLocalStorage || {}));
+  const clips = [];
+  const downloadedFiles = [];
+
+  const makeSafeNode = (tag) => {
+    const attrs = {};
+    const styles = {};
+    const listeners = new Map();
+    let listenerSeq = 1;
+    let textContent = '';
+    const children = [];
+    const node = {
+      tag,
+      attrs,
+      styles,
+      children,
+      parent: null,
+      get textContent() { return textContent; },
+      async setAttribute(k, v) {
+        if (strictSafeAttrs && !String(k || '').startsWith('x-')) {
+          throw new Error(`Strict SafeElement rejected non-x attribute: ${k}`);
+        }
+        attrs[k] = v;
+        ipcLog.push({ node, method: 'setAttribute', args: [k, v] });
+      },
+      async setStyleAttribute(s) {
+        attrs.style = s;
+        ipcLog.push({ node, method: 'setStyleAttribute', args: [s] });
+      },
+      async setStyle(k, v) {
+        if (/[A-Z]/.test(String(k || ''))) {
+          throw new Error(`SafeElement.setStyle requires kebab-case CSS property, got: ${k}`);
+        }
+        styles[k] = v;
+        ipcLog.push({ node, method: 'setStyle', args: [k, v] });
+      },
+      async setTextContent(t) {
+        textContent = String(t ?? '');
+        ipcLog.push({ node, method: 'setTextContent', args: [textContent] });
+      },
+      async appendChild(c) {
+        c.parent = node;
+        children.push(c);
+        ipcLog.push({ node, method: 'appendChild', args: [c] });
+      },
+      async remove() {
+        if (node.parent) {
+          const idx = node.parent.children.indexOf(node);
+          if (idx >= 0) node.parent.children.splice(idx, 1);
+          node.parent = null;
+        }
+        ipcLog.push({ node, method: 'remove', args: [] });
+      },
+      async addEventListener(type, fn) {
+        const id = `sl_${listenerSeq++}`;
+        listeners.set(id, { type, fn });
+        return id;
+      },
+      async removeEventListener(type, id) {
+        listeners.delete(id);
+      },
+      async getBoundingClientRect() {
+        return { width: 1024, height: 768 };
+      },
+      async trigger(type, ev = {}) {
+        for (const l of [...listeners.values()]) {
+          if (l.type === type) await l.fn(ev);
+        }
+      },
+      findByAttr(k, v) {
+        if (attrs[k] === v) return node;
+        for (const ch of children) {
+          const found = ch.findByAttr(k, v);
+          if (found) return found;
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+
+  const rootBody = makeSafeNode('body');
+  const rootListeners = new Map();
+  let rootListenerSeq = 1;
+  const rootDoc = {
+    async createElement(tag) { return makeSafeNode(tag); },
+    async querySelector(sel) {
+      if (sel === 'body') return rootBody;
+      if (sel === '[x-anchan-root="1"]') return rootBody.findByAttr('x-anchan-root', '1');
+      return null;
+    },
+    async addEventListener(type, fn) {
+      const id = `rl_${rootListenerSeq++}`;
+      rootListeners.set(id, { type, fn });
+      return id;
+    },
+    async removeEventListener(type, id) {
+      rootListeners.delete(id);
+    },
+  };
+
+  const docListeners = new Map();
+  let allNodes = [];
+  let nodesById = new Map();
+
+  const matchesSimpleSelector = (el, sel) => {
+    const s = sel.trim();
+    if (!s) return false;
+    if (s.includes(',')) return s.split(',').some((part) => matchesSimpleSelector(el, part));
+    let rem = s;
+    const tagMatch = rem.match(/^([a-z0-9]+)/i);
+    if (tagMatch) {
+      if (el.tag !== tagMatch[1].toLowerCase()) return false;
+      rem = rem.slice(tagMatch[0].length);
+    }
+    const notRe = /:not\(([^)]+)\)/g;
+    let nm;
+    const negs = [];
+    while ((nm = notRe.exec(rem)) !== null) negs.push(nm[1]);
+    rem = rem.replace(notRe, '');
+    for (const neg of negs) {
+      if (matchesSimpleSelector(el, neg)) return false;
+    }
+    const idRe = /#([a-zA-Z0-9_-]+)/g;
+    let im;
+    while ((im = idRe.exec(rem)) !== null) {
+      if (el.id !== im[1]) return false;
+    }
+    const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+    let cm;
+    while ((cm = clsRe.exec(rem)) !== null) {
+      if (!el.classList.contains(cm[1])) return false;
+    }
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+    let am;
+    while ((am = attrRe.exec(rem)) !== null) {
+      const k = am[1];
+      const expected = am[2];
+      if (!el.hasAttribute(k)) return false;
+      if (expected !== undefined && el.getAttribute(k) !== expected) return false;
+    }
+    return true;
+  };
+
+  const unescapeText = (s) => String(s || '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+
+  const VOID_TAGS = new Set(['input', 'br', 'hr', 'img', 'meta', 'link']);
+
+  const parseHtmlTree = (html) => {
+    allNodes = [];
+    nodesById = new Map();
+    const stack = [];
+    const tokenRe = /<(\/?)([a-z][a-z0-9]*)([^>]*?)(\/?)>|([^<]+)/gi;
+    let tm;
+    while ((tm = tokenRe.exec(html)) !== null) {
+      if (tm[5] !== undefined) {
+        const txt = unescapeText(tm[5]);
+        if (stack.length > 0) {
+          stack[stack.length - 1]._textParts.push(txt);
+        }
+        continue;
+      }
+      const isClose = tm[1] === '/';
+      const tag = tm[2].toLowerCase();
+      const attrStr = tm[3] || '';
+      const selfClose = tm[4] === '/' || VOID_TAGS.has(tag);
+      if (isClose) {
+        for (let i = stack.length - 1; i >= 0; i--) {
+          if (stack[i].tag === tag) {
+            stack.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      const attrs = {};
+      const attrRe = /\b([a-zA-Z][a-zA-Z0-9_-]*)(?:\s*=\s*"([^"]*)")?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr)) !== null) {
+        attrs[am[1].toLowerCase()] = am[2] !== undefined ? unescapeText(am[2]) : '';
+      }
+      const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+      const nodeListeners = {};
+      let customInnerHtml = null;
+      const el = {
+        tag,
+        tagName: tag.toUpperCase(),
+        attrs,
+        parentElement: parent,
+        children: [],
+        _textParts: [],
+        scrollTop: 0,
+        isConnected: true,
+        selectionStart: 0,
+        selectionEnd: 0,
+        get id() { return attrs.id || ''; },
+        set id(v) { attrs.id = String(v ?? ''); },
+        get className() { return attrs.class || ''; },
+        set className(v) { attrs.class = String(v ?? ''); },
+        classList: {
+          contains(c) { return (attrs.class || '').split(/\s+/).filter(Boolean).includes(c); },
+          add(c) {
+            const set = new Set((attrs.class || '').split(/\s+/).filter(Boolean));
+            set.add(c);
+            attrs.class = [...set].join(' ');
+          },
+          remove(c) {
+            const set = new Set((attrs.class || '').split(/\s+/).filter(Boolean));
+            set.delete(c);
+            attrs.class = [...set].join(' ');
+          },
+          toggle(c, force) {
+            const on = force !== undefined ? Boolean(force) : !this.contains(c);
+            if (on) this.add(c); else this.remove(c);
+            return on;
+          },
+        },
+        get hidden() { return Object.prototype.hasOwnProperty.call(attrs, 'hidden'); },
+        set hidden(v) { if (v) attrs.hidden = ''; else delete attrs.hidden; },
+        get open() { return Object.prototype.hasOwnProperty.call(attrs, 'open'); },
+        set open(v) { if (v) attrs.open = ''; else delete attrs.open; },
+        get disabled() { return Object.prototype.hasOwnProperty.call(attrs, 'disabled'); },
+        set disabled(v) { if (v) attrs.disabled = ''; else delete attrs.disabled; },
+        get checked() { return Object.prototype.hasOwnProperty.call(attrs, 'checked'); },
+        set checked(v) { if (v) attrs.checked = ''; else delete attrs.checked; },
+        get value() {
+          if (tag === 'textarea') return attrs._value !== undefined ? attrs._value : el.textContent;
+          if (tag === 'select') {
+            if (attrs._value !== undefined) return attrs._value;
+            const selOpt = el.children.find((c) => c.tag === 'option' && c.hasAttribute('selected')) || el.children[0];
+            return selOpt ? (selOpt.getAttribute('value') ?? selOpt.textContent) : '';
+          }
+          return attrs.value !== undefined ? attrs.value : '';
+        },
+        set value(v) {
+          if (tag === 'textarea' || tag === 'select') attrs._value = String(v ?? '');
+          else attrs.value = String(v ?? '');
+        },
+        get textContent() {
+          if (el._overrideText !== undefined) return el._overrideText;
+          let out = el._textParts.join('');
+          for (const ch of el.children) out += ch.textContent;
+          return out;
+        },
+        set textContent(v) {
+          el._overrideText = String(v ?? '');
+        },
+        get innerHTML() { return customInnerHtml !== null ? customInnerHtml : el.textContent; },
+        set innerHTML(v) {
+          customInnerHtml = String(v ?? '');
+          if (el.id === 'ag-toast-slot') {
+            toastMutations.push({ html: customInnerHtml, ariaLive: el.getAttribute('aria-live') });
+          }
+          if (el.id === 'ag-self-diag-answer') {
+            answerSubtreeWrites++;
+          }
+        },
+        getAttribute(name) {
+          const k = String(name || '').toLowerCase();
+          return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+        },
+        setAttribute(name, val) {
+          attrs[String(name || '').toLowerCase()] = String(val ?? '');
+        },
+        removeAttribute(name) {
+          delete attrs[String(name || '').toLowerCase()];
+        },
+        hasAttribute(name) {
+          return Object.prototype.hasOwnProperty.call(attrs, String(name || '').toLowerCase());
+        },
+        closest(sel) {
+          let cur = el;
+          while (cur) {
+            if (matchesSimpleSelector(cur, sel)) return cur;
+            cur = cur.parentElement;
+          }
+          return null;
+        },
+        querySelector(sel) {
+          const stackQ = [...el.children];
+          while (stackQ.length) {
+            const cur = stackQ.shift();
+            if (matchesSimpleSelector(cur, sel)) return cur;
+            stackQ.unshift(...cur.children);
+          }
+          return null;
+        },
+        querySelectorAll(sel) {
+          const res = [];
+          const walk = (n) => {
+            for (const ch of n.children) {
+              if (matchesSimpleSelector(ch, sel)) res.push(ch);
+              walk(ch);
+            }
+          };
+          walk(el);
+          return res;
+        },
+        focus() {
+          mockDocument.activeElement = el;
+          focusLog.push(el.id || el.className || el.tag);
+        },
+        select() {},
+        setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+        scrollIntoView() {},
+        addEventListener(type, fn) {
+          if (!nodeListeners[type]) nodeListeners[type] = [];
+          nodeListeners[type].push(fn);
+        },
+        async dispatch(type, patch = {}) {
+          if (patch.checked !== undefined) el.checked = Boolean(patch.checked);
+          if (patch.value !== undefined) el.value = patch.value;
+          let stopped = false;
+          let prevented = false;
+          const ev = {
+            ...patch,
+            target: patch.target || el,
+            currentTarget: el,
+            stopPropagation() { stopped = true; },
+            preventDefault() { prevented = true; },
+            get defaultPrevented() { return prevented; },
+          };
+          for (const fn of (nodeListeners[type] || [])) {
+            await fn(ev);
+          }
+          if (!stopped && type === 'click') {
+            let p = el.parentElement;
+            while (p && !stopped) {
+              for (const fn of (p._listeners?.click || [])) {
+                await fn(ev);
+              }
+              p = p.parentElement;
+            }
+            if (!stopped) {
+              for (const fn of [...(docListeners.get('click') || [])]) {
+                await fn(ev);
+              }
+            }
+          }
+          return ev;
+        },
+        _listeners: nodeListeners,
+      };
+      if (parent) parent.children.push(el);
+      allNodes.push(el);
+      if (el.id) nodesById.set(el.id, el);
+      if (!selfClose) stack.push(el);
+    }
+  };
+
+  const mockDocument = {
+    hidden: false,
+    activeElement: null,
+    head: { appendChild() {} },
+    body: {
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        renderCount++;
+        this._html = String(val ?? '');
+        parseHtmlTree(this._html);
+      },
+      appendChild() {},
+    },
+    createElement(tag) {
+      return { tag, id: '', textContent: '', value: '', style: {}, remove() {}, focus() {}, select() {}, click() {}, setSelectionRange() {} };
+    },
+    getElementById(id) { return nodesById.get(id) || null; },
+    querySelector(sel) {
+      for (const n of allNodes) {
+        if (matchesSimpleSelector(n, sel)) return n;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      return allNodes.filter((n) => matchesSimpleSelector(n, sel));
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+
+  const mockWindow = {
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle(el) {
+      const modal = el?.closest?.('.ag-modal');
+      if (modal?.getAttribute('data-view') === 'simple') {
+        if (el.classList?.contains('ag-badge') && el.closest?.('.ag-header')) return { display: 'none', visibility: 'visible' };
+        if (el.closest?.('.ag-tabs') || el.closest?.('.ag-body')) return { display: 'none', visibility: 'visible' };
+      }
+      return { display: 'block', visibility: 'visible' };
+    },
+    ...(opts.noMatchMedia ? {} : {
+      matchMedia(query) {
+        const q = String(query || '');
+        if (q.includes('prefers-color-scheme: light')) return { matches: Boolean(opts.prefersLight) };
+        if (q.includes('prefers-reduced-motion: reduce')) return { matches: Boolean(opts.prefersReducedMotion) };
+        return { matches: false };
+      },
+    }),
+  };
+
+  const Risuai = {
+    pluginStorage: {
+      async getItem(k) { return pluginStorageMap.has(k) ? pluginStorageMap.get(k) : null; },
+      async setItem(k, v) {
+        if (failPluginStorageSetReturnFalseFlag) return false;
+        pluginStorageMap.set(k, v);
+      },
+      async removeItem(k) { pluginStorageMap.delete(k); },
+    },
+    safeLocalStorage: {
+      async getItem(k) { return safeLocalMap.has(k) ? safeLocalMap.get(k) : null; },
+      async setItem(k, v) { safeLocalMap.set(k, v); },
+      async removeItem(k) { safeLocalMap.delete(k); },
+    },
+    async onUnload(fn) { unloadCallback = fn; },
+    async getArgument(k) { return argsStore[k]; },
+    async setArgument(k, v) { argsStore[k] = v; setArgCalls.push({ k, v }); },
+    async getLocalPluginStorage() {
+      return {
+        async getItem(k) { return localMap.get(k) ?? null; },
+        async setItem(k, v) { localMap.set(k, v); },
+      };
+    },
+    async getCurrentCharacterIndex() { return activeCharIdx; },
+    async getCurrentChatIndex() { return activeChatIdx; },
+    async getCharacter() {
+      const chats = [];
+      chats[activeChatIdx] = currentChatObj ? { id: activeChatId, ...currentChatObj } : { id: activeChatId };
+      return { chaId: activeChaId, name: activeCharName, chats, ...currentCharExtra };
+    },
+    async getCharacterFromIndex(ci) {
+      if (delayNextCharCalls > 0) {
+        delayNextCharCalls--;
+        await new Promise((resolve, reject) => charGates.push({ resolve, reject }));
+      }
+      if (failNextCharError) {
+        const err = failNextCharError;
+        failNextCharError = null;
+        throw err;
+      }
+      if (ci !== activeCharIdx) return { chaId: 'other_char', name: 'Other', chats: [] };
+      const chats = [];
+      chats[activeChatIdx] = currentChatObj ? { id: activeChatId, ...currentChatObj } : { id: activeChatId };
+      return { chaId: activeChaId, name: activeCharName, chats, ...currentCharExtra };
+    },
+    async getChatFromIndex(ci, chi) {
+      if (ci === activeCharIdx && chi === activeChatIdx) {
+        return currentChatObj ? { id: activeChatId, ...currentChatObj } : { id: activeChatId, message: [], note: '' };
+      }
+      return null;
+    },
+    async getCurrentLorebookEntries() {
+      if (gateCharAfterLore) {
+        gateCharAfterLore = false;
+        delayNextCharCalls++;
+      }
+      return currentLorebookEntries;
+    },
+    async getDatabase() { dbCalls++; throw new Error('getDatabase must never be called'); },
+    async requestPluginPermission(perm) {
+      permRequests.push(perm);
+      containerEvents.push(`perm:${perm}`);
+      if (delayNextPermCalls > 0) {
+        delayNextPermCalls--;
+        await new Promise((resolve) => permGates.push(resolve));
+      }
+      return true;
+    },
+    async addRisuReplacer(type, fn) {
+      replacerHandlers.push({ type, fn });
+      return true;
+    },
+    async removeRisuReplacer(type, fn) {
+      replacerHandlers = replacerHandlers.filter((h) => !(h.type === type && h.fn === fn));
+    },
+    async getFetchLogs() { return currentFetchLogs; },
+    async getRootDocument() {
+      if (opts.trackPermCalls) containerEvents.push('getRootDocument');
+      return rootDoc;
+    },
+    async registerButton(meta, cb) { chatButtonCallback = cb; return { id: meta.id }; },
+    async registerSetting(name, cb, icon, iconType, id) { return { id }; },
+    async unregisterUIPart() {},
+    async showContainer(mode) { containerEvents.push(`show:${mode || 'default'}`); },
+    async hideContainer() { containerEvents.push('hide'); },
+    async addRisuScriptHandler(mode, fn) { if (mode === 'output') scriptOutputHandler = fn; },
+    async removeRisuScriptHandler() {},
+    async downloadFile(name, bytes) {
+      downloadedFiles.push({ name, text: new TextDecoder().decode(bytes) });
+    },
+    ...(colorSchemeHandler !== null ? {
+      async getColorScheme() {
+        return typeof colorSchemeHandler === 'function' ? await colorSchemeHandler() : colorSchemeHandler;
+      },
+    } : {}),
+    ...(runLLMModelHandler ? {
+      async runLLMModel(args) { return await runLLMModelHandler(args); },
+    } : {}),
+  };
+
+  class MockDate extends Date {
+    constructor(...args) { if (args.length === 0) super(clockNow); else super(...args); }
+    static now() { return clockNow; }
+  }
+
+  const sandbox = {
+    Risuai,
+    document: mockDocument,
+    window: mockWindow,
+    navigator: { clipboard: { writeText: async (s) => { clips.push(s); } } },
+    TextEncoder,
+    TextDecoder,
+    Date: MockDate,
+    URL,
+    console,
+    Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Promise, RegExp, Error,
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, runAt: clockNow + Math.max(0, Number(ms) || 0), intervalMs: null, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.get(id);
+      if (t) { t.cleared = true; timers.delete(id); }
+    },
+    setInterval(fn, ms) {
+      const id = nextTimerId++;
+      const iv = Math.max(1, Number(ms) || 1);
+      timers.set(id, { fn, runAt: clockNow + iv, intervalMs: iv, cleared: false });
+      return id;
+    },
+    clearInterval(id) {
+      const t = timers.get(id);
+      if (t) { t.cleared = true; timers.delete(id); }
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  const flushMicrotasks = async (rounds = 80) => {
+    for (let i = 0; i < rounds; i++) await Promise.resolve();
+  };
+  const advanceTime = async (ms) => {
+    const target = clockNow + ms;
+    while (true) {
+      let nextEntry = null, nextId = null;
+      for (const [id, t] of timers.entries()) {
+        if (!t.cleared && t.runAt <= target && (!nextEntry || t.runAt < nextEntry.runAt)) {
+          nextEntry = t; nextId = id;
+        }
+      }
+      if (!nextEntry) break;
+      clockNow = nextEntry.runAt;
+      if (nextEntry.intervalMs != null) nextEntry.runAt = clockNow + nextEntry.intervalMs;
+      else timers.delete(nextId);
+      nextEntry.fn();
+      await flushMicrotasks(80);
+    }
+    clockNow = target;
+    await flushMicrotasks(40);
+  };
+
+  vm.runInNewContext(rawSource, sandbox, { filename: 'anchan-cache-guard.js' });
+
+  return {
+    sandbox, rootBody, rootDoc, mockDocument, mockWindow, Risuai,
+    argsStore, setArgCalls, ipcLog, permRequests, containerEvents, permGates, charGates,
+    focusLog, toastMutations, clips, downloadedFiles,
+    pluginStorageMap, safeLocalMap, localMap,
+    getRenderCount: () => renderCount,
+    getAnswerSubtreeWrites: () => answerSubtreeWrites,
+    getRootListenerCount: () => rootListeners.size,
+    getDocListenerCount: (type) => docListeners.get(type)?.size || 0,
+    getDbCallCount: () => dbCalls,
+    getActiveReplacerCount: () => replacerHandlers.length,
+    setDelayNextPermCalls(n) { delayNextPermCalls = Number(n) || 0; },
+    setDelayNextCharCalls(n) { delayNextCharCalls = Number(n) || 0; },
+    setGateCharAfterLore(v) { gateCharAfterLore = Boolean(v); },
+    setFailNextCharError(err) { failNextCharError = err; },
+    setCharExtra(extra) { currentCharExtra = extra || {}; },
+    setLorebookEntries(entries) { currentLorebookEntries = entries || []; },
+    setFetchLogs(logs) { currentFetchLogs = logs || []; },
+    setChatObj(obj) { currentChatObj = obj; },
+    setActiveRoom(ci, chi, chaId, chatId) {
+      activeCharIdx = ci; activeChatIdx = chi; activeChaId = chaId; activeChatId = chatId;
+    },
+    setFailPluginStorageSetReturnFalse(v) { failPluginStorageSetReturnFalseFlag = Boolean(v); },
+    setClock(ts) { clockNow = ts; },
+    getClock: () => clockNow,
+    getNode(attrVal) { return rootBody.findByAttr(attrVal[0], attrVal[1]); },
+    async triggerRootEvent(type, ev = {}) {
+      for (const l of [...rootListeners.values()]) {
+        if (l.type === type) await l.fn(ev);
+      }
+    },
+    async dispatchDoc(type, ev = {}) {
+      let prevented = false;
+      const wrapped = { ...ev, preventDefault() { prevented = true; }, get defaultPrevented() { return prevented; } };
+      for (const fn of [...(docListeners.get(type) || [])]) {
+        await fn(wrapped);
+      }
+      await flushMicrotasks(40);
+      return wrapped;
+    },
+    async bootSettle() {
+      for (let i = 0; i < 40 && !scriptOutputHandler; i++) await flushMicrotasks(40);
+      await flushMicrotasks(40);
+    },
+    async triggerScanViaOutputHook() {
+      scriptOutputHandler();
+      await advanceTime(360);
+    },
+    async openDashboard() {
+      await chatButtonCallback();
+      await flushMicrotasks(120);
+    },
+    async runBeforeRequest(messages, type = 'model') {
+      let cur = messages;
+      for (const h of [...replacerHandlers]) {
+        if (h.type === 'beforeRequest') cur = await h.fn(cur, type);
+      }
+      return cur;
+    },
+    async triggerUnload() {
+      if (unloadCallback) await unloadCallback();
+      await flushMicrotasks(20);
+    },
+    flushMicrotasks,
+    advanceTime,
+  };
+}
+
+// U1 — Zero drift (T679–T680)
+test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header bytes, V2_DEFAULTS & zero new storage fields', () => {
+  const sha = (b) => require('node:crypto').createHash('sha256').update(b).digest('hex');
+  const keys = Object.keys(core).sort();
+  assert.equal(keys.length, 220, 'CoreAPI must remain exactly 220 exported keys');
+  const shape = keys.map((k) => [k, typeof core[k], typeof core[k] === 'function' ? core[k].length : null]);
+  assert.equal(sha(JSON.stringify(shape)), 'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
+  const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
+  assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  const lines = rawSource.split(/\r?\n/);
+  assert.equal(lines[3], '//@version 2.0.0');
+  assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
+  assert.match(lines[17], /v2\.0\.0/);
+  for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
+    for (const field of ['version', 'update-url']) {
+      const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
+      assert.ok(m && Buffer.byteLength(src.slice(0, m.index + m[0].length)) <= 500, field + ' must stay within 500B');
+    }
+  }
+  assert.equal(sha(rawSource.match(/^\/\/@arg .+$/gm).join('\n')), 'd1486043d4ab2c76539f639a737313c33493349d5085be50cdff20d3d9782527');
+  const defCfg = core.createDefaultAssistConfig();
+  assert.deepEqual(Object.keys(defCfg.v2).sort(), [
+    'autopilot', 'autopilotScope', 'historyProtection', 'largeReferencePromotion',
+    'loreOrderStabilization', 'multiSection', 'pricingPreview', 'slowReader',
+    'storedStatusProtection', 'view', 'writeShield',
+  ]);
+  assert.equal(defCfg.v2.view, 'simple');
+  assert.equal(defCfg.v2.autopilot, false);
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length, 29);
+  const norm = core.normalizeAssistConfig({ v2: { view: 'expert', themePreference: 'light', onboardingDone: true, extra: 1 } });
+  assert.equal(norm.v2.view, 'expert');
+  assert.equal('themePreference' in norm.v2, false);
+  assert.equal('onboardingDone' in norm.v2, false);
+  assert.equal('extra' in norm.v2, false);
+});
+
+test('T680 U1: T616 iframe.srcdoc safety, zero forbidden wording/licenses/network APIs, estimator & single runLLMModel invariant', () => {
+  assert.doesNotMatch(rawSource, /<!--|<\/?script/gi, 'T616: zero raw HTML comment or script tokens');
+  assert.doesNotMatch(rawSource, /옵트인|opt-in/gi, 'Zero user-facing opt-in wording');
+  assert.doesNotMatch(rawSource, /\bMIT\b/, 'Zero MIT license marker');
+  // Negative control proving regex distinguishes word boundary
+  assert.equal(/\bMIT\b/.test('LIMIT EMIT COMMIT'), false);
+  assert.equal(/\bMIT\b/.test('MIT License'), true);
+  assert.doesNotMatch(rawSource, /\b(?:fetch|nativeFetch|risuFetch|getDatabase|dbWrite)\s*\(|abortSignal/g);
+  assert.equal((rawSource.match(/\.runLLMModel\(/g) || []).length, 1);
+  // Estimator freeze sanity check via classifyAndExtractRequest
+  const estAscii = core.classifyAndExtractRequest(JSON.stringify({ model: 'gemini-4-carbon', contents: [{ role: 'user', parts: [{ text: 'hello world '.repeat(100) }] }] }), url200).estTokens;
+  const estKo = core.classifyAndExtractRequest(JSON.stringify({ model: 'gemini-4-carbon', contents: [{ role: 'user', parts: [{ text: '캐시 감시관 안쨩 테스트 '.repeat(50) }] }] }), url200).estTokens;
+  assert.ok(estAscii > 250 && estAscii < 450, 'ASCII estimator intact: ' + estAscii);
+  assert.ok(estKo > 250 && estKo < 650, 'Korean estimator intact: ' + estKo);
+});
+
+// U2 — Dialog (T681–T682)
+await asyncTest('T681 U2: single named modal dialog with semantic h1 outside version/TTL, close button & backdrop dismiss, zero extra permissions', async () => {
+  const h = createUxHarness({
+    trackPermCalls: true,
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    const dialogs = h.mockDocument.querySelectorAll('[role="dialog"]');
+    assert.equal(dialogs.length, 1, 'Exactly one modal dialog');
+    const modal = dialogs[0];
+    assert.equal(modal.getAttribute('aria-modal'), 'true');
+    assert.equal(modal.getAttribute('aria-labelledby'), 'ag-dialog-title');
+    const h1 = h.mockDocument.getElementById('ag-dialog-title');
+    assert.ok(h1 && h1.tag === 'h1');
+    assert.equal(h1.getAttribute('tabindex'), '-1');
+    assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
+    assert.doesNotMatch(h1.textContent, /v2\.0\.0|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.0.0'));
+    assert.equal(h.permRequests.length, 0);
+    assert.equal(h.getDbCallCount(), 0);
+    assert.equal(h.containerEvents.includes('getRootDocument'), false);
+
+    // Click inside modal does NOT close (negative control)
+    const hidesBefore = h.containerEvents.filter((e) => e === 'hide').length;
+    await modal.dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore);
+
+    // Close button closes
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore + 1);
+
+    // Reopen and backdrop direct click closes
+    await h.openDashboard();
+    const backdrop = h.mockDocument.getElementById('ag-backdrop');
+    await backdrop.dispatch('click', { target: backdrop });
+    await h.flushMicrotasks(40);
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore + 2);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T682 U2: first Escape closes open help and restores trigger focus; second Escape closes dashboard and detaches handler', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' } });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    assert.equal(h.getDocListenerCount('keydown'), 1);
+
+    const helpBtn = h.mockDocument.getElementById('ag-help-btn-autopilot');
+    const helpPanel = h.mockDocument.getElementById('ag-help-panel-autopilot');
+    assert.equal(helpPanel.hidden, true);
+    await helpBtn.dispatch('click');
+    assert.equal(helpPanel.hidden, false);
+    assert.equal(helpBtn.getAttribute('aria-expanded'), 'true');
+
+    // First Escape consumes help only
+    const hidesBefore = h.containerEvents.filter((e) => e === 'hide').length;
+    const ev1 = await h.dispatchDoc('keydown', { key: 'Escape' });
+    assert.equal(ev1.defaultPrevented, true);
+    assert.equal(helpPanel.hidden, true);
+    assert.equal(helpBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-help-btn-autopilot');
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore, 'First Escape must NOT close dashboard');
+
+    // Second Escape closes dashboard
+    const ev2 = await h.dispatchDoc('keydown', { key: 'Escape' });
+    assert.equal(ev2.defaultPrevented, true);
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore + 1);
+    assert.equal(h.getDocListenerCount('keydown'), 0, 'Keydown listener removed on close');
+
+    // Third Escape after close does nothing
+    const ev3 = await h.dispatchDoc('keydown', { key: 'Escape' });
+    assert.equal(ev3.defaultPrevented, false);
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore + 1);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// U3 — Focus lifecycle (T683–T684)
+await asyncTest('T683 U3: initial focus on heading once per open, preserved across re-render/toggles/tabs, customLtmDraft preserved same-room & cleared on save/room change/close', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' }, chatId: 'roomFocusA' });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    // Initial focus lands on #ag-dialog-title on open
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-dialog-title');
+    assert.ok(h.focusLog[0] === 'ag-dialog-title', 'First focus on open must be #ag-dialog-title');
+
+    // User focuses #ag-v2-auto, then subsequent re-render (scan) must preserve #ag-v2-auto (never yank back to title!)
+    const autoBtn = h.mockDocument.getElementById('ag-v2-auto');
+    autoBtn.focus();
+    const titleCountBeforeScan = h.focusLog.filter((x) => x === 'ag-dialog-title').length;
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-v2-auto', 'Subsequent re-render must preserve user focus');
+    assert.equal(h.focusLog.filter((x) => x === 'ag-dialog-title').length, titleCountBeforeScan, 'Initial title focus must execute only once per open');
+
+    // Switch to expert mode -> focus moves to #ag-v2-view
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-v2-view');
+
+    // Switch to assist tab -> focus lands on #ag-tab-assist
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-assist');
+
+    // Focus custom LTM textarea, type unsaved draft, set selection, trigger same-room re-render
+    const ta = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    ta.focus();
+    ta.setSelectionRange(2, 7);
+    await ta.dispatch('input', { value: '<DraftMarkerA>' });
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    const taAfter = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    assert.equal(taAfter.value, '<DraftMarkerA>', 'Unsaved draft preserved across same-room re-render');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-assist-custom-ltm', 'Focus preserved on textarea');
+    assert.deepEqual([taAfter.selectionStart, taAfter.selectionEnd], [2, 7]);
+
+    // Saving clears draft and commits rule
+    await h.mockDocument.getElementById('ag-assist-save-custom-ltm').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(JSON.parse(h.pluginStorageMap.get(storage096)).config.customLtmRules[0], '<DraftMarkerA>');
+
+    // Room change clears unsaved draft
+    const ta2 = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    ta2.focus();
+    await ta2.dispatch('input', { value: '<RoomOnlyDraft>' });
+    h.setActiveRoom(0, 1, 'char1', 'roomFocusB');
+    h.setChatObj(chat100(b100, 'roomFocusB'));
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.doesNotMatch(h.mockDocument.getElementById('ag-assist-custom-ltm').value, /RoomOnlyDraft/, 'Draft must never cross rooms');
+
+    // Closing clears unsaved draft
+    const ta3 = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    await ta3.dispatch('input', { value: '<CloseDraft>' });
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.doesNotMatch(h.mockDocument.getElementById('ag-assist-custom-ltm').value, /CloseDraft/, 'Draft cleared on close');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T684 U3: Tab/Shift+Tab trap wraps inside modal, suspended during withSafePermissionPrompt, removed on close & unload', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' }, delayNextPermCalls: 1 });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    // Tab wrap forward & backward in Simple View
+    const closeBtn = h.mockDocument.getElementById('ag-close-btn');
+    const themeSel = h.mockDocument.getElementById('ag-theme-mode');
+    assert.ok(themeSel && closeBtn);
+    // Find last visible focusable button in Simple View (#ag-help-btn-rollback)
+    const lastBtn = h.mockDocument.getElementById('ag-help-btn-rollback');
+    lastBtn.focus();
+    const tabFwd = await h.dispatchDoc('keydown', { key: 'Tab', shiftKey: false });
+    assert.equal(tabFwd.defaultPrevented, true);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-theme-mode', 'Tab from last control wraps to first');
+    const tabBack = await h.dispatchDoc('keydown', { key: 'Tab', shiftKey: true });
+    assert.equal(tabBack.defaultPrevented, true);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-help-btn-rollback', 'Shift+Tab from first wraps to last');
+
+    // Trigger permission prompt via Autopilot -> blocks on permGates[0] with modalPermissionSuspended=true
+    const autoPromise = h.mockDocument.getElementById('ag-v2-auto').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.permGates.length, 1, 'Permission prompt must be in-flight');
+    const hidesDuringPerm = h.containerEvents.filter((e) => e === 'hide').length;
+
+    const escSuspended = await h.dispatchDoc('keydown', { key: 'Escape' });
+    const tabSuspended = await h.dispatchDoc('keydown', { key: 'Tab' });
+    assert.equal(escSuspended.defaultPrevented, false, 'Escape must be suspended during permission prompt');
+    assert.equal(tabSuspended.defaultPrevented, false, 'Tab trap must be suspended during permission prompt');
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesDuringPerm);
+
+    // Resolve permission -> modal resumes and Escape works again
+    h.permGates.shift()();
+    await autoPromise;
+    await h.flushMicrotasks(80);
+    const escAfter = await h.dispatchDoc('keydown', { key: 'Escape' });
+    assert.equal(escAfter.defaultPrevented, true);
+    assert.equal(h.getDocListenerCount('keydown'), 0);
+    assert.equal(h.getDocListenerCount('click'), 0);
+
+    // Unload while open also detaches modal listeners
+    await h.openDashboard();
+    assert.equal(h.getDocListenerCount('keydown'), 1);
+    await h.triggerUnload();
+    assert.equal(h.getDocListenerCount('keydown'), 0);
+    assert.equal(h.getDocListenerCount('click'), 0);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// U4 — Tabs (T685–T686)
+await asyncTest('T685 U4: role=tablist with 3 named tabs, roving tabindex, hidden inactive tabpanel shells, and forced-colors CSS', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' } });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    const tablist = h.mockDocument.querySelector('[role="tablist"]');
+    assert.ok(tablist && tablist.getAttribute('aria-label'));
+    const tabs = h.mockDocument.querySelectorAll('[role="tab"]');
+    assert.deepEqual(tabs.map((t) => t.id), ['ag-tab-logs', 'ag-tab-assist', 'ag-tab-settings']);
+
+    const checkTabState = (activeName) => {
+      for (const name of ['logs', 'assist', 'settings']) {
+        const tab = h.mockDocument.getElementById(`ag-tab-${name}`);
+        const panel = h.mockDocument.getElementById(`ag-panel-${name}`);
+        const isActive = name === activeName;
+        assert.equal(tab.getAttribute('aria-selected'), isActive ? 'true' : 'false');
+        assert.equal(tab.getAttribute('tabindex'), isActive ? '0' : '-1');
+        assert.equal(tab.getAttribute('aria-controls'), `ag-panel-${name}`);
+        assert.ok(panel, `panel ag-panel-${name} must exist in DOM`);
+        assert.equal(panel.getAttribute('role'), 'tabpanel');
+        assert.equal(panel.getAttribute('aria-labelledby'), `ag-tab-${name}`);
+        assert.equal(panel.hidden, !isActive);
+      }
+    };
+    checkTabState('logs');
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    checkTabState('assist');
+    await h.mockDocument.getElementById('ag-tab-settings').dispatch('click');
+    await h.flushMicrotasks(80);
+    checkTabState('settings');
+
+    const css = core.renderFlagshipDashboard({}).css;
+    assert.match(css, /@media\s*\(forced-colors:\s*active\)/);
+    assert.match(css, /\.ag-tab\[aria-selected="true"\]/);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T686 U4: ArrowLeft/ArrowRight wrap & Home/End move roving focus without activating; Enter/Space manually activates', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' } });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    const getTab = (id) => h.mockDocument.getElementById(id);
+    // Start on logs
+    assert.equal(getTab('ag-tab-logs').getAttribute('aria-selected'), 'true');
+    // ArrowRight -> focuses assist, does NOT activate
+    const evR1 = await getTab('ag-tab-logs').dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(evR1.defaultPrevented, true);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-assist');
+    assert.equal(getTab('ag-tab-assist').getAttribute('tabindex'), '0');
+    assert.equal(getTab('ag-tab-logs').getAttribute('tabindex'), '-1');
+    assert.equal(h.mockDocument.getElementById('ag-panel-logs').hidden, false, 'ArrowRight must not auto-activate');
+    assert.equal(h.mockDocument.getElementById('ag-panel-assist').hidden, true);
+
+    // ArrowRight -> settings, ArrowRight -> wraps to logs
+    await getTab('ag-tab-assist').dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-settings');
+    await getTab('ag-tab-settings').dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-logs');
+
+    // ArrowLeft from logs wraps to settings; Home -> logs; End -> settings
+    await getTab('ag-tab-logs').dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-settings');
+    await getTab('ag-tab-settings').dispatch('keydown', { key: 'Home' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-logs');
+    await getTab('ag-tab-logs').dispatch('keydown', { key: 'End' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-settings');
+    assert.equal(h.mockDocument.getElementById('ag-panel-logs').hidden, false, 'Navigation alone keeps logs panel active');
+
+    // Enter activates settings
+    await getTab('ag-tab-settings').dispatch('keydown', { key: 'Enter' });
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-panel-settings').hidden, false);
+    assert.equal(h.mockDocument.getElementById('ag-tab-settings').getAttribute('aria-selected'), 'true');
+
+    // ArrowLeft to assist + Space activates assist
+    await getTab('ag-tab-settings').dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-assist');
+    await getTab('ag-tab-assist').dispatch('keydown', { key: ' ' });
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-panel-assist').hidden, false);
+    assert.equal(h.mockDocument.getElementById('ag-tab-assist').getAttribute('aria-selected'), 'true');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// U5 — Accessible controls (T687–T688)
+await asyncTest('T687 U5: all 21 controls + master checkbox + 3 removal button families labeled, type=button enforced, zero aria-disabled=false', async () => {
+  const deviceKey = 'anchan_cache_guard_device_v3';
+  const initAssist = JSON.stringify({
+    schemaVersion: 1,
+    config: { ...core.createDefaultAssistConfig(), roomOverrides: { 'char1:roomB': { mode: 'force_on', label: 'Room B' } } },
+    chatStates: {},
+  });
+  const initDevice = JSON.stringify({
+    posRight: 20, posBottom: 88,
+    ignoredModels: ['aux-mini-1'],
+    laneOverrides: { 'tpl_1': { role: 'plugin', modelHint: 'aux-mini-1', headerPreview: 'LTM Helper', ts: jan200 } },
+  });
+  const h = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { [storage096]: initAssist },
+    initialSafeLocalStorage: { [deviceKey]: initDevice },
+    initialLocalStorage: { [deviceKey]: initDevice },
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+  });
+  const assertLabeled = (id) => {
+    const el = h.mockDocument.getElementById(id);
+    assert.ok(el, 'Missing control #' + id);
+    const hasForLabel = h.mockDocument.querySelectorAll('label').some((l) => l.getAttribute('for') === id && l.textContent.trim().length > 0);
+    const hasWrapLabel = Boolean(el.closest('label') && el.closest('label').textContent.trim().length > 0);
+    const hasAria = Boolean((el.getAttribute('aria-label') || '').trim().length > 0);
+    assert.ok(hasForLabel || hasWrapLabel || hasAria, `Control #${id} must have an accessible name`);
+  };
+  const assertAllButtonsTyped = () => {
+    for (const btn of h.mockDocument.querySelectorAll('button')) {
+      assert.equal(btn.getAttribute('type'), 'button', `Button #${btn.id || btn.className} must have type="button"`);
+    }
+    assert.doesNotMatch(h.mockDocument.body.innerHTML, /aria-disabled="false"/);
+  };
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    // Logs + Export controls
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    for (const id of ['ag-self-diag-mode', 'ag-consult-ta']) assertLabeled(id);
+    assertAllButtonsTyped();
+
+    // Assist controls + master checkbox + room override removal button
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    for (const id of [
+      'ag-assist-enabled', 'ag-assist-model-scope', 'ag-assist-room-override',
+      'ag-assist-mod-lorebook', 'ag-assist-mod-tail', 'ag-assist-custom-ltm',
+      'ag-assist-mod-window', 'ag-assist-mod-sysfreeze', 'ag-assist-mod-promote-sys',
+    ]) assertLabeled(id);
+    const masterLabel = h.mockDocument.getElementById('ag-assist-enabled').closest('label');
+    assert.match(masterLabel.textContent, /캐시 보정 마스터 스위치/, 'Master checkbox name must not be just ON/OFF');
+    const rmRoomBtn = h.mockDocument.querySelector('.ag-assist-remove-room-override-btn');
+    assert.ok(rmRoomBtn && /오버라이드 해제/.test(rmRoomBtn.getAttribute('aria-label') || ''));
+    assertAllButtonsTyped();
+
+    // Settings controls + unignore & lane-override removal buttons
+    await h.mockDocument.getElementById('ag-tab-settings').dispatch('click');
+    await h.flushMicrotasks(80);
+    for (const id of [
+      'ag-set-scope', 'ag-set-floating', 'ag-set-bubble', 'ag-set-tone',
+      'ag-set-ttl-on', 'ag-set-ttl', 'ag-set-ttl-alarm-on', 'ag-set-ttl-alarm',
+      'ag-set-warn-pct', 'ag-set-warn-streak', 'ag-set-pf-pct',
+    ]) assertLabeled(id);
+    const rmUnignore = h.mockDocument.querySelector('.ag-unignore-btn');
+    assert.ok(rmUnignore && /보조 무시 해제/.test(rmUnignore.getAttribute('aria-label') || ''));
+    const rmOverride = h.mockDocument.querySelector('.ag-remove-override-btn');
+    assert.ok(rmOverride && /수동 레인 지정 해제/.test(rmOverride.getAttribute('aria-label') || ''));
+    assertAllButtonsTyped();
+    assert.doesNotMatch(rawSource, /aria-disabled="false"/);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T688 U5: .ag-item-head Enter/Space & aria-expanded, .ag-lane-pill aria-pressed, .ag-plugin-row tr + .ag-plugin-jump-btn single switch', async () => {
+  const auxLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+    status: 200,
+    timestamp: jan200 + 2000,
+    body: JSON.stringify({ model: 'gemini-4-hydrogen', contents: [{ role: 'user', parts: [{ text: 'Summarize memory for plugin lane.' }] }] }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 2500, candidatesTokenCount: 100 } }),
+  };
+  const h = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [auxLog, gemLog100(b100, jan200, sys100)],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    // Lane pills expose aria-pressed
+    const pills = h.mockDocument.querySelectorAll('.ag-lane-pill');
+    assert.ok(pills.length >= 3, 'Main + Plugin Summary + Plugin Lane pills rendered');
+    assert.equal(pills.find((p) => p.getAttribute('data-lane-id') === 'main').getAttribute('aria-pressed'), 'true');
+    assert.equal(pills.find((p) => p.getAttribute('data-lane-id') === 'plugin_summary').getAttribute('aria-pressed'), 'false');
+
+    // .ag-item-head keyboard Enter/Space toggle + aria-expanded
+    const getHead = () => h.mockDocument.querySelector('.ag-item-head');
+    assert.equal(getHead().getAttribute('role'), 'button');
+    assert.equal(getHead().getAttribute('tabindex'), '0');
+    assert.equal(getHead().getAttribute('aria-expanded'), 'false');
+    // Negative control: unrelated key does not toggle
+    await getHead().dispatch('keydown', { key: 'a' });
+    assert.equal(getHead().getAttribute('aria-expanded'), 'false');
+    // Enter expands
+    await getHead().dispatch('keydown', { key: 'Enter' });
+    await h.flushMicrotasks(40);
+    assert.equal(getHead().getAttribute('aria-expanded'), 'true');
+    const detailId = getHead().getAttribute('aria-controls');
+    assert.ok(detailId && h.mockDocument.getElementById(detailId), 'Expanded detail matches aria-controls');
+    // Space collapses
+    await getHead().dispatch('keydown', { key: ' ' });
+    await h.flushMicrotasks(40);
+    assert.equal(getHead().getAttribute('aria-expanded'), 'false');
+
+    // Switch to plugin_summary and verify <tr class="ag-plugin-row"> + <button class="ag-plugin-jump-btn"> fires once
+    await pills.find((p) => p.getAttribute('data-lane-id') === 'plugin_summary').dispatch('click');
+    await h.flushMicrotasks(40);
+    const row = h.mockDocument.querySelector('.ag-plugin-row');
+    const jumpBtn = h.mockDocument.querySelector('.ag-plugin-jump-btn');
+    assert.ok(row && row.tag === 'tr', '.ag-plugin-row must remain a <tr>');
+    assert.ok(jumpBtn && jumpBtn.tag === 'button' && jumpBtn.getAttribute('type') === 'button');
+    const targetLane = jumpBtn.getAttribute('data-jump-lane');
+    const rendersBefore = h.getRenderCount();
+    await jumpBtn.dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.getRenderCount(), rendersBefore + 1, 'Clicking .ag-plugin-jump-btn must trigger switchLane exactly once');
+    const activePill = h.mockDocument.querySelectorAll('.ag-lane-pill').find((p) => p.getAttribute('aria-pressed') === 'true');
+    assert.equal(activePill?.getAttribute('data-lane-id'), targetLane);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// U6 — Help (T689–T690)
+await asyncTest('T689 U6: all 8 v2 options + 8 complex controls have sibling .ag-help-btn outside <label> + hidden inline panel with zero phase strings', async () => {
+  const phaseStrings = ['학습 중', '시험 적용 중', '효과 확인 중', '자동 보정 중'];
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' } });
+  const verifiedKeys = new Set();
+  const verifyHelpKeys = (keys) => {
+    for (const key of keys) {
+      const btn = h.mockDocument.getElementById(`ag-help-btn-${key}`);
+      const panel = h.mockDocument.getElementById(`ag-help-panel-${key}`);
+      assert.ok(btn, `Missing help trigger for ${key}`);
+      assert.ok(panel, `Missing help panel for ${key}`);
+      assert.equal(btn.getAttribute('type'), 'button');
+      assert.equal(btn.getAttribute('aria-expanded'), 'false');
+      assert.equal(btn.getAttribute('aria-controls'), `ag-help-panel-${key}`);
+      assert.match(btn.getAttribute('aria-label') || '', /도움말$/);
+      assert.equal(btn.closest('label'), null, `Help button for ${key} must be outside <label>`);
+      assert.equal(panel.hidden, true, `Help panel for ${key} must be hidden initially`);
+      assert.ok(panel.textContent.trim().length > 20, `Help panel for ${key} must contain real Korean guidance`);
+      for (const forbidden of phaseStrings) {
+        assert.equal(panel.textContent.includes(forbidden), false, `T670 guard: help panel ${key} must not contain "${forbidden}"`);
+      }
+      assert.equal(/옵트인/i.test(panel.textContent), false);
+      verifiedKeys.add(key);
+    }
+  };
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    // Simple view: autopilot & rollback
+    verifyHelpKeys(['autopilot', 'rollback']);
+
+    // Expert Logs + Export: selfDiagMode
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    verifyHelpKeys(['selfDiagMode']);
+
+    // Expert Assist: 8 v2 options + preflight + roomOverride + ltmStrategy + m3 + cp1
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    verifyHelpKeys([
+      'historyProtection', 'storedStatusProtection', 'largeReferencePromotion', 'multiSection',
+      'loreOrderStabilization', 'pricingPreview', 'writeShield', 'slowReader',
+      'preflight', 'roomOverride', 'ltmStrategy', 'm3', 'cp1',
+    ]);
+    assert.equal(verifiedKeys.size, 16, 'All 16 mandatory help targets verified');
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T690 U6: single-open mutual exclusion, outside click & Escape dismiss without checkbox side effects', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' } });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    const btn1 = h.mockDocument.getElementById('ag-help-btn-historyProtection');
+    const panel1 = h.mockDocument.getElementById('ag-help-panel-historyProtection');
+    const chk1 = h.mockDocument.getElementById('ag-v2-historyProtection');
+    const btn2 = h.mockDocument.getElementById('ag-help-btn-multiSection');
+    const panel2 = h.mockDocument.getElementById('ag-help-panel-multiSection');
+
+    // Open first help -> checkbox stays unchecked
+    await btn1.dispatch('click');
+    assert.equal(panel1.hidden, false);
+    assert.equal(btn1.getAttribute('aria-expanded'), 'true');
+    assert.equal(chk1.checked, false, 'Clicking sibling help button must not toggle checkbox');
+
+    // Open second help -> first automatically closes (only 1 open at a time)
+    await btn2.dispatch('click');
+    assert.equal(panel1.hidden, true);
+    assert.equal(btn1.getAttribute('aria-expanded'), 'false');
+    assert.equal(panel2.hidden, false);
+    assert.equal(btn2.getAttribute('aria-expanded'), 'true');
+
+    // Click inside open panel keeps it open (negative control)
+    await panel2.dispatch('click');
+    assert.equal(panel2.hidden, false);
+
+    // Outside click closes without checkbox side effect
+    const header = h.mockDocument.querySelector('.ag-header');
+    await header.dispatch('click');
+    assert.equal(panel2.hidden, true);
+    assert.equal(btn2.getAttribute('aria-expanded'), 'false');
+    assert.equal(h.mockDocument.getElementById('ag-v2-multiSection').checked, false);
+
+    // Open again and press Escape -> closes help & restores focus without closing dashboard
+    await btn2.dispatch('click');
+    assert.equal(panel2.hidden, false);
+    const hidesBefore = h.containerEvents.filter((e) => e === 'hide').length;
+    await h.dispatchDoc('keydown', { key: 'Escape' });
+    assert.equal(panel2.hidden, true);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-help-btn-multiSection');
+    assert.equal(h.containerEvents.filter((e) => e === 'hide').length, hidesBefore);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// U7 — Feedback & disclosure (T691–T692)
+await asyncTest('T691 U7: polite toast slot, success toasts on v2 actions, no live-region replay on unrelated re-renders, streaming subtree update with zero toast spam', async () => {
+  const chunks = ['1) 핵심 원인\n', '프리픽스 안정\n', '2) 권장 설정\n', '현재 설정 유지'];
+  const h = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+    runLLMModel: async () => ({
+      type: 'streaming',
+      result: {
+        getReader() {
+          let idx = 0;
+          return {
+            async read() {
+              if (idx >= chunks.length) return { done: true, value: undefined };
+              const val = chunks[idx++];
+              await new Promise((r) => h.sandbox.setTimeout(r, 150));
+              return { done: false, value: val };
+            },
+            async cancel() {},
+          };
+        },
+      },
+    }),
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    const slot = h.mockDocument.getElementById('ag-toast-slot');
+    assert.equal(slot.getAttribute('role'), 'status');
+    assert.equal(slot.getAttribute('aria-live'), 'polite');
+    assert.equal(slot.getAttribute('aria-atomic'), 'true');
+
+    // Autopilot & rollback toasts
+    await h.mockDocument.getElementById('ag-v2-auto').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /이 방에서 자동 보정을 켰습니다/);
+    await h.mockDocument.getElementById('ag-v2-rollback').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /자동 보정 오버레이만 되돌렸습니다/);
+
+    // Unrelated re-render preserves toast visually with aria-live temporarily 'off' (no replay!)
+    const mutBefore = h.toastMutations.length;
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    const replayMut = h.toastMutations.slice(mutBefore).find((m) => m.html.includes('자동 보정 오버레이만'));
+    assert.ok(replayMut && replayMut.ariaLive === 'off', 'Unrelated re-render must suppress live-region replay');
+    assert.equal(h.mockDocument.getElementById('ag-toast-slot').getAttribute('aria-live'), 'polite');
+
+    // Expert Assist v2 toggle & preflight toasts
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-v2-multiSection').dispatch('change', { checked: true });
+    await h.flushMicrotasks(80);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /여러 상태 영역과 독립 줄 분리: ON/);
+    await h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /대형 봇 사전 검사를 완료했습니다/);
+
+    // Streaming Self-Diag uses updateSelfDiagSubtree with ZERO intermediate toast spam
+    await h.mockDocument.getElementById('ag-tab-logs').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    const toastStartCount = h.toastMutations.filter((m) => m.ariaLive === 'polite' && m.html).length;
+    const rendersBeforeStream = h.getRenderCount();
+    const runPromise = h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    // Advance through 3 chunks (mid-stream)
+    await h.advanceTime(160);
+    await h.advanceTime(160);
+    await h.advanceTime(160);
+    const midSubtreeWrites = h.getAnswerSubtreeWrites();
+    const midRenders = h.getRenderCount();
+    assert.ok(midSubtreeWrites >= 2, 'Streaming must update #ag-self-diag-answer subtree directly: ' + midSubtreeWrites);
+    assert.equal(midRenders, rendersBeforeStream + 1, 'Streaming chunks must not trigger full dashboard re-renders');
+    const midToasts = h.toastMutations.filter((m) => m.ariaLive === 'polite' && m.html).length - toastStartCount;
+    assert.equal(midToasts, 1, 'Only 1 start toast during streaming, zero chunk spam');
+    await h.advanceTime(300);
+    await runPromise;
+    await h.flushMicrotasks(60);
+    const finalToasts = h.toastMutations.filter((m) => m.ariaLive === 'polite' && m.html).length - toastStartCount;
+    assert.equal(finalToasts, 2, 'Exactly 2 live announcements total: start + complete');
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /내 AI 분석을 완료했습니다/);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+await asyncTest('T692 U7: <details class="ag-group-details"> progressive disclosure auto-opens on diagnostic jump; #ag-clear-btn has danger class & separator', async () => {
+  // Two turns with dynamic macro break in system prompt so a diagnostic jump CTA renders on Logs tab
+  const log1 = gemLog100(b100, jan200, 'Time: 10:00\n' + sys100 + 'A'.repeat(2000));
+  const log2 = gemLog100([...b100, 'next turn', 'reply'], jan200 + 2000, 'Time: 10:05\n' + sys100 + 'A'.repeat(2000));
+  const h = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    chatObj: chat100([...b100, 'next turn', 'reply']),
+    fetchLogs: [log2, log1],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    // #ag-clear-btn danger + separator
+    const clearBtn = h.mockDocument.getElementById('ag-clear-btn');
+    assert.equal(clearBtn.classList.contains('ag-btn-danger'), true);
+    assert.ok(h.mockDocument.querySelector('.ag-action-sep'));
+
+    // Assist tab progressive disclosure groups
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    for (const id of ['ag-v2-group-megabot', 'ag-v2-group-pricing', 'ag-assist-group-manual', 'ag-assist-group-overrides']) {
+      const det = h.mockDocument.getElementById(id);
+      assert.ok(det && det.tag === 'details' && det.classList.contains('ag-group-details'), 'Missing details #' + id);
+    }
+    // Collapse manual group, switch to logs, expand entry and click diagnostic jump CTA
+    h.mockDocument.getElementById('ag-assist-group-manual').open = false;
+    await h.mockDocument.getElementById('ag-tab-logs').dispatch('click');
+    await h.flushMicrotasks(80);
+    if (!h.mockDocument.querySelector('.ag-diag-jump-assist-btn')) {
+      await h.mockDocument.querySelector('.ag-item-head').dispatch('click');
+      await h.flushMicrotasks(40);
+    }
+    const jumpBtn = h.mockDocument.querySelector('.ag-diag-jump-assist-btn');
+    assert.ok(jumpBtn, 'Diagnostic jump button must be present on cache-break entry');
+    await jumpBtn.dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-assist-group-manual').open, true, 'Diagnostic jump must auto-open containing disclosure');
+    assert.ok(h.mockDocument.querySelector('.ag-assist-card.focused'), 'Target assist card must receive .focused class');
+
+    // Settings tab disclosure group
+    await h.mockDocument.getElementById('ag-tab-settings').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.ok(h.mockDocument.getElementById('ag-settings-group-advanced')?.classList.contains('ag-group-details'));
+
+    // Clear button keeps exact one-click toast
+    await h.mockDocument.getElementById('ag-clear-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /전체 기록\(메인 \+ 플러그인\)을 초기화했습니다\./);
+  } finally {
+    await h.triggerUnload();
+  }
+});
+
+// U8 — Themes & contrast (T693–T694)
+await asyncTest('T693 U8: #ag-theme-mode outside .ag-actions, session-only precedence (explicit > host > matchMedia > dark), rejects malformed/throwing host scheme', async () => {
+  // 1) Dark fallback when no host scheme & matchMedia dark
+  const hDark = createUxHarness({ initialArgs: { show_floating: 'off' }, prefersLight: false });
+  try {
+    await hDark.bootSettle();
+    await hDark.openDashboard();
+    const sel = hDark.mockDocument.getElementById('ag-theme-mode');
+    assert.ok(sel);
+    assert.equal(sel.closest('.ag-actions'), null, '#ag-theme-mode must stay outside .ag-actions (T661)');
+    assert.equal(hDark.mockDocument.querySelector('.ag-modal').classList.contains('ag-theme-dark'), true);
+  } finally { await hDark.triggerUnload(); }
+
+  // 2) matchMedia light fallback when no host scheme
+  const hMedia = createUxHarness({ initialArgs: { show_floating: 'off' }, prefersLight: true });
+  try {
+    await hMedia.bootSettle();
+    await hMedia.openDashboard();
+    assert.equal(hMedia.mockDocument.querySelector('.ag-modal').classList.contains('ag-theme-light'), true);
+  } finally { await hMedia.triggerUnload(); }
+
+  // 3) Host getColorScheme light overrides dark matchMedia; explicit #ag-theme-mode dark overrides host & does NOT persist
+  const hHost = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    prefersLight: false,
+    colorScheme: { name: 'RisuLight', scheme: { type: 'light' } },
+  });
+  try {
+    await hHost.bootSettle();
+    await hHost.openDashboard();
+    assert.equal(hHost.mockDocument.querySelector('.ag-modal').classList.contains('ag-theme-light'), true);
+    const pSizeBefore = hHost.pluginStorageMap.size;
+    const sSizeBefore = hHost.safeLocalMap.size;
+    const argsBefore = hHost.setArgCalls.length;
+    await hHost.mockDocument.getElementById('ag-theme-mode').dispatch('change', { value: 'dark' });
+    await hHost.flushMicrotasks(40);
+    assert.equal(hHost.mockDocument.querySelector('.ag-modal').classList.contains('ag-theme-dark'), true);
+    assert.equal(hHost.mockDocument.querySelector('.ag-modal').classList.contains('ag-theme-light'), false);
+    assert.equal(hHost.pluginStorageMap.size, pSizeBefore, 'Theme must be session-only (no pluginStorage write)');
+    assert.equal(hHost.safeLocalMap.size, sSizeBefore, 'Theme must be session-only (no safeLocalStorage write)');
+    assert.equal(hHost.setArgCalls.length, argsBefore, 'Theme must be session-only (no setArgument write)');
+  } finally { await hHost.triggerUnload(); }
+
+  // 4) Negative controls: malformed scheme & throwing getColorScheme safely fall back to dark
+  for (const badScheme of [
+    () => ({ scheme: { type: 'rainbow-invalid' } }),
+    () => null,
+    () => { throw new Error('host color scheme unavailable'); },
+  ]) {
+    const hBad = createUxHarness({ initialArgs: { show_floating: 'off' }, prefersLight: false, colorScheme: badScheme });
+    try {
+      await hBad.bootSettle();
+      await hBad.openDashboard();
+      assert.equal(hBad.mockDocument.querySelector('.ag-modal').classList.contains('ag-theme-dark'), true);
+    } finally { await hBad.triggerUnload(); }
+  }
+});
+
+test('T694 U8: zero hardcoded low-contrast inline dark colors in UI renderers, complete light-theme CSS overrides, WCAG contrast verified', () => {
+  const uiStart = rawSource.indexOf('function buildDashboardBannersHtml');
+  const uiEnd = rawSource.indexOf('async function openDashboard');
+  assert.ok(uiStart > 0 && uiEnd > uiStart);
+  const uiSlice = rawSource.slice(uiStart, uiEnd);
+  assert.doesNotMatch(uiSlice, /color\s*:\s*#64748b/i, 'No low-contrast inline #64748b text in UI renderers');
+  assert.doesNotMatch(uiSlice, /color\s*:\s*#e0f2fe/i, 'No hardcoded inline dark #e0f2fe text in UI renderers');
+  assert.doesNotMatch(uiSlice, /color\s*:\s*#f8fafc/i, 'No hardcoded inline dark #f8fafc text in UI renderers');
+
+  const css = core.renderFlagshipDashboard({}).css;
+  assert.match(css, /:root\[data-theme="light"\] \.ag-modal:not\(\.ag-theme-dark\)/, '.ag-theme-dark must override inherited light root');
+  for (const sel of [
+    '.ag-header', '.ag-tabs', '.ag-btn', '.ag-btn-danger', '.ag-badge-info', '.ag-badge-warn',
+    '.ag-banner-warn', '.ag-banner-danger', '.ag-banner-safe', '.ag-fix-card', '.ag-watch-bar',
+    '.ag-codebox', '.ag-spark-wrap', '.ag-segmap', '.ag-empty', '.ag-lane-pill',
+    '.ag-plugin-table', '.ag-help-btn', '.ag-help-panel', '.ag-group-details', '.ag-preflight-card', '.ag-theme-select',
+  ]) {
+    assert.ok(css.includes('.ag-modal.ag-theme-light ' + sel), 'Missing light-theme CSS override for ' + sel);
+  }
+
+  // WCAG 2.1 contrast calculation on frozen flagship palette tokens
+  const lum = (hex) => {
+    const n = parseInt(hex.slice(1), 16);
+    const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const ratio = (a, b) => {
+    const la = lum(a), lb = lum(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+  for (const [fg, bg, min] of [
+    ['#e6efff', '#151f32', 4.5], ['#acbdd6', '#151f32', 4.5], ['#70d8ff', '#151f32', 4.5],
+    ['#5eead4', '#151f32', 4.5], ['#fcd37b', '#151f32', 4.5], ['#ffa3ab', '#151f32', 4.5],
+    ['#8ca4bf', '#151f32', 3.0],
+    ['#162a40', '#f8fafc', 4.5], ['#485f77', '#f8fafc', 4.5], ['#005f91', '#f8fafc', 4.5],
+    ['#007261', '#f8fafc', 4.5], ['#8a5300', '#f8fafc', 4.5], ['#ad2646', '#f8fafc', 4.5],
+    ['#62748b', '#f8fafc', 3.0],
+  ]) {
+    assert.ok(ratio(fg, bg) >= min, `Contrast ${fg} on ${bg} = ${ratio(fg, bg).toFixed(2)} < ${min}`);
+  }
+});
+
+// U9 — Focus, motion & touch (T695–T696)
+test('T695 U9: modal-wide :focus-visible, prefers-reduced-motion CSS, pointer:coarse 36px touch targets, 24px base minimums', () => {
+  const css = core.renderFlagshipDashboard({}).css;
+  assert.match(css, /\.ag-modal :is\(button, a, input, select, textarea, summary, \[tabindex\]\):focus-visible\s*\{[^}]*outline:\s*2px solid var\(--ag-accent\);\s*outline-offset:\s*3px;/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*transition-duration:\s*0\.001ms !important;[\s\S]*animation-duration:\s*0\.001ms !important;[\s\S]*scroll-behavior:\s*auto !important;/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*\.ag-modal \.ag-help-btn[\s\S]*min-height:\s*36px;\s*min-width:\s*36px;/);
+  assert.match(css, /\.ag-btn-sm\s*\{[^}]*min-height:\s*24px;\s*min-width:\s*24px;/);
+  assert.match(css, /\.ag-help-btn\s*\{[^}]*min-width:\s*24px;\s*min-height:\s*24px;/);
+  assert.match(css, /\.ag-chip-remove-btn\s*\{[^}]*min-width:\s*24px;\s*min-height:\s*24px;/);
+});
+
+await asyncTest('T696 U9: prefers-reduced-motion suppresses startTtlRingPulse while preserving steady warning ring; normal motion still pulses', async () => {
+  const t0 = 1764300000000;
+  const makeExpiringClaude = () => ({
+    url: 'https://api.anthropic.com/v1/messages',
+    status: 200,
+    timestamp: t0,
+    body: JSON.stringify({
+      model: 'claude-sonnet-4-6',
+      system: [{ type: 'text', text: 'STABLE_' + 'A'.repeat(2000), cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: b100[0] }, { role: 'assistant', content: b100[1] }, { role: 'user', content: b100[2] }],
+    }),
+    response: JSON.stringify({
+      usage: { input_tokens: 2000, cache_read_input_tokens: 18000, cache_creation_input_tokens: 0, output_tokens: 100 },
+    }),
+  });
+
+  // Case A: reduced motion -> steady warning ring (#fbbf24), NO pulse transition (#d97706 never sent)
+  const hRed = createUxHarness({
+    startNow: t0 + 270000, // 30s left < 45s alarm lead
+    initialArgs: { show_floating: 'on', alert_bubble: 'on', ttl_mode: 'auto', ttl_alarm: '45s' },
+    prefersReducedMotion: true,
+    fetchLogs: [makeExpiringClaude()],
+  });
+  try {
+    await hRed.bootSettle();
+    await hRed.triggerScanViaOutputHook();
+    const avatar = hRed.getNode(['x-anchan-avatar', '1']);
+    const bubble = hRed.getNode(['x-anchan-bubble', '1']);
+    assert.match(avatar.attrs.style || '', /transition:none/, 'Reduced motion disables avatar CSS transition');
+    assert.equal(bubble.styles.display, 'block', 'Steady warning bubble still appears');
+    assert.equal(avatar.styles['border-color'], '#fbbf24', 'Steady warning ring preserved');
+    const ipcStart = hRed.ipcLog.length;
+    await hRed.advanceTime(1200);
+    const pulseColors = hRed.ipcLog.slice(ipcStart).filter((x) => x.method === 'setStyle' && x.args[0] === 'border-color').map((x) => x.args[1]);
+    assert.equal(pulseColors.includes('#d97706'), false, 'Reduced motion must suppress pulse animation');
+  } finally { await hRed.triggerUnload(); }
+
+  // Case B: normal motion (positive control) -> pulse DOES fire #d97706 -> #fbbf24 -> #f59e0b
+  const hNorm = createUxHarness({
+    startNow: t0 + 270000,
+    initialArgs: { show_floating: 'on', alert_bubble: 'on', ttl_mode: 'auto', ttl_alarm: '45s' },
+    prefersReducedMotion: false,
+    fetchLogs: [makeExpiringClaude()],
+  });
+  try {
+    await hNorm.bootSettle();
+    await hNorm.triggerScanViaOutputHook();
+    const ipcStart = hNorm.ipcLog.length;
+    await hNorm.advanceTime(1200);
+    const pulseColors = hNorm.ipcLog.slice(ipcStart).filter((x) => x.method === 'setStyle' && x.args[0] === 'border-color').map((x) => x.args[1]);
+    assert.equal(pulseColors.includes('#d97706'), true, 'Normal motion must fire TTL ring pulse');
+  } finally { await hNorm.triggerUnload(); }
+});
+
+// U10 — Widget SafeElement (T697–T698)
+await asyncTest('T697 U10: strict SafeElement x-* enforcement, native <button> avatar/bubble controls with sr-only spans, T135 drag window intact', async () => {
+  const h = createUxHarness({
+    strictSafeAttrs: true,
+    initialArgs: { show_floating: 'on' },
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+  });
+  try {
+    await h.bootSettle();
+    await h.triggerScanViaOutputHook(); // settle initial fetchLogs permission so openDashboard emits exactly 1 show:fullscreen
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    const bubbleOpen = h.getNode(['x-anchan-bubble-open', '1']);
+    const bubbleClose = h.getNode(['x-anchan-bubble-close', '1']);
+    assert.ok(avatar && avatar.tag === 'button', 'elAvatar must be native <button>');
+    assert.equal(avatar.children.some((c) => c.tag === 'span' && c.textContent === '캐시 감시관 안쨩 열기'), true);
+    assert.ok(bubbleOpen && bubbleOpen.tag === 'button', 'elBubbleHint must be native <button>');
+    assert.match(bubbleOpen.textContent, /상세 로그·Diff 보기/);
+    assert.ok(bubbleClose && bubbleClose.tag === 'button', 'elBubbleClose must be native <button>');
+    assert.equal(bubbleClose.children.some((c) => c.tag === 'span' && c.textContent.includes('닫기')), true);
+    // All setAttribute calls used x-* only
+    for (const entry of h.ipcLog.filter((e) => e.method === 'setAttribute')) {
+      assert.ok(String(entry.args[0]).startsWith('x-'), 'Only x-* attributes allowed: ' + entry.args[0]);
+    }
+    assert.equal(h.getRootListenerCount(), 0, 'Zero idle rootDoc listeners');
+  } finally { await h.triggerUnload(); }
+
+  // T135 drag source window check
+  const start = rawSource.indexOf('const detachDragListeners');
+  const moveIdx = rawSource.indexOf("'pointermove'", start);
+  assert.ok(start > 0 && moveIdx > start && (moveIdx - start) < 5600, 'T135 5600-char drag window preserved');
+});
+
+await asyncTest('T698 U10: widget keyboard click opens once, pointer tap/drag/cancel suppress follow-up click, elBubbleClose never reopens, 0 idle listeners', async () => {
+  const h = createUxHarness({
+    strictSafeAttrs: true,
+    startNow: jan200,
+    initialArgs: { show_floating: 'on', alert_bubble: 'on' },
+  });
+  const showCount = () => h.containerEvents.filter((e) => e === 'show:fullscreen').length;
+  try {
+    await h.bootSettle();
+    await h.triggerScanViaOutputHook(); // settle initial fetchLogs permission so openDashboard emits exactly 1 show:fullscreen
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    const bubble = h.getNode(['x-anchan-bubble', '1']);
+    const bubbleOpen = h.getNode(['x-anchan-bubble-open', '1']);
+    const bubbleClose = h.getNode(['x-anchan-bubble-close', '1']);
+
+    // 1) Keyboard activation (click without pointerdown) opens once
+    await avatar.trigger('click');
+    await h.flushMicrotasks(120);
+    assert.equal(showCount(), 1, 'Keyboard click opens dashboard once');
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 2) Pointer tap + immediate synthesized click -> opens ONCE (not twice!)
+    await h.advanceTime(600);
+    await avatar.trigger('pointerdown', { pointerId: 1, clientX: 500, clientY: 500 });
+    await h.flushMicrotasks(40);
+    assert.equal(h.getRootListenerCount(), 3, 'Drag listeners active during press');
+    await h.triggerRootEvent('pointerup', { pointerId: 1, clientX: 500, clientY: 500 });
+    await h.flushMicrotasks(120);
+    await avatar.trigger('click'); // browser follow-up click within 450ms
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 2, 'Pointer tap + follow-up click must open exactly once');
+    assert.equal(h.getRootListenerCount(), 0);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 3) Pointer drag (>5px) + follow-up click -> NEVER opens
+    await h.advanceTime(600);
+    await avatar.trigger('pointerdown', { pointerId: 2, clientX: 500, clientY: 500 });
+    await h.flushMicrotasks(40);
+    await h.triggerRootEvent('pointermove', { pointerId: 2, clientX: 460, clientY: 460, buttons: 1 });
+    await h.triggerRootEvent('pointerup', { pointerId: 2, clientX: 460, clientY: 460 });
+    await h.flushMicrotasks(80);
+    await avatar.trigger('click');
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 2, 'Drag + click must NOT open dashboard');
+    assert.equal(h.getRootListenerCount(), 0);
+
+    // 4) Pointer cancel + follow-up click -> NEVER opens
+    await h.advanceTime(600);
+    await avatar.trigger('pointerdown', { pointerId: 3, clientX: 500, clientY: 500 });
+    await h.flushMicrotasks(40);
+    await h.triggerRootEvent('pointercancel', { pointerId: 3 });
+    await h.flushMicrotasks(80);
+    await avatar.trigger('click');
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 2, 'Pointercancel + click must NOT open dashboard');
+    assert.equal(h.getRootListenerCount(), 0);
+
+    // 5) elBubbleClose + bubbled elBubble click NEVER opens; elBubbleHint + bubbled elBubble opens ONCE
+    await bubbleClose.trigger('click');
+    await bubble.trigger('click');
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 2, 'elBubbleClose must suppress bubbled elBubble open');
+
+    await h.advanceTime(300);
+    await bubbleOpen.trigger('click');
+    await bubble.trigger('click');
+    await h.flushMicrotasks(120);
+    assert.equal(showCount(), 3, 'elBubbleHint + bubbled elBubble must open exactly once');
+  } finally { await h.triggerUnload(); }
+});
+
+// U11 — Simple evidence (T699–T700)
+test('T699 U11: onboardingNote, bounded OBSERVE/VERIFY 0/3..3/3, distinct pending/missing/invalid/0%/provider_miss, progressNote', () => {
+  // First-run empty state
+  const empty = core.buildSimpleDashboardModel({});
+  assert.equal(empty.onboardingNote, '이 방에서 한 턴 대화하면 캐시 상태를 확인할 수 있어요.');
+  assert.equal(empty.hit, '—');
+  assert.equal(empty.net, '—');
+
+  // With entry -> onboardingNote disappears
+  const validEntry = { ...request200, usage: counts200 };
+  assert.equal(core.buildSimpleDashboardModel({ entry: validEntry, nowMs: jan200 + 5000 }).onboardingNote, '');
+
+  // Bounded OBSERVE & VERIFY 0/3..3/3
+  for (const [len, expected] of [[0, '0/3'], [2, '2/3'], [5, '3/3']]) {
+    const obs = core.buildSimpleDashboardModel({ entry: validEntry, nowMs: jan200 + 5000, state: { phase: 'OBSERVE', observations: Array(len).fill({}) } });
+    assert.ok(obs.status.includes(`학습 중 · ${expected}`), obs.status);
+    const ver = core.buildSimpleDashboardModel({ entry: validEntry, nowMs: jan200 + 5000, state: { phase: 'VERIFY', verification: Array(len).fill({}) } });
+    assert.ok(ver.status.includes(`효과 확인 중 · ${expected}`), ver.status);
+  }
+
+  // Pending usage (recent in-flight turn without usage yet)
+  const pending = core.buildSimpleDashboardModel({
+    entry: { ...request200, ts: jan200, firstSeenBodyTs: jan200, streamRequested: true, usage: { found: false, mode: 'empty' } },
+    nowMs: jan200 + 1000,
+    state: { phase: 'OBSERVE', observations: [{}] },
+  });
+  assert.match(pending.readNote, /집계 대기 중/);
+  assert.equal(pending.hit, '—');
+  assert.equal(pending.net, '—');
+
+  // Missing read -> distinct from 0% & surfaces progressNote during OBSERVE/VERIFY
+  const missingEntry = {
+    ...request200, ts: jan200,
+    usage: { found: true, promptTokens: 10000, cachedTokens: null, hitPct: null, cacheEvidence: { read: 'missing', write: 'missing', input: 'reported', ratioEligible: false } },
+  };
+  const missing = core.buildSimpleDashboardModel({ entry: missingEntry, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [{}] } });
+  assert.match(missing.readNote, /읽기 토큰 미제공/);
+  assert.equal(missing.progressNote, '실측값이 제공된 턴만 집계합니다.');
+  assert.equal(missing.hit, '—');
+  assert.equal(missing.net, '—');
+
+  // Invalid / suspicious read
+  const invalid = core.buildSimpleDashboardModel({
+    entry: { ...missingEntry, usageSuspicious: true },
+    nowMs: jan200 + 60000,
+    state: { phase: 'VERIFY', verification: [{}] },
+  });
+  assert.match(invalid.readNote, /읽기 수치를 확인할 수 없어 계산을 보류합니다/);
+  assert.equal(invalid.progressNote, '실측값이 제공된 턴만 집계합니다.');
+  assert.equal(invalid.hit, '—');
+
+  // Explicit reported 0% -> shows 0.0% with no missing/invalid readNote
+  const zeroEntry = {
+    ...request200, ts: jan200,
+    usage: { found: true, promptTokens: 10000, cachedTokens: 0, hitPct: 0, cacheEvidence: { read: 'reported', write: 'missing', input: 'reported', ratioEligible: true } },
+  };
+  const explicitZero = core.buildSimpleDashboardModel({ entry: zeroEntry, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [{}] } });
+  assert.equal(explicitZero.hit, '0.0%');
+  assert.equal(explicitZero.readNote, '');
+  assert.equal(explicitZero.progressNote, '');
+
+  // Provider miss preserves sample count and suppresses progressNote
+  const prov = core.buildSimpleDashboardModel({
+    entry: missingEntry, nowMs: jan200 + 60000,
+    state: { phase: 'VERIFY', verification: [{}, {}], failure: 'provider_miss' },
+  });
+  assert.match(prov.status, /제공사.*\(2\/3\)/);
+  assert.equal(prov.progressNote, '');
+});
+
+await asyncTest('T700 U11: Simple View DOM renders onboardingNote when empty and syncs #ag-v2-bar aria-valuetext on 1s TTL interval', async () => {
+  const t0 = 1764300000000;
+  const h = createUxHarness({ startNow: t0 + 60000, initialArgs: { show_floating: 'off' }, fetchLogs: [] });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    assert.equal(h.mockDocument.getElementById('ag-v2-onboard')?.textContent, '이 방에서 한 턴 대화하면 캐시 상태를 확인할 수 있어요.');
+
+    // Load verified Claude log with strict 5m TTL
+    h.setFetchLogs([{
+      url: 'https://api.anthropic.com/v1/messages',
+      status: 200,
+      timestamp: t0,
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        system: [{ type: 'text', text: 'STABLE_' + 'A'.repeat(2000), cache_control: { type: 'ephemeral' } }],
+        messages: [{ role: 'user', content: b100[0] }, { role: 'assistant', content: b100[1] }, { role: 'user', content: b100[2] }],
+      }),
+      response: JSON.stringify({
+        usage: { input_tokens: 2000, cache_read_input_tokens: 18000, cache_creation_input_tokens: 0, output_tokens: 100 },
+      }),
+    }]);
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-v2-onboard'), null, 'Onboarding note disappears once verified room row exists');
+
+    const timeEl = h.mockDocument.getElementById('ag-v2-time');
+    const barEl = h.mockDocument.getElementById('ag-v2-bar');
+    const initialText = timeEl.textContent;
+    assert.equal(barEl.getAttribute('aria-valuetext'), initialText);
+
+    await h.advanceTime(5000);
+    assert.notEqual(timeEl.textContent, initialText, 'TTL time label must tick down');
+    assert.equal(barEl.getAttribute('aria-valuetext'), timeEl.textContent, 'aria-valuetext must stay synchronized with #ag-v2-time');
+  } finally { await h.triggerUnload(); }
+});
+
+// U12 — Tail guidance (T701–T702)
+test('T701 U12: Gemini 4 tail thresholds (>=2049, 1401..2048, <=1400), top safe category, non-Gemini-4 exclusion & zero marker leakage', () => {
+  const g4 = { ...request200, model: 'gemini-4-carbon', format: 'gemini', usage: counts200 };
+  const risk = core.buildSimpleDashboardModel({
+    entry: g4, nowMs: jan200 + 5000,
+    tail: { tokens: 2340 },
+    tailParts: [{ name: 'LTM 본문', tokens: 1800 }, { name: '동적 지시', tokens: 540 }],
+  });
+  assert.equal(risk.tailLevel, 'risk');
+  assert.match(risk.tailNote, /꼬리 약 2,340토큰 · 2,049 이상 주의 · 가장 큰 항목은 LTM 본문입니다\./);
+
+  const reduced = core.buildSimpleDashboardModel({
+    entry: g4, nowMs: jan200 + 5000,
+    trailingPostEstTokens: 1650,
+    tailBreakdown: 'LTM 본문 ~1,200 tok + 기타 ~450 tok',
+  });
+  assert.equal(reduced.tailLevel, 'reduced');
+  assert.match(reduced.tailNote, /꼬리 약 1,650토큰 · 1,400 초과 주의 · 가장 큰 항목은 LTM 본문입니다\./);
+
+  const safe = core.buildSimpleDashboardModel({ entry: g4, nowMs: jan200 + 5000, tail: { tokens: 1400 } });
+  assert.equal(safe.tailLevel, '');
+  assert.equal(safe.tailNote, '');
+
+  // Negative control: arbitrary custom marker / host name must NEVER leak into tailNote
+  const hostile = core.buildSimpleDashboardModel({
+    entry: g4, nowMs: jan200 + 5000,
+    tail: { tokens: 2400 },
+    tailParts: [{ name: 'SECRET_MARKER_701', tokens: 2400 }],
+    tailBreakdown: 'SECRET_HOST_701 ~2,400 tok',
+  });
+  assert.equal(hostile.tailLevel, 'risk');
+  assert.match(hostile.tailNote, /2,049 이상 주의/);
+  assert.doesNotMatch(hostile.tailNote, /SECRET_MARKER_701|SECRET_HOST_701|가장 큰 항목은/);
+
+  // Negative control: non-Gemini-4 models produce zero tail attribution
+  for (const model of ['claude-sonnet-4-6', 'gemini-2.5-pro', 'gpt-5']) {
+    const other = core.buildSimpleDashboardModel({
+      entry: { ...g4, model, format: model.startsWith('claude') ? 'anthropic' : 'gemini' },
+      nowMs: jan200 + 5000,
+      tail: { tokens: 2600 },
+      tailParts: [{ name: 'LTM 본문', tokens: 2600 }],
+    });
+    assert.equal(other.tailNote, '', 'Non-Gemini-4 model must emit empty tailNote: ' + model);
+  }
+});
+
+await asyncTest('T702 U12: runtime telemetryTs pairing suppresses unpaired newer in-flight tail & foreign room leakage until matching log arrives', async () => {
+  const roomKey = 'char1:room_tail702';
+  const h = createUxHarness({
+    startNow: jan200,
+    initialArgs: { show_floating: 'off' },
+    chaId: 'char1',
+    chatId: 'room_tail702',
+    chatObj: chat100(b100, 'room_tail702'),
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    // Enable manual assist (M2 tailRelocation is default ON) then return to Simple View
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: true });
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    // Turn 1: small tail -> run beforeRequest & ingest matching fetchLog
+    const t1 = original100(1, 'Static world rules. '.repeat(200), config100(), roomKey);
+    for (const m of t1.ctx.chatObj.message) m.generationInfo = { model: 'gemini-4-carbon' };
+    h.setChatObj(t1.ctx.chatObj);
+    const out1 = await h.runBeforeRequest(t1.messages);
+    const log1 = gemLog100(out1.slice(1).map((m) => m.content), h.getClock() + 100, out1[0].content);
+    h.setFetchLogs([log1]);
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(h.mockDocument.getElementById('ag-v2-tail-note'), null, 'Turn 1 small tail must show no risk cue');
+
+    // Turn 2: huge dynamic tail (>= 2,200 tok) IN-FLIGHT (beforeRequest ran, fetchLog NOT ingested yet!)
+    await h.advanceTime(2000);
+    const t2 = original100(2, 'Static world rules. '.repeat(200), config100(), roomKey);
+    for (const m of t2.ctx.chatObj.message) m.generationInfo = { model: 'gemini-4-carbon' };
+    const hugeLtm = '<PastMemory>\n' + 'Dynamic recalled scene note from external LTM. '.repeat(260) + '\n</PastMemory>';
+    t2.messages.splice(2, 0, { role: 'system', content: hugeLtm });
+    h.setChatObj(t2.ctx.chatObj);
+    const out2 = await h.runBeforeRequest(t2.messages);
+    // Re-scan still returning only log1 -> Turn 1 row must NOT borrow Turn 2's unpaired in-flight telemetry!
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(h.mockDocument.getElementById('ag-v2-tail-note'), null, 'Unpaired newer in-flight telemetry must NOT attribute tail risk to Turn 1');
+
+    // Now Turn 2's matching fetchLog arrives -> paired telemetryTs surfaces >=2049 cue
+    const lines2 = [];
+    for (const m of out2.slice(1)) {
+      const r = m.role === 'assistant' ? 'model' : 'user';
+      if (lines2.at(-1)?.role === r) lines2.at(-1).text += '\n\n' + m.content;
+      else lines2.push({ role: r, text: m.content });
+    }
+    const log2 = gemLog100(lines2.map((l) => l.text), h.getClock() + 100, out2[0].content);
+    h.setFetchLogs([log2, log1]);
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(120);
+    const tailEl = h.mockDocument.getElementById('ag-v2-tail-note');
+    assert.ok(tailEl, 'Paired Turn 2 huge tail must display #ag-v2-tail-note');
+    assert.match(tailEl.textContent, /2,049 이상 주의/);
+
+    // Switch to foreign room -> zero tail leakage
+    h.setActiveRoom(0, 1, 'char1', 'room_foreign702');
+    h.setChatObj(chat100(b100, 'room_foreign702'));
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(h.mockDocument.getElementById('ag-v2-tail-note'), null, 'Foreign room must never inherit tail cue');
+  } finally { await h.triggerUnload(); }
+});
+
+// U13 — Preflight (T703–T704)
+await asyncTest('T703 U13: structured preflight severity badges across 5 profiles, T656 exact counts preserved, zero config mutation', async () => {
+  const profiles = [
+    {
+      name: 'priority_mega',
+      entries: mega200(847, 57).entries,
+      extra: { customscript: mega200(847, 57).scripts, postHistoryInstructions: mega200(847, 57).postHistoryInstructions },
+      badgeRe: /우선 확인/,
+      counts: ['847개 검사', '후행 지시문 17185자', '요청 편집 2건'],
+    },
+    {
+      name: 'recommended_static',
+      entries: [{ insertorder: 100, content: 'static '.repeat(1000) }],
+      extra: { customscript: [], postHistoryInstructions: '' },
+      badgeRe: /확인 권장/,
+      counts: ['1개 검사', '대형 정적 자료 1개'],
+    },
+    {
+      name: 'info_rolls',
+      entries: [{ insertorder: 100, content: '{{roll::1d20}}' }],
+      extra: { customscript: [], postHistoryInstructions: '' },
+      badgeRe: /참고/,
+      counts: ['1개 검사', '주사위 1개'],
+    },
+    {
+      name: 'partial_limit',
+      entries: Array.from({ length: 2050 }, () => ({ insertorder: 10, content: 'short' })),
+      extra: { customscript: [], postHistoryInstructions: '' },
+      badgeRe: /검사 범위 제한/,
+      counts: ['2048개 검사'],
+    },
+    {
+      name: 'clean',
+      entries: [{ insertorder: 10, content: 'clean short lore' }],
+      extra: { customscript: [], postHistoryInstructions: '' },
+      badgeRe: /특이사항 미감지/,
+      counts: ['1개 검사'],
+    },
+  ];
+  for (const p of profiles) {
+    const h = createUxHarness({ initialArgs: { show_floating: 'off' }, lorebookEntries: p.entries, charExtra: p.extra });
+    try {
+      await h.bootSettle();
+      await h.openDashboard();
+      await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+      await h.flushMicrotasks(60);
+      await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+      await h.flushMicrotasks(60);
+      await h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+      await h.flushMicrotasks(80);
+      const card = h.mockDocument.getElementById('ag-v2-scan-result');
+      assert.ok(card, p.name + ': preflight card must render');
+      assert.match(card.querySelector('.ag-badge').textContent, p.badgeRe, p.name + ' badge');
+      for (const c of p.counts) assert.ok(card.textContent.includes(c), `${p.name} missing count "${c}"`);
+      assert.doesNotMatch(card.textContent, /PRIVATE200|MRSNPC/);
+      assert.equal(h.getActiveReplacerCount(), 0, p.name + ': read-only scan must not register replacer');
+      assert.equal(h.getDbCallCount(), 0);
+      const saved = h.pluginStorageMap.get(storage096);
+      if (saved) {
+        const cfg = JSON.parse(saved).config;
+        assert.equal(cfg.enabled, false, p.name + ': scan must never mutate enabled');
+        assert.equal(cfg.v2.largeReferencePromotion, false, p.name + ': scan must never auto-enable v2 options');
+      }
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+await asyncTest('T704 U13: preflight single in-flight busy lock, error recovery, room-mismatch toast & stale completion suppression after close', async () => {
+  const h = createUxHarness({ initialArgs: { show_floating: 'off' }, chatId: 'roomScanA', lorebookEntries: [{ insertorder: 1, content: 'short' }] });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 1) Single in-flight busy lock & error recovery (gate getCharacterFromIndex right after lore read)
+    h.setGateCharAfterLore(true);
+    const scan1 = h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(120);
+    const btnBusy = h.mockDocument.getElementById('ag-v2-scan');
+    assert.equal(btnBusy.disabled, true);
+    assert.equal(btnBusy.textContent, '검사 중…');
+    // Second click while busy does not spawn another request
+    await btnBusy.dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.charGates.length, 1, 'Only 1 in-flight scan allowed');
+    // Reject -> recovers cleanly
+    h.charGates.shift().reject(new Error('char read boom'));
+    await scan1;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-v2-scan').disabled, false);
+    assert.equal(h.mockDocument.getElementById('ag-v2-scan').textContent, '대형 봇 사전 검사');
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /현재 방을 검사하지 못했습니다/);
+
+    // 2) Room-mismatch toast & zero stale commit
+    h.setGateCharAfterLore(true);
+    const scan2 = h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(120);
+    h.setActiveRoom(0, 1, 'char1', 'roomScanB');
+    h.setChatObj(chat100(b100, 'roomScanB'));
+    h.charGates.shift().resolve();
+    await scan2;
+    await h.flushMicrotasks(80);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /채팅방이 변경되어 검사 결과를 적용하지 않았습니다\./);
+    assert.equal(h.mockDocument.getElementById('ag-v2-scan-result'), null, 'Mismatched scan result must not commit');
+
+    // 3) Close dashboard while scan in-flight -> stale completion suppressed (refresh room key via assist tab click)
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    h.setGateCharAfterLore(true);
+    const scan3 = h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(120);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    const toastCountClosed = h.toastMutations.length;
+    h.charGates.shift().resolve();
+    await scan3;
+    await h.flushMicrotasks(80);
+    assert.equal(h.toastMutations.length, toastCountClosed, 'Stale completion after close must emit zero toasts');
+  } finally { await h.triggerUnload(); }
+});
+
+// U14 — Self-Diag (T705–T706)
+await asyncTest('T705 U14: [ANCHAN_SELF_DIAG_V1] byte-0 preserved, v2.0.0 capabilities/8 options/2027-01-12 pricing/readEvidence in prompt, 1 manual LLM call & 0 auto calls', async () => {
+  const calls = [];
+  const h = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+    runLLMModel: async (args) => { calls.push(args); return '1) 핵심 원인\n정상'; },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(calls.length, 0, 'Zero automatic LLM calls on open or export toggle');
+
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(calls.length, 1, 'Exactly 1 manual LLM call on click');
+    assert.deepEqual(Object.keys(calls[0]).sort(), ['allowPlugins', 'messages', 'mode'], 'Exact 3-key runLLMModel payload (no abortSignal)');
+    assert.equal(calls[0].allowPlugins, true);
+
+    const sysPrompt = calls[0].messages[0].content;
+    assert.equal(sysPrompt.startsWith('[ANCHAN_SELF_DIAG_V1]'), true);
+    assert.equal(Buffer.from(sysPrompt, 'utf8').subarray(0, 21).toString('utf8'), '[ANCHAN_SELF_DIAG_V1]');
+    for (const needle of [
+      '과거 대화의 구조화 상태 분리',
+      '저장된 상태창도 분리 (삭제 내용 복구 없음)',
+      '대형 정적 참조 자료 정리',
+      '여러 상태 영역과 독립 줄 분리',
+      '반복되는 로어북 순서 변화 안정화',
+      'Gemini 1월 개편 미리보기',
+      '쓰기 비용 보호 허용 (요청 경로 확인 시에만)',
+      '정독 간격을 쓰기 판단에 사용',
+      '2027-01-12T00:00:00Z', '26.32%', '20.83%', 'readEvidence', '대형 봇 사전 검사', '자동 보정',
+      '변동 데이터 이동', '추가 기록 분리', '1,400 토큰 이하', '2,049 토큰 이상', 'What-If',
+    ]) {
+      assert.ok(sysPrompt.includes(needle), 'Self-Diag system prompt missing: ' + needle);
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T706 U14: privateRuntimeReport v2 summary across all 5 runtime paths (main only, null for plugin/untrusted), closed-schema sanitization & canary defense', async () => {
+  const canary = 'CANARY_DIAG_706';
+  const calls = [];
+  const f = mega200(847, 57);
+  const auxLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+    status: 200,
+    timestamp: jan200 + 3000,
+    body: JSON.stringify({ model: 'gemini-4-hydrogen', contents: [{ role: 'user', parts: [{ text: 'Aux summary ' + canary }] }] }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 2400, candidatesTokenCount: 80 } }),
+  };
+  const h = createUxHarness({
+    startNow: jan200 + 5000,
+    initialArgs: { show_floating: 'off' },
+    charName: canary,
+    chatObj: chat100(b100.map((s) => s + canary)),
+    lorebookEntries: f.entries,
+    charExtra: { customscript: f.scripts, postHistoryInstructions: f.postHistoryInstructions },
+    fetchLogs: [auxLog, gemLog100(b100.map((s) => s + canary), jan200, sys100 + canary)],
+    runLLMModel: async (args) => { calls.push(args); return 'ok'; },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-auto').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-tab-logs').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // Exercise all 5 runtime report paths on trusted main scope
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    const taText = h.mockDocument.getElementById('ag-consult-ta').value;
+    await h.mockDocument.getElementById('ag-consult-copy-btn').dispatch('click');
+    await h.mockDocument.getElementById('ag-copy-report-btn').dispatch('click');
+    await h.mockDocument.getElementById('ag-consult-dl-btn').dispatch('click');
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    assert.equal(h.clips.length, 2);
+    assert.equal(h.downloadedFiles.length, 1);
+    assert.equal(calls.length, 1);
+    const allFive = [taText, h.clips[0], h.clips[1], h.downloadedFiles[0].text, calls[0].messages[1].content];
+    for (const [idx, text] of allFive.entries()) {
+      assert.equal(text.includes(canary), false, `Path ${idx + 1} must never leak canary`);
+      const m = text.match(/^- v2\.0\.0 상태 요약 · (\{.+\})$/m);
+      assert.ok(m, `Path ${idx + 1} must include v2.0.0 status summary`);
+      const parsed = JSON.parse(m[1]).v2;
+      assert.equal(parsed.flags.autopilot, true);
+      assert.equal(parsed.pilot.phase, 'OBSERVE');
+      assert.equal(parsed.breaker, 'CLOSED');
+      assert.equal(parsed.megaReports.scanned, 847);
+      assert.equal(parsed.megaReports.phiChars, 17185);
+    }
+
+    // Plugin scope must omit v2 summary completely
+    const pluginPill = h.mockDocument.querySelectorAll('.ag-lane-pill').find((p) => p.getAttribute('data-lane-id') !== 'main' && p.getAttribute('data-lane-id') !== 'plugin_summary');
+    assert.ok(pluginPill);
+    await pluginPill.dispatch('click');
+    await h.flushMicrotasks(60);
+    const pluginText = h.mockDocument.getElementById('ag-consult-ta').value;
+    assert.equal(pluginText.includes('v2.0.0 상태 요약'), false, 'Plugin scope must omit v2 summary');
+  } finally { await h.triggerUnload(); }
+
+  // Closed-schema sanitizer & untrusted-room negative controls (in-memory read-only VM probe)
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__ux706Probe = { sanitizeV2DiagnosticSummary, privateRuntimeReport };'
+  );
+  const probeSandbox = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  probeSandbox.globalThis = probeSandbox;
+  vm.runInNewContext(probeSrc, probeSandbox);
+  const { sanitizeV2DiagnosticSummary, privateRuntimeReport } = probeSandbox.__ux706Probe;
+  const poisoned = sanitizeV2DiagnosticSummary({
+    flags: { autopilot: 1, multiSection: 'yes', secretKey: 'CANARY_FLAG' },
+    pilot: { enabledHere: 1, phase: 'UNKNOWN_PHASE', overlay: 'systemFreeze', observations: 99, verification: -4, failure: 'UNKNOWN_FAIL', room: 'CANARY_ROOM' },
+    breaker: 'UNKNOWN_BREAKER',
+    megaReports: { scanned: 'bad', phiChars: 420, partial: true, coverage: 'CANARY_COV', scriptsRaw: 'CANARY_SCRIPT' },
+    forbiddenExtra: 'CANARY_EXTRA',
+  });
+  assert.equal(poisoned.flags.autopilot, true);
+  assert.equal('secretKey' in poisoned.flags, false);
+  assert.equal(poisoned.pilot.phase, null, 'Unknown phase rejected to null');
+  assert.equal(poisoned.pilot.overlay, null, 'Non-SAFE_AUTO overlay rejected to null');
+  assert.equal(poisoned.pilot.observations, 3, 'Observations clamped to 3');
+  assert.equal(poisoned.pilot.verification, 0, 'Negative verification clamped to 0');
+  assert.equal(poisoned.pilot.failure, null, 'Unknown failure rejected to null');
+  assert.equal(poisoned.breaker, null, 'Unknown breaker state rejected to null');
+  assert.equal(poisoned.megaReports.scanned, null);
+  assert.equal(poisoned.megaReports.phiChars, 420);
+  assert.equal(poisoned.megaReports.partial, 1);
+  assert.doesNotMatch(JSON.stringify(poisoned), /CANARY_|secretKey|forbiddenExtra|coverage|scriptsRaw|room/);
+
+  // Untrusted room/null v2Summary -> omitted in privateRuntimeReport
+  const untrustedReport = privateRuntimeReport([], {}, {}, 'default', {}, { scope: 'main', v2Summary: null });
+  assert.equal(untrustedReport.includes('v2.0.0 상태 요약'), false);
+});
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// =========================================================================
+// Phase 4 Signoff Blockers B1..B9 + GLM Cross-Audit Regressions (T707..T716)
+// =========================================================================
+
+await asyncTest('T707 B1 U13: #ag-v2-scan re-checks open/epoch after final isRequestRoomCurrent before committing megaReports', async () => {
+  let resolveCurrent = null;
+  const h = createUxHarness({
+    chatId: 'room_b1',
+    chatObj: chat100(b100, 'room_b1'),
+    lorebookEntries: [{ content: 'Static lore entry', insertorder: 100 }],
+    charExtra: { customscript: [], triggerscript: [], postHistoryInstructions: 'phi' },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    const origGetChat = h.Risuai.getChatFromIndex;
+    let interceptScanChat = true;
+    let scanChatCalls = 0;
+    h.Risuai.getChatFromIndex = async (...args) => {
+      if (interceptScanChat) {
+        scanChatCalls++;
+        if (scanChatCalls === 2 && !resolveCurrent) {
+          await new Promise((r) => { resolveCurrent = r; });
+        }
+      }
+      return origGetChat(...args);
+    };
+
+    const scanPromise = h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.ok(typeof resolveCurrent === 'function', 'Scan must suspend inside final isRequestRoomCurrent');
+    interceptScanChat = false;
+
+    // Close dashboard before final room-current check resolves
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    resolveCurrent();
+    await scanPromise;
+    await h.flushMicrotasks(60);
+
+    // Reopen and verify stale scan did NOT commit megaReports
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.body.innerHTML.includes('ag-v2-scan-result'), false, 'Stale scan after close must not commit megaReports');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T708 B2 U14: buildRuntimeV2Summary requires stable room ID and excludes ephemeral chat keys', async () => {
+  // Unstable / unnamed chat without id -> must NOT emit v2.0.0 summary
+  const unstableChat = { message: [{ role: 'user', data: 'hello' }, { role: 'char', data: 'hi' }] };
+  const hUnstable = createUxHarness({
+    chaId: 'char1',
+    chatId: '',
+    chatObj: unstableChat,
+  });
+  try {
+    await hUnstable.bootSettle();
+    await hUnstable.openDashboard();
+    await hUnstable.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await hUnstable.flushMicrotasks(60);
+    await hUnstable.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await hUnstable.flushMicrotasks(60);
+    const unstableText = hUnstable.mockDocument.getElementById('ag-consult-ta').value;
+    assert.equal(unstableText.includes('v2.0.0 상태 요약'), false, 'Unstable/ephemeral chatKey must omit v2 summary');
+  } finally { await hUnstable.triggerUnload(); }
+
+  // Stable trusted room -> MUST emit v2.0.0 summary
+  const hStable = createUxHarness({
+    chaId: 'char1',
+    chatId: 'stable_room_b2',
+    chatObj: chat100(b100, 'stable_room_b2'),
+  });
+  try {
+    await hStable.bootSettle();
+    await hStable.openDashboard();
+    await hStable.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await hStable.flushMicrotasks(60);
+    await hStable.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await hStable.flushMicrotasks(60);
+    const stableText = hStable.mockDocument.getElementById('ag-consult-ta').value;
+    assert.match(stableText, /^- v2\.0\.0 상태 요약 · \{"v2":/m, 'Stable trusted room must emit v2 summary');
+  } finally { await hStable.triggerUnload(); }
+});
+
+await asyncTest('T709 B3 U3: lastRenderedChatKey rejects focus/selection/draft restoration across room change while preserving same-room edits', async () => {
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_alpha',
+    chatObj: chat100(b100, 'room_alpha'),
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // Same-room: edit custom LTM draft & focus textarea with selection
+    const taA = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    assert.ok(taA);
+    taA.value = '[AlphaDraftMarker]';
+    taA.selectionStart = 2;
+    taA.selectionEnd = 10;
+    taA.focus();
+    await taA.dispatch('input', { value: '[AlphaDraftMarker]' });
+
+    // Same-room re-render via scan preserves draft and focus
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '[AlphaDraftMarker]', 'Same-room re-render preserves draft');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-assist-custom-ltm', 'Same-room re-render preserves textarea focus');
+
+    // Switch room to room_beta -> draft & previous room focus must NOT carry over
+    h.setActiveRoom(0, 1, 'char1', 'room_beta');
+    h.setChatObj(chat100(b100, 'room_beta'));
+    h.mockDocument.getElementById('ag-assist-custom-ltm').focus();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '', 'Room change must clear previous room draft');
+    assert.notEqual(h.mockDocument.activeElement?.id, 'ag-assist-custom-ltm', 'Room change must reject restoring previous room control focus');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T710 B4 U3 U4: tabNavEpoch blocks stale async Assist IPC hijack and background re-render preserves roving tab focus', async () => {
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_b4',
+    chatObj: chat100(b100, 'room_b4'),
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 1. Roving tab focus preserved across unrelated background re-render (Logs selected, focus arrowed to Assist)
+    const logsTab = h.mockDocument.getElementById('ag-tab-logs');
+    logsTab.focus();
+    await logsTab.dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-assist', 'ArrowRight moves roving focus to Assist tab');
+    assert.equal(h.mockDocument.getElementById('ag-tab-logs').getAttribute('aria-selected'), 'true', 'Logs remains selected');
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-assist', 'Unrelated re-render preserves roving focus on Assist tab');
+    assert.equal(h.mockDocument.getElementById('ag-tab-assist').getAttribute('tabindex'), '0', 'Roving tab keeps tabindex=0');
+    assert.equal(h.mockDocument.getElementById('ag-tab-logs').getAttribute('aria-selected'), 'true', 'Selected tab unchanged');
+
+    // 2. Async Assist switch superseded by immediate Settings switch -> stale Assist completion cannot hijack tab/focus
+    let releaseAssistIpc = null;
+    const origGetChat = h.Risuai.getChatFromIndex;
+    let holdNextChat = true;
+    h.Risuai.getChatFromIndex = async (...args) => {
+      if (holdNextChat) {
+        holdNextChat = false;
+        await new Promise((r) => { releaseAssistIpc = r; });
+      }
+      return origGetChat(...args);
+    };
+    const assistClick = h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.ok(typeof releaseAssistIpc === 'function', 'Assist IPC must be in flight');
+    await h.mockDocument.getElementById('ag-tab-settings').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-tab-settings').getAttribute('aria-selected'), 'true');
+    releaseAssistIpc();
+    await assistClick;
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-tab-settings').getAttribute('aria-selected'), 'true', 'Stale Assist IPC must not override Settings tab');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-tab-settings', 'Stale Assist IPC must not steal focus from Settings tab');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T711 B5 U7: failed custom LTM save keeps draft & shows failure toast, unignore emits toast, and #ag-v1-pause omits duplicate role=status', async () => {
+  const log = gemLog100(b100, jan200 + 2000, sys100);
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_b5',
+    chatObj: chat100(b100, 'room_b5'),
+    fetchLogs: [log],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // #ag-v1-pause must NOT carry duplicate role="status"
+    const assistHtml = h.mockDocument.body.innerHTML;
+    assert.match(assistHtml, /id="ag-v1-pause"/);
+    assert.doesNotMatch(assistHtml, /role="status"[^>]*id="ag-v1-pause"|id="ag-v1-pause"[^>]*role="status"/);
+
+    // Failed save must preserve customLtmDraft and emit failure toast
+    const ta = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    ta.value = '[KeepMeOnFail]';
+    await ta.dispatch('input', { value: '[KeepMeOnFail]' });
+    h.setFailPluginStorageSetReturnFalse(true);
+    await h.mockDocument.getElementById('ag-assist-save-custom-ltm').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '[KeepMeOnFail]', 'Failed save must preserve unsaved draft');
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /저장에 실패했습니다/);
+
+    // Successful save clears draft and emits success toast
+    h.setFailPluginStorageSetReturnFalse(false);
+    await h.mockDocument.getElementById('ag-assist-save-custom-ltm').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /1개를 저장했습니다/);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '[KeepMeOnFail]');
+
+    // .ag-unignore-btn emits explicit success toast
+    await h.mockDocument.getElementById('ag-tab-logs').dispatch('click');
+    await h.flushMicrotasks(60);
+    const head = h.mockDocument.querySelectorAll('.ag-item-head')[0];
+    assert.ok(head);
+    if (head.getAttribute('aria-expanded') !== 'true') {
+      await head.dispatch('click');
+      await h.flushMicrotasks(40);
+    }
+    const ignoreBtn = h.mockDocument.querySelectorAll('.ag-ignore-model-btn')[0];
+    assert.ok(ignoreBtn);
+    await ignoreBtn.dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-settings').dispatch('click');
+    await h.flushMicrotasks(60);
+    const unignoreBtn = h.mockDocument.querySelectorAll('.ag-unignore-btn')[0];
+    assert.ok(unignoreBtn, 'Ignored model chip must render .ag-unignore-btn');
+    await unignoreBtn.dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /보조 무시를 해제했습니다/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T712 B6 U7: diagnostic jump opens disclosure & focuses card once, then respects manual collapse on later re-renders', async () => {
+  const t0 = jan200 + 1000;
+  const t1 = jan200 + 4000;
+  const log0 = gemLog100(['Turn 0 user', 'Turn 0 reply', 'Turn 1 user'], t0, 'System A ' + 'A'.repeat(400));
+  const log1 = gemLog100(['Turn 0 user', 'Turn 0 reply', 'Turn 1 user', 'Turn 1 reply', 'Turn 2 user'], t1, 'System B changed ' + 'B'.repeat(400));
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_b6',
+    chatObj: chat100(['Turn 0 user', 'Turn 0 reply', 'Turn 1 user', 'Turn 1 reply', 'Turn 2 user'], 'room_b6'),
+    fetchLogs: [log1, log0],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    const head = h.mockDocument.querySelectorAll('.ag-item-head')[0];
+    assert.ok(head);
+    if (head.getAttribute('aria-expanded') !== 'true') {
+      await head.dispatch('click');
+      await h.flushMicrotasks(40);
+    }
+    const jumpBtn = h.mockDocument.querySelectorAll('.ag-diag-jump-assist-btn')[0] || h.mockDocument.querySelectorAll('.ag-diag-enable-assist-btn')[0];
+    assert.ok(jumpBtn, 'Diagnostic fix card must offer jump/enable button');
+    await jumpBtn.dispatch('click');
+    await h.flushMicrotasks(80);
+
+    // Jump switches to Assist, opens manual group, and focuses target card or its control
+    assert.equal(h.mockDocument.getElementById('ag-tab-assist').getAttribute('aria-selected'), 'true');
+    const manualDet = h.mockDocument.getElementById('ag-assist-group-manual');
+    assert.ok(manualDet && manualDet.open === true, 'Containing <details> must open on diagnostic jump');
+    assert.ok(
+      h.mockDocument.activeElement?.getAttribute?.('data-assist-module') ||
+      h.mockDocument.activeElement?.id?.startsWith('ag-assist-mod-'),
+      'Focus must move to jumped module card or its active control'
+    );
+
+    // User manually collapses manual group -> unrelated re-render MUST keep it collapsed (one-shot jump consumed)
+    manualDet.open = false;
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-assist-group-manual').open, false, 'Manual collapse must survive later re-renders');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T713 B7 U8: openDashboard resets resolvedHostTheme on reopen, broken BP contrast >= 4.5:1, sparkline light vars >= 3:1, and focus ring inset', async () => {
+  let schemeMode = 'light';
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_b7',
+    chatObj: chat100(b100, 'room_b7'),
+    colorScheme: async () => {
+      if (schemeMode === 'light') return { name: 'Light', scheme: { type: 'light' } };
+      throw new Error('scheme unavailable');
+    },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.body.innerHTML, /class="ag-modal ag-theme-light"/, 'First open resolves host light theme');
+
+    // Close and reopen when host getColorScheme fails -> must NOT leak stale light theme
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    schemeMode = 'fail';
+    await h.openDashboard();
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.body.innerHTML, /class="ag-modal ag-theme-dark"/, 'Reopen after host failure must reset stale resolvedHostTheme to dark');
+
+    // Explicit session preference still survives across reopen
+    await h.mockDocument.getElementById('ag-theme-mode').dispatch('change', { value: 'light' });
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.openDashboard();
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.body.innerHTML, /class="ag-modal ag-theme-light"/, 'Explicit session preference persists across reopen');
+  } finally { await h.triggerUnload(); }
+
+  // Static CSS verification for B7 broken BP, sparkline tokens, and focus-ring clipping prevention
+  const css = core.getDashboardStyles();
+  assert.match(css, /\.ag-seg-broken\s*\{\s*background:\s*#991b1b;\s*color:\s*#fff;/, 'Broken BP segment uses >= 4.5:1 dark red background');
+  assert.match(css, /--ag-spark-ok:\s*#15803d;[\s\S]*--ag-spark-warn:\s*#b45309;[\s\S]*--ag-spark-bad:\s*#b91c1c;/, 'Light sparkline tokens meet >= 3:1');
+  assert.match(css, /\.ag-item-head[\s\S]*outline-offset:\s*-2px;/, 'Overflow-hidden interactive headers use inset focus ring');
+  assert.match(rawSource, /var\(--ag-spark-ok\)/, 'Sparkline renderer uses CSS variables');
+});
+
+test('T714 B8 U12: tailBreakdown fallback requires positive integer token count and rejects malformed/zero/negative counts', () => {
+  const g4Entry = {
+    ...request200,
+    model: 'gemini-4-carbon',
+    format: 'gemini',
+    usage: counts200,
+  };
+  const valid = core.buildSimpleDashboardModel({
+    entry: g4Entry,
+    trailingPostEstTokens: 2340,
+    tailBreakdown: 'LTM 본문 ~1800 tok + 작가의 노트 ~540 tok',
+  });
+  assert.match(valid.tailNote, /2,049 이상 주의/);
+  assert.match(valid.tailNote, /가장 큰 항목은 LTM 본문입니다\./);
+
+  for (const bad of ['LTM 본문', 'LTM 본문 ~unknown', 'LTM 본문 ~0 tok', '기타 ~-1 tok', '임의플러그인 ~2100 tok']) {
+    const res = core.buildSimpleDashboardModel({
+      entry: g4Entry,
+      trailingPostEstTokens: 2340,
+      tailBreakdown: bad,
+    });
+    assert.match(res.tailNote, /2,049 이상 주의/, `Risk cue kept for: ${bad}`);
+    assert.equal(res.tailNote.includes('가장 큰 항목'), false, `Attribution must be omitted for invalid breakdown: ${bad}`);
+  }
+});
+
+test('T715 B9 U14: privateRuntimeReport emits closed-schema per-row policy projection distinguishing 2027-01-12 -1ms vs +1ms with zero URL/canary leak', () => {
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__ux715Probe = { privateRuntimeReport };'
+  );
+  const probeSandbox = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  probeSandbox.globalThis = probeSandbox;
+  vm.runInNewContext(probeSrc, probeSandbox);
+  const { privateRuntimeReport } = probeSandbox.__ux715Probe;
+
+  const baseRow = (ts) => ({
+    id: 'r_' + ts,
+    ts,
+    chatKey: 'char1:room715',
+    roomConfidence: 'matched',
+    laneKind: 'main',
+    isLikelyMain: true,
+    format: 'gemini',
+    model: 'gemini-4-carbon',
+    route: 'developer',
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent?key=SECRET_KEY_CANARY_715',
+    usage: { found: true, promptTokens: 20000, cachedTokens: 16000, hitPct: 80, cacheEvidence: { read: 'reported', write: 'missing' } },
+    diff: { comparable: true, prefixMatchPct: 100 },
+    wireFidelity: { status: 'consistent', modules: [] },
+  });
+
+  const beforeTs = Date.UTC(2027, 0, 12, 0, 0, 0) - 1;
+  const afterTs = Date.UTC(2027, 0, 12, 0, 0, 0) + 1;
+  const repBefore = privateRuntimeReport([baseRow(beforeTs)], {}, {}, 'char1:room715', {}, { scope: 'main', assistConfig: { v2: { pricingPreview: false } } });
+  const repPreview = privateRuntimeReport([baseRow(beforeTs)], {}, {}, 'char1:room715', {}, { scope: 'main', assistConfig: { v2: { pricingPreview: true } } });
+  const repAfter = privateRuntimeReport([baseRow(afterTs)], {}, {}, 'char1:room715', {}, { scope: 'main', assistConfig: { v2: { pricingPreview: false } } });
+
+  const extractPolicy = (txt) => {
+    const m = txt.match(/^\{"policy":(\{[^}]+\})\}$/m);
+    assert.ok(m, 'Row policy projection JSON must be present');
+    return JSON.parse(m[1]);
+  };
+  const pBefore = extractPolicy(repBefore);
+  const pPreview = extractPolicy(repPreview);
+  const pAfter = extractPolicy(repAfter);
+
+  assert.equal(pBefore.paidWritePolicy, 'unconfirmed');
+  assert.equal(pBefore.netMinUsd, null);
+  assert.equal(pPreview.paidWritePolicy, 'preview');
+  assert.equal(typeof pPreview.netMinUsd, 'number');
+  assert.equal(pAfter.paidWritePolicy, 'effective');
+  assert.equal(typeof pAfter.netMinUsd, 'number');
+  assert.equal(typeof pAfter.netMaxUsd, 'number');
+  assert.equal(pAfter.routeKind, 'developer');
+  for (const txt of [repBefore, repPreview, repAfter]) {
+    assert.doesNotMatch(txt, /SECRET_KEY_CANARY_715|generativelanguage\.googleapis\.com/);
+  }
+});
+
+await asyncTest('T716 GLM-Audit: reasoning stream updates in-place without full re-render, #ag-copy-report-btn excludes snippets, permission suspends outside-click, and prompt wording clarified', async () => {
+  assert.match(core.ANCHAN_DIAG_SYSTEM_PROMPT, /미리보기 활성 시 쓰기 차단 미실행/, 'Clarified pricingPreview prompt wording');
+
+  let resolveLlm = null;
+  const pluginLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+    timestamp: jan200 + 2500,
+    status: 200,
+    body: JSON.stringify({ model: 'gemini-4-hydrogen', contents: [{ role: 'user', parts: [{ text: 'Plugin prompt CANARY_SNIP_716' }] }] }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 2400, candidatesTokenCount: 80 } }),
+  };
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_glm',
+    chatObj: chat100(b100, 'room_glm'),
+    fetchLogs: [pluginLog, gemLog100(b100, jan200 + 1000, sys100)],
+    runLLMModel: async () => {
+      let step = 0;
+      return {
+        getReader() {
+          return {
+            async read() {
+              step++;
+              if (step === 1) return { done: false, value: '<think>step one reasoning</think>Final answer line' };
+              if (step === 2) {
+                await new Promise((r) => { resolveLlm = r; });
+                return { done: true, value: undefined };
+              }
+              return { done: true, value: undefined };
+            },
+            async cancel() { if (resolveLlm) resolveLlm(); },
+          };
+        },
+      };
+    },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 1. Streaming reasoning chunk updates in-place via pre-mounted #ag-self-diag-reasoning slot (zero extra full re-renders)
+    const runPromise = h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.match(h.mockDocument.body.innerHTML, /id="ag-self-diag-reasoning"/, 'Pre-mounted hidden reasoning slot exists while running');
+    const rendersBeforeStream = h.getRenderCount();
+    const writesBeforeStream = h.getAnswerSubtreeWrites();
+    await h.advanceTime(150);
+    assert.equal(h.getRenderCount(), rendersBeforeStream, 'Reasoning stream chunk must update subtree in-place without full renderDashboard fallback');
+    assert.ok(h.getAnswerSubtreeWrites() > writesBeforeStream, 'Answer subtree was updated in-place');
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer').innerHTML, /Final answer line/);
+    if (resolveLlm) resolveLlm();
+    await runPromise;
+    await h.flushMicrotasks(80);
+
+    // 2. #ag-copy-report-btn forces includePluginDiffSnippets=false even when export checkbox is enabled
+    const pPill = h.mockDocument.querySelectorAll('.ag-lane-pill').find((p) => p.getAttribute('data-lane-id') !== 'main' && p.getAttribute('data-lane-id') !== 'plugin_summary');
+    assert.ok(pPill, 'Plugin lane pill must exist');
+    await pPill.dispatch('click');
+    await h.flushMicrotasks(60);
+    const snipCb = h.mockDocument.getElementById('ag-export-plugin-snips');
+    assert.ok(snipCb);
+    await snipCb.dispatch('change', { checked: true });
+    await h.flushMicrotasks(40);
+    h.clips.length = 0;
+    await h.mockDocument.getElementById('ag-copy-report-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.clips.length, 1);
+    assert.equal(h.clips[0].includes('CANARY_SNIP_716'), false, '#ag-copy-report-btn must exclude plugin snippets regardless of checkbox');
+
+    // 3. modalOutsideClickHandler ignores clicks while modalPermissionSuspended is active
+    assert.match(rawSource, /modalOutsideClickHandler\s*=\s*\(e\)\s*=>\s*\{\s*if\s*\(isUnloaded\s*\|\|\s*!isDashboardOpen\s*\|\|\s*modalPermissionSuspended\s*\|\|\s*!openHelpId\)\s*return;/);
+  } finally { await h.triggerUnload(); }
+});
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// =========================================================================
+// Phase 4 Round-2 Surgical Closures R2-B4, R2-B5, R2-B6 (T717..T719)
+// =========================================================================
+
+await asyncTest('T717 R2-B4 U3 U4: #ag-consult-toggle-btn invalidates in-flight Assist tab switch so stale Assist IPC cannot steal tab, focus, or render', async () => {
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_r2b4',
+    chatObj: chat100(b100, 'room_r2b4'),
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // Delay Assist tab's getChatFromIndex IPC
+    let releaseAssist = null;
+    const origGetChat = h.Risuai.getChatFromIndex;
+    let holdAssistChat = true;
+    h.Risuai.getChatFromIndex = async (...args) => {
+      if (holdAssistChat) {
+        holdAssistChat = false;
+        await new Promise((r) => { releaseAssist = r; });
+      }
+      return origGetChat(...args);
+    };
+
+    const assistSwitch = h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.ok(typeof releaseAssist === 'function', 'Assist IPC must be in flight');
+
+    // User clicks #ag-consult-toggle-btn while Assist IPC is still pending -> switches back to Logs + opens Export
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-tab-logs').getAttribute('aria-selected'), 'true', 'Consult toggle must switch back to Logs');
+    const ta = h.mockDocument.getElementById('ag-consult-ta');
+    assert.ok(ta, 'Export textarea must be visible');
+    ta.focus();
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-consult-ta');
+
+    const rendersBeforeStale = h.getRenderCount();
+    releaseAssist();
+    await assistSwitch;
+    await h.flushMicrotasks(60);
+
+    assert.equal(h.getRenderCount(), rendersBeforeStale, 'Stale Assist completion must trigger 0 extra renders');
+    assert.equal(h.mockDocument.getElementById('ag-tab-logs').getAttribute('aria-selected'), 'true', 'Active tab must remain Logs');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-consult-ta', 'Focus must remain on #ag-consult-ta');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T718 R2-B5 U7: custom LTM Save/Clear revision guard preserves mid-flight typing and suppresses stale restore/render/toast after close', async () => {
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_r2b5',
+    chatObj: chat100(b100, 'room_r2b5'),
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    let holdSave = false;
+    let releaseSave = null;
+    const origSetItem = h.Risuai.pluginStorage.setItem;
+    h.Risuai.pluginStorage.setItem = async (...args) => {
+      if (holdSave) {
+        holdSave = false;
+        await new Promise((r) => { releaseSave = r; });
+      }
+      return origSetItem(...args);
+    };
+
+    // (a) Save in flight -> user types newer markers before save completes -> newer draft MUST survive
+    const ta1 = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    ta1.value = '<MarkerA>';
+    await ta1.dispatch('input', { value: '<MarkerA>' });
+    holdSave = true;
+    const savePromise = h.mockDocument.getElementById('ag-assist-save-custom-ltm').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.ok(typeof releaseSave === 'function', 'Save must be in flight');
+    ta1.value = '<MarkerA>\n<NewerMarker>';
+    await ta1.dispatch('input', { value: '<MarkerA>\n<NewerMarker>' });
+    releaseSave();
+    releaseSave = null;
+    await savePromise;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '<MarkerA>\n<NewerMarker>', 'Newer typing during Save must not be overwritten');
+
+    // (b) Clear in flight -> user types newer marker before clear completes -> newer draft MUST survive
+    holdSave = true;
+    const clearBtn = h.mockDocument.getElementById('ag-assist-clear-custom-ltm');
+    assert.ok(clearBtn, 'Clear button must exist after saved rule');
+    const clearPromise = clearBtn.dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.ok(typeof releaseSave === 'function', 'Clear must be in flight');
+    const ta2 = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    ta2.value = '<TypedDuringClear>';
+    await ta2.dispatch('input', { value: '<TypedDuringClear>' });
+    releaseSave();
+    releaseSave = null;
+    await clearPromise;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '<TypedDuringClear>', 'Newer typing during Clear must not be overwritten');
+
+    // (c) Save in flight -> modal closes -> save FAILS -> 0 renders, 0 toast mutations, reopened modal has NO stale closed draft
+    const ta3 = h.mockDocument.getElementById('ag-assist-custom-ltm');
+    ta3.value = '<ClosedStaleDraft>';
+    await ta3.dispatch('input', { value: '<ClosedStaleDraft>' });
+    h.setFailPluginStorageSetReturnFalse(true);
+    holdSave = true;
+    const staleSavePromise = h.mockDocument.getElementById('ag-assist-save-custom-ltm').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.ok(typeof releaseSave === 'function', 'Stale save must be in flight');
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    const rendersAfterClose = h.getRenderCount();
+    const toastsAfterClose = h.toastMutations.length;
+    releaseSave();
+    releaseSave = null;
+    await staleSavePromise;
+    await h.flushMicrotasks(80);
+    h.setFailPluginStorageSetReturnFalse(false);
+    assert.equal(h.getRenderCount(), rendersAfterClose, 'Failed save after close must emit 0 renders');
+    assert.equal(h.toastMutations.length, toastsAfterClose, 'Failed save after close must emit 0 toast mutations');
+
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-assist-custom-ltm').value, '', 'Reopened modal must not surface closed stale draft');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T719 R2-B6 U7: diagnostic jump executes scrollIntoView after general scroll reset so bodyEl.scrollTop stays scrolled to target card', async () => {
+  const t0 = jan200 + 1000;
+  const t1 = jan200 + 4000;
+  const log0 = gemLog100(['Turn 0 user', 'Turn 0 reply', 'Turn 1 user'], t0, 'System A ' + 'A'.repeat(400));
+  const log1 = gemLog100(['Turn 0 user', 'Turn 0 reply', 'Turn 1 user', 'Turn 1 reply', 'Turn 2 user'], t1, 'System B changed ' + 'B'.repeat(400));
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_r2b6',
+    chatObj: chat100(['Turn 0 user', 'Turn 0 reply', 'Turn 1 user', 'Turn 1 reply', 'Turn 2 user'], 'room_r2b6'),
+    fetchLogs: [log1, log0],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // Instrument querySelector so [data-assist-module="..."] scrollIntoView sets bodyEl.scrollTop = 1000
+    let scrollCalls = 0;
+    const origQs = h.mockDocument.querySelector.bind(h.mockDocument);
+    h.mockDocument.querySelector = (sel) => {
+      const node = origQs(sel);
+      if (node && typeof sel === 'string' && sel.startsWith('[data-assist-module=')) {
+        node.scrollIntoView = () => {
+          scrollCalls++;
+          const bodyEl = origQs('.ag-body');
+          if (bodyEl) bodyEl.scrollTop = 1000;
+        };
+      }
+      return node;
+    };
+
+    const head = h.mockDocument.querySelectorAll('.ag-item-head')[0];
+    assert.ok(head);
+    if (head.getAttribute('aria-expanded') !== 'true') {
+      await head.dispatch('click');
+      await h.flushMicrotasks(40);
+    }
+    const jumpBtn = h.mockDocument.querySelectorAll('.ag-diag-jump-assist-btn')[0] || h.mockDocument.querySelectorAll('.ag-diag-enable-assist-btn')[0];
+    assert.ok(jumpBtn);
+    await jumpBtn.dispatch('click');
+    await h.flushMicrotasks(80);
+
+    assert.equal(scrollCalls, 1, 'scrollIntoView must be called once for diagnostic jump');
+    assert.equal(origQs('.ag-body').scrollTop, 1000, 'bodyEl.scrollTop must remain 1000 after jump (not reset back to 0)');
+    assert.ok(
+      h.mockDocument.activeElement?.getAttribute?.('data-assist-module') ||
+      h.mockDocument.activeElement?.id?.startsWith('ag-assist-mod-'),
+      'Target card or active control must receive focus'
+    );
+
+    // One-shot consumed: collapsing manual group and triggering unrelated re-render does not call scrollIntoView again or re-open
+    const manualDet = h.mockDocument.getElementById('ag-assist-group-manual');
+    manualDet.open = false;
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(scrollCalls, 1, 'Jump target must be consumed after one render');
+    assert.equal(h.mockDocument.getElementById('ag-assist-group-manual').open, false, 'Manual collapse persists');
+  } finally { await h.triggerUnload(); }
+});
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// PocketRisu Model Preset stale-CBS fallback (T720–T721)
+test('T720: resolveAssistModelContext detects stale PocketRisu legacy CBS via observedModelHint while preserving real model switches & same-model canonical match', () => {
+  const mkEntry = (model, format, observedModelHint) => ({
+    isError: false,
+    isLikelyMain: true,
+    chatKey: 'charP:roomP',
+    model,
+    format,
+    observedModelHint,
+  });
+  const cfg = { enabled: true, modelScope: 'gemini' };
+
+  // 1) Legacy db.aiModel=gemini-3-flash-preview vs Model Preset HTTP=gemini-4-carbon
+  const s1 = { mainHistory: [mkEntry('gemini-4-carbon', 'gemini', 'gemini-3-flash-preview')] };
+  const c1 = core.resolveAssistModelContext(s1, 'charP:roomP', null, {
+    modelHint: 'gemini-3-flash-preview',
+    formatHint: 'gemini',
+  });
+  assert.equal(c1.model, 'gemini-4-carbon');
+  assert.equal(c1.format, 'gemini');
+  assert.equal(c1.source, 'chat_history');
+  assert.equal(c1.isGemini, true);
+  const e1 = core.evaluateAssistEligibility(cfg, 'charP:roomP', c1);
+  assert.equal(e1.active, true);
+  assert.ok(e1.label.includes('gemini-4-carbon'), `Expected gemini-4-carbon in label, got ${e1.label}`);
+  assert.equal(e1.label.includes('gemini-3-flash-preview'), false, 'Stale legacy CBS model must not appear in eligibility label');
+
+  // 2) Non-Gemini legacy db.aiModel=claude-opus-4 vs Gemini 4 Model Preset -> recovers from false non_gemini_skipped
+  const s2 = { mainHistory: [mkEntry('gemini-4-carbon', 'gemini', 'claude-opus-4')] };
+  const c2 = core.resolveAssistModelContext(s2, 'charP:roomP', null, {
+    modelHint: 'claude-opus-4',
+    formatHint: 'anthropic',
+  });
+  assert.equal(c2.model, 'gemini-4-carbon');
+  assert.equal(c2.format, 'gemini');
+  assert.equal(c2.source, 'chat_history');
+  assert.equal(c2.isGemini, true);
+  const e2 = core.evaluateAssistEligibility(cfg, 'charP:roomP', c2);
+  assert.equal(e2.active, true);
+  assert.equal(e2.reason, 'gemini_matched');
+
+  // 3) Gemini legacy db.aiModel=gemini-3-flash-preview vs Claude Model Preset -> safely skips Gemini assist
+  const s3 = { mainHistory: [mkEntry('claude-opus-4', 'anthropic', 'gemini-3-flash-preview')] };
+  const c3 = core.resolveAssistModelContext(s3, 'charP:roomP', null, {
+    modelHint: 'gemini-3-flash-preview',
+    formatHint: 'gemini',
+  });
+  assert.equal(c3.model, 'claude-opus-4');
+  assert.equal(c3.format, 'anthropic');
+  assert.equal(c3.source, 'chat_history');
+  assert.equal(c3.isKnownNonGemini, true);
+  const e3 = core.evaluateAssistEligibility(cfg, 'charP:roomP', c3);
+  assert.equal(e3.active, false);
+  assert.equal(e3.reason, 'non_gemini_skipped');
+
+  // 4) Equivalent model naming (prefix/display whitespace vs HTTP slug) stays runtime_cbs
+  const s4 = { mainHistory: [mkEntry('gemini-3-flash-preview', 'gemini', 'Gemini 3 Flash Preview')] };
+  const c4 = core.resolveAssistModelContext(s4, 'charP:roomP', null, {
+    modelHint: 'Gemini 3 Flash Preview',
+    formatHint: 'gemini',
+  });
+  assert.equal(c4.source, 'runtime_cbs');
+  assert.equal(c4.isGemini, true);
+  const s4b = { mainHistory: [mkEntry('gemini-3-flash-preview', 'gemini', 'models/gemini-3-flash-preview')] };
+  const c4b = core.resolveAssistModelContext(s4b, 'charP:roomP', null, {
+    modelHint: 'models/gemini-3-flash-preview',
+    formatHint: 'gemini',
+  });
+  assert.equal(c4b.source, 'runtime_cbs');
+
+  // 5) Negative control: genuine legacy switch Gemini -> Claude (observedModelHint was gemini-4-carbon) switches immediately
+  const s5 = { mainHistory: [mkEntry('gemini-4-carbon', 'gemini', 'gemini-4-carbon')] };
+  const c5 = core.resolveAssistModelContext(s5, 'charP:roomP', null, {
+    modelHint: 'claude-sonnet-5.5',
+    formatHint: 'anthropic',
+  });
+  assert.equal(c5.source, 'runtime_cbs');
+  assert.equal(c5.isKnownNonGemini, true);
+
+  // 6) Negative control: empty observedModelHint (e.g. boot backfill) never overrides live CBS switch
+  const s6 = { mainHistory: [mkEntry('gemini-4-carbon', 'gemini', '')] };
+  const c6 = core.resolveAssistModelContext(s6, 'charP:roomP', null, {
+    modelHint: 'claude-sonnet-5.5',
+    formatHint: 'anthropic',
+  });
+  assert.equal(c6.source, 'runtime_cbs');
+  assert.equal(c6.isKnownNonGemini, true);
+});
+
+await asyncTest('T721: runtime wave>=1 post-turn scan records fresh CBS hint for assist-OFF PocketRisu Model Preset while wave=0 boot backfill stays unstamped', async () => {
+  const t0 = jan200 + 1000;
+  const t1 = jan200 + 6000;
+  const t2 = jan200 + 12000;
+  const gem4Url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const mkGem4Log = (lines, ts, sys) => gemLog100(lines, ts, sys, {
+    url: gem4Url,
+    response: JSON.stringify({
+      modelVersion: 'gemini-4-carbon',
+      usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: 18000, candidatesTokenCount: 220 },
+    }),
+  });
+  const sysText = 'PocketRisu Model Preset System Prompt ' + 'P'.repeat(300);
+  const lines0 = ['Preset turn 0 user', 'Preset turn 0 reply', 'Preset turn 1 user'];
+  const lines1 = [...lines0, 'Preset turn 1 reply', 'Preset turn 2 user'];
+  const lines2 = [...lines1, 'Preset turn 2 reply', 'Preset turn 3 user'];
+
+  let mockCbsModel = 'gemini-3-flash-preview';
+  let mockCbsFormat = 'gemini';
+
+  const h = createUxHarness({
+    chaId: 'char1',
+    chatId: 'room_preset_cbs',
+    chatObj: chat100(lines0, 'room_preset_cbs'),
+    fetchLogs: [mkGem4Log(lines0, t0, sysText)],
+  });
+  h.Risuai.parseRisuChat = async (tpl) => {
+    const s = String(tpl || '');
+    if (s.includes('\x1e')) return `Master\x1e${mockCbsModel}\x1e${mockCbsModel}\x1e${mockCbsFormat}\x1e128000`;
+    return s;
+  };
+  try {
+    // (a) Boot (wave 0) ingests backfill WITHOUT stamping observedModelHint -> opening Assist tab still sees live CBS
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: true });
+    await h.flushMicrotasks(120);
+    const htmlAfterBootBackfill = h.mockDocument.body.innerHTML;
+    assert.ok(htmlAfterBootBackfill.includes('gemini-3-flash-preview'), 'Wave 0 backfill must not stamp observedModelHint');
+
+    // Turn assist back OFF to test assist-OFF post-turn wave>=1 scan path
+    await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: false });
+    await h.flushMicrotasks(100);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // (b) New turn arrives while assist is OFF -> output hook triggers wave 1 scan -> stamps fresh CBS hint
+    h.setChatObj(chat100(lines1, 'room_preset_cbs'));
+    h.setFetchLogs([mkGem4Log(lines1, t1, sysText), mkGem4Log(lines0, t0, sysText)]);
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(120);
+
+    // (c) Reopen Assist tab & enable -> must display actual HTTP model gemini-4-carbon (not gemini-3-flash-preview)
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: true });
+    await h.flushMicrotasks(120);
+    const htmlAfterWave1 = h.mockDocument.body.innerHTML;
+    assert.ok(htmlAfterWave1.includes('활성 · Gemini (gemini-4-carbon)'), 'Assist tab must resolve real Gemini 4 model after wave 1 scan');
+    assert.equal(htmlAfterWave1.includes('gemini-3-flash-preview'), false, 'Stale legacy CBS model must disappear once observedModelHint matches');
+
+    // (d) User changes legacy db.aiModel to non-Gemini claude-opus-4 while keeping Gemini 4 Model Preset + assist OFF
+    await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: false });
+    await h.flushMicrotasks(100);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    mockCbsModel = 'claude-opus-4';
+    mockCbsFormat = 'anthropic';
+    h.setChatObj(chat100(lines2, 'room_preset_cbs'));
+    h.setFetchLogs([mkGem4Log(lines2, t2, sysText), mkGem4Log(lines1, t1, sysText), mkGem4Log(lines0, t0, sysText)]);
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(120);
+
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: true });
+    await h.flushMicrotasks(120);
+    const htmlAfterNonGemLegacy = h.mockDocument.body.innerHTML;
+    assert.ok(htmlAfterNonGemLegacy.includes('활성 · Gemini (gemini-4-carbon)'), 'Fresh wave>=1 CBS must prevent false non_gemini_skipped when legacy db.aiModel changes to Claude');
+    assert.equal(htmlAfterNonGemLegacy.includes('비-Gemini 스킵'), false, 'Must not falsely skip Gemini 4 Model Preset');
+  } finally { await h.triggerUnload(); }
+});
+console.log('\nALL ' + passed + ' TESTS PASSED!');
