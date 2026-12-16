@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 2.0.0
+//@version 2.0.1
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.0.0
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.0.1
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '2.0.0';
+  const PLUGIN_VERSION = '2.0.1';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -23340,8 +23340,10 @@
 
     const onboardingNote = !entry ? '이 방에서 한 턴 대화하면 캐시 상태를 확인할 수 있어요.' : '';
     let readNote = '';
+    let arrivalState = 'none';
     if (entry) {
       const arrival = deriveUsageArrival(entry, nowMs);
+      arrivalState = arrival.state;
       if (arrival.state === 'pending') {
         readNote = arrival.label;
       } else if (projection.hit === null) {
@@ -23354,6 +23356,15 @@
     }
     const progressNote = !provider && samplePhase && entry && (projection.hit === null || projection.read === null)
       ? '실측값이 제공된 턴만 집계합니다.'
+      : '';
+    const isMissingRead = Boolean(
+      !provider && entry && arrivalState === 'unavailable' &&
+      projection.hit === null && projection.readEvidence === 'missing' && !entry.usageSuspicious
+    );
+    const manualAssistHint = isMissingRead
+      ? (samplePhase
+          ? '프록시·스트리밍 미지원이나 아직 캐시가 0%인 방에서는 자동 보정이 대기합니다. 전문가 모드 [캐시 보정]에서 수동으로 켜면 바로 작동합니다.'
+          : '서버 실측이 없어도 전문가 모드 [캐시 보정]에서 수동 보정을 바로 켤 수 있습니다.')
       : '';
 
     const pairedTokens = Number.isFinite(tail?.tokens) && tail.tokens >= 0
@@ -23398,6 +23409,7 @@
       tailLevel,
       readNote,
       progressNote,
+      manualAssistHint,
       onboardingNote,
       time: ttl?.label || '아직 측정되지 않았습니다.',
       percent,
@@ -23785,7 +23797,8 @@
         pendingTimers.delete(usageRefreshTimerId);
         usageRefreshTimerId = null;
       }
-      if (!isDashboardOpen || activeTab !== 'logs' || !rows?.length) return;
+      const isSimpleViewOpen = assistConfig.v2.view === 'simple';
+      if (!isDashboardOpen || (!isSimpleViewOpen && activeTab !== 'logs') || !rows?.length) return;
       const now = Date.now();
       let earliest = Infinity;
       for (const row of rows) {
@@ -23795,7 +23808,7 @@
       if (Number.isFinite(earliest)) {
         usageRefreshTimerId = scheduleTimer(() => {
           usageRefreshTimerId = null;
-          if (isDashboardOpen && activeTab === 'logs') renderDashboard();
+          if (isDashboardOpen && (assistConfig.v2.view === 'simple' || activeTab === 'logs')) renderDashboard();
         }, Math.max(1, earliest - now));
       }
     }
@@ -24433,9 +24446,10 @@
       if (!(await selectionPairMatches(ci, chi, ch, chatId))) return null;
       const globalLore = verifiedLoreArray('globalLore', current?.chaId === charId ? current : null, byIndex);
       const localLore = verifiedLoreArray('localLore', fetched, currentChat, indexedChat);
+      const charModules = Array.isArray(ch?.modules) ? ch.modules : (current?.chaId === charId && Array.isArray(current.modules) ? current.modules : null);
       return {
         ci, chi, charId, chatId,
-        globalLore, localLore,
+        globalLore, localLore, charModules,
         key: `${charId}:${chatId}`,
         pair: `${ci}:${chi}`,
         charName: String(ch.nickname || ch.name || '').trim(),
@@ -24478,6 +24492,7 @@
         if (!verified || verified.pair !== initial.pair || verified.key !== initial.key) return null;
         verified.globalLore ??= initial.globalLore;
         verified.localLore ??= initial.localLore;
+        verified.charModules ??= initial.charModules;
         // Configuration saves also resolve the selected room when assist is disabled.
         return await isRequestRoomCurrent(verified, false) ? verified : null;
       } catch {
@@ -24566,11 +24581,117 @@
       }
     }
 
-    async function fetchLorebookEntriesSafe(room) {
+    function hasUnmatchedLoreCandidateText(messages, snapshotLore, charName, userName) {
+      if (!Array.isArray(messages) || messages.length === 0) return false;
+      const struct = analyzePromptStructure(messages, null);
+      const matchers = Array.isArray(snapshotLore) && snapshotLore.length > 0
+        ? buildLoreMatchersList(snapshotLore, charName, userName)
+        : [];
+      const alwaysBodies = [];
+      if (Array.isArray(snapshotLore)) {
+        for (const lb of snapshotLore) {
+          if (!lb || lb.mode === 'folder' || lb.enabled === false || typeof lb.content !== 'string') continue;
+          if (hasDontActivateLoreDecorator(lb.content) || !isAlwaysActiveLorebook(lb)) continue;
+          const b = normalizeLoreBodyForOverlap(lb, charName, userName);
+          if (b && b.replace(/\s+/g, '').length >= 16) alwaysBodies.push(b);
+        }
+      }
+      for (const it of struct.items) {
+        if (
+          !it || it.removed ||
+          !(it.region === 'pre' || (it.region === 'post' && it.role === 'system')) ||
+          it.isNewChat || it.isGreeting || it.isExample || it.hasMultimodals ||
+          typeof it.msg?.content !== 'string'
+        ) continue;
+        let residual = it.msg.content.replace(/\r\n?/g, '\n');
+        if (residual.replace(/\s+/g, '').length < 16) continue;
+        const isStandalone = it.origIdx > 0 || it.region === 'post';
+        if (matchers.length > 0) {
+          const spans = [];
+          for (const m of matchers) {
+            const hit = findLoreSpanInText(residual, m, spans, { isStandalone });
+            if (hit) spans.push({ start: hit.start, end: hit.end });
+          }
+          if (spans.length > 0) {
+            spans.sort((a, b) => a.start - b.start);
+            residual = removeSpansPreservingSeam(residual, spans);
+          }
+        }
+        if (alwaysBodies.length > 0 && residual.replace(/\s+/g, '').length >= 16) {
+          const trimmed = residual.trim();
+          if (alwaysBodies.some((b) => trimmed === b)) residual = '';
+        }
+        if (residual.replace(/\s+/g, '').length >= 16) return true;
+      }
+      return false;
+    }
+
+    function mergeRoomAndModuleLorebooks(snapshotLore, currentList, charId) {
+      const base = Array.isArray(snapshotLore) ? snapshotLore : [];
+      if (!Array.isArray(currentList) || currentList.length === 0) return base;
+      if (charId && currentList.some((lb) => lb?.chaId && lb.chaId !== charId)) return base;
+      const normBody = (lb) => String(lb?.content || '').replace(/\r\n?/g, '\n').trim();
+      const isWitness = (lb) => Boolean(lb && lb.mode !== 'folder' && lb.enabled !== false && typeof lb.content === 'string' && normBody(lb).length > 0);
+      const needCounts = new Map();
+      for (const lb of base) {
+        if (!isWitness(lb)) continue;
+        const b = normBody(lb);
+        needCounts.set(b, (needCounts.get(b) || 0) + 1);
+      }
+      const extras = [];
+      const seenModKeys = new Set();
+      for (const lb of currentList) {
+        if (!isWitness(lb)) continue;
+        const b = normBody(lb);
+        const need = needCounts.get(b) || 0;
+        if (need > 0) {
+          if (need === 1) needCounts.delete(b);
+          else needCounts.set(b, need - 1);
+          continue;
+        }
+        const stripped = stripLoreDecorators(lb.content);
+        const modId = `mod_${fullHashWithLen(stripped || b)}`;
+        const dedupeKey = `${modId}|${lb.alwaysActive ? 1 : 0}|${getLoreKeyString(lb)}`;
+        if (seenModKeys.has(dedupeKey)) continue;
+        seenModKeys.add(dedupeKey);
+        extras.push({
+          ...lb,
+          id: modId,
+          comment: '외부 모듈 로어북',
+          chaId: undefined,
+        });
+      }
+      if (needCounts.size > 0) return base;
+      return extras.length > 0 ? [...base, ...extras] : base;
+    }
+
+    async function fetchLorebookEntriesSafe(room, opts) {
       try {
-        // Prefer the verified snapshot. The separate current-room API has no room parameter.
+        // Prefer the verified snapshot; only probe unpinned current-room API for external modules when needed and witness-verified.
         if (room?.globalLore || room?.localLore) {
-          return [...(room.globalLore || []), ...(room.localLore || [])];
+          const snapshotLore = [...(room.globalLore || []), ...(room.localLore || [])];
+          const hasExplicitModules = Boolean(
+            (Array.isArray(room?.chatObj?.modules) && room.chatObj.modules.length > 0) ||
+            (Array.isArray(room?.charModules) && room.charModules.length > 0)
+          );
+          const shouldProbeModules = Boolean(
+            opts?.includeCurrentModules ||
+            hasExplicitModules ||
+            (Array.isArray(room?.globalLore) &&
+              Array.isArray(opts?.messages) &&
+              hasUnmatchedLoreCandidateText(opts.messages, snapshotLore, opts.charName || room.charName || '', opts.userName || ''))
+          );
+          if (!shouldProbeModules || typeof Risu.getCurrentLorebookEntries !== 'function') {
+            return snapshotLore;
+          }
+          try {
+            const currentList = await Risu.getCurrentLorebookEntries();
+            const stillCurrent = await isRequestRoomCurrent(room, opts?.requireEnabled !== false);
+            if (!stillCurrent || !Array.isArray(currentList)) return snapshotLore;
+            return mergeRoomAndModuleLorebooks(snapshotLore, currentList, room.charId);
+          } catch {
+            return snapshotLore;
+          }
         }
         if (typeof Risu.getCurrentLorebookEntries === 'function') {
           const list = await Risu.getCurrentLorebookEntries();
@@ -25437,7 +25558,14 @@
         const needLore = Boolean(pilotEnabled(room.key) || assistConfig.v2.loreOrderStabilization || assistConfig.v2.multiSection ||
           assistConfig.modules.lorebookAnchor || assistConfig.modules.tailRelocation ||
           genericCorrectionEnabled(assistConfig));
-        const lorebookEntries = needLore ? await fetchLorebookEntriesSafe(room) : null;
+        const lorebookEntries = needLore
+          ? await fetchLorebookEntriesSafe(room, {
+              messages,
+              charName: reqCharName,
+              userName: cbsHints.userName || '',
+              requireEnabled: true,
+            })
+          : null;
         if (needLore && (!(await verifyRequestRoom(room)) ||
             lorebookEntries?.some((lb) => lb?.chaId && lb.chaId !== room.charId))) return messages;
         // Check every current-room IPC boundary and latch
@@ -29456,7 +29584,7 @@
           showTempToast('현재 방을 확인하지 못했습니다.');
           return;
         }
-        const entries = await fetchLorebookEntriesSafe(room);
+        const entries = await fetchLorebookEntriesSafe(room, { includeCurrentModules: true, requireEnabled: false });
         if (!await isRequestRoomCurrent(room, false) || key !== lastKnownChatKey) return;
         const report = scanLorebookPreflight(entries, store.mainHistory, key);
         setLru(loreScanByRoom, key, report, 4);
@@ -29809,18 +29937,24 @@
       loreOrderStabilization:'반복되는 로어북 순서 변화 안정화', pricingPreview:'Gemini 1월 개편 미리보기',
       writeShield:'쓰기 비용 보호 허용 (요청 경로 확인 시에만)', slowReader:'정독 간격을 쓰기 판단에 사용',
     };
-    async function updateV2(key, value) {
+    async function updateV2(key, value, opts) {
       if (v2Busy || isUnloaded || assistPatchBusy) return;
       const roomKey = lastKnownChatKey;
+      const nextExpertTab = key === 'view' && value === 'expert' && typeof opts?.nextTab === 'string' ? opts.nextTab : '';
       if (key === 'view' && assistStorageLoadFailed) {
         assistConfig.v2.view = value;
+        if (nextExpertTab) {
+          activeTab = nextExpertTab;
+          tabNavEpoch++;
+        }
         openHelpId = '';
-        renderDashboard({ focusId: 'ag-v2-view' });
+        renderDashboard({ focusId: nextExpertTab ? `ag-tab-${nextExpertTab}` : 'ag-v2-view' });
         return;
       }
       if (assistStorageLoadFailed) { showTempToast('저장소 보호 중입니다. 전문가 모드에서 확인해 주세요.'); return; }
       v2Busy = true;
       const epoch = assistToggleEpoch;
+      const openEpoch = dashboardOpenEpoch;
       const previous = assistConfig;
       let successToast = '';
       let failed = false;
@@ -29841,6 +29975,10 @@
         if (isUnloaded || assistToggleEpoch !== epoch) return;
         assistConfig = candidate;
         if (key === 'view') {
+          if (nextExpertTab && isDashboardOpen && dashboardOpenEpoch === openEpoch) {
+            activeTab = nextExpertTab;
+            tabNavEpoch++;
+          }
           openHelpId = '';
         } else if (key === 'autopilot') {
           pilotRoom = value ? roomKey : '';
@@ -29877,15 +30015,22 @@
         failed = true;
         v2Registering = false;
         if (!needsReplacer()) await unregisterAssistReplacer();
-        if (key === 'view') assistConfig.v2.view = value;
+        if (key === 'view') {
+          assistConfig.v2.view = value;
+          if (nextExpertTab && isDashboardOpen && dashboardOpenEpoch === openEpoch) {
+            activeTab = nextExpertTab;
+            tabNavEpoch++;
+          }
+        }
         showTempToast(error.message === 'room' ? '현재 방과 보정 허용 설정을 확인해 주세요.' :
           error.message === 'permission' ? '보정 권한을 받지 못해 감시만 계속합니다.' : '설정을 저장하지 못했습니다. 기존 보정을 유지합니다.');
       } finally {
         v2Registering = false;
         v2Busy = false;
         if (isDashboardOpen && !isUnloaded) {
-          renderDashboard(key === 'view' ? { focusId: 'ag-v2-view' } : undefined);
-          if (!failed && successToast) showTempToast(successToast);
+          const sameOpen = dashboardOpenEpoch === openEpoch;
+          renderDashboard(key === 'view' && sameOpen ? { focusId: nextExpertTab ? `ag-tab-${nextExpertTab}` : 'ag-v2-view' } : undefined);
+          if (!failed && successToast && sameOpen) showTempToast(successToast);
         }
       }
     }
@@ -29922,6 +30067,7 @@
         <div class="ag-v2-status" id="ag-v2-status">${escapeHtml(model.status)}
           ${model.readNote ? `<div class="ag-v2-note" id="ag-v2-read-note">${escapeHtml(model.readNote)}</div>` : ''}
           ${model.progressNote ? `<div class="ag-v2-note" id="ag-v2-progress-note">${escapeHtml(model.progressNote)}</div>` : ''}
+          ${model.manualAssistHint ? `<div class="ag-v2-note" id="ag-v2-manual-hint">${escapeHtml(model.manualAssistHint)}</div><div style="margin-top:6px;"><button type="button" class="ag-btn ag-btn-sm" id="ag-v2-open-expert-assist">전문가 수동 보정 열기</button></div>` : ''}
           ${model.writeNote ? `<div class="ag-v2-note" id="ag-v2-write-note">${escapeHtml(model.writeNote)}</div>` : ''}
           ${tailDisplay ? `<div class="${tailCls}" id="ag-v2-tail-note">${escapeHtml(tailDisplay)}</div>` : ''}
         </div>
@@ -29988,6 +30134,7 @@
     function bindV2Controls() {
       const bind = (key, event, fn) => document.getElementById('ag-v2-' + key)?.addEventListener(event, fn);
       bind('view', 'click', () => updateV2('view', assistConfig.v2.view === 'simple' ? 'expert' : 'simple'));
+      bind('open-expert-assist', 'click', () => updateV2('view', 'expert', { nextTab: 'assist' }));
       bind('auto', 'click', () => updateV2('autopilot', !pilotEnabled(lastKnownChatKey)));
       bind('rollback', 'click', () => {
         const key = lastKnownChatKey;
@@ -30015,7 +30162,7 @@
             scanToast = '채팅방이 변경되어 검사 결과를 적용하지 않았습니다.';
             return;
           }
-          const entries = await fetchLorebookEntriesSafe(room);
+          const entries = await fetchLorebookEntriesSafe(room, { includeCurrentModules: true, requireEnabled: false });
           if (isUnloaded || !isDashboardOpen || myScanEpoch !== v2ScanEpoch) return;
           const ch = typeof Risu.getCharacterFromIndex === 'function'
             ? await Risu.getCharacterFromIndex(room.ci) : await Risu.getCharacter?.();
@@ -30434,7 +30581,10 @@
           }
         } catch {}
       }
-      refreshPendingUsageLabels(visibleLogs);
+      const pendingRefreshRows = assistConfig.v2.view === 'simple'
+        ? verifiedRoomRows(store.mainHistory, lastKnownChatKey).slice(0, 1)
+        : visibleLogs;
+      refreshPendingUsageLabels(pendingRefreshRows);
 
       // 포커스 복원 트랜잭션 (진단 점프 -> 명시적 타깃 -> 오픈 최초 1회 제목 -> 이전 활성 컨트롤 -> 활성 탭/뷰 전환 -> 제목)
       let focusTarget = jumpFocusEl;

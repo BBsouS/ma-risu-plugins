@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.0.0');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.0.0');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.0\.0/);
+  assert.equal(core.PLUGIN_VERSION,'2.0.1');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.0.1');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.0\.1/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.0.0');
+  assert.equal(lines[3], '//@version 2.0.1');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.0\.0/);
+  assert.match(lines[17], /v2\.0\.1/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.0\.0|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.0.0'));
+    assert.doesNotMatch(h1.textContent, /v2\.0\.1|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.0.1'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -34973,6 +34973,506 @@ await asyncTest('T721: runtime wave>=1 post-turn scan records fresh CBS hint for
     const htmlAfterNonGemLegacy = h.mockDocument.body.innerHTML;
     assert.ok(htmlAfterNonGemLegacy.includes('활성 · Gemini (gemini-4-carbon)'), 'Fresh wave>=1 CBS must prevent false non_gemini_skipped when legacy db.aiModel changes to Claude');
     assert.equal(htmlAfterNonGemLegacy.includes('비-Gemini 스킵'), false, 'Must not falsely skip Gemini 4 Model Preset');
+  } finally { await h.triggerUnload(); }
+});
+
+// T722. [v2.0.1] External module normal keyword lorebook M1 promotion when globalLore/localLore exist (incl. empty []) + simultaneous pre-chat mutation (!allBaselineIntact) & inline contents[0]
+await asyncTest('T722: v2.0.1 promotes external module normal keyword lorebooks via M1 even when snapshot lore exists and another pre-chat block mutates on the same turn', async () => {
+  const charLore = { id: 'char_kw_1', key: 'castle', comment: 'Char Castle', constant: false, mode: 'normal', content: '[Char Castle Lore]\nAncient stone fortress standing above the valley.' };
+  const modStandalone = { id: 'ext_mod_storm', key: 'storm', comment: 'Storm Module Secret Title', constant: false, mode: 'normal', content: '[External Module Storm]\nLightning splits the mountain ridge whenever the ritual begins.' };
+  const modInline = { id: 'ext_mod_relic', key: 'relic', comment: 'Relic Module Secret Title', constant: false, mode: 'normal', content: '[External Module Relic]\nThe silver compass points toward buried ruins under the northern sea.' };
+
+  for (const emptySnapshot of [false, true]) {
+    const { h, api, writes } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    try {
+      const globalLore = emptySnapshot ? [] : [charLore];
+      const localLore = [];
+      api.getCharacter = async () => ({ chaId: 'char1', name: 'Hero', chats: [{ id: 'room1' }], globalLore });
+      api.getCharacterFromIndex = async () => ({ chaId: 'char1', name: 'Hero', chats: [{ id: 'room1' }], globalLore });
+      api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore });
+      api.getCurrentLorebookEntries = async () => [...globalLore, ...localLore, modStandalone, modInline];
+
+      const hp = (n) => `Character Description\nHP: ${n}/100\nActive stance: Defensive guard.`;
+      const sysRoot = 'Main system instructions for the fantasy roleplay session.';
+
+      // Turn 1: baseline with HP 100, no module lore active yet
+      const t1In = [
+        sys096(sysRoot),
+        sys096(hp(100)),
+        { role: 'system', memo: 'NewChat', content: '[Start]' },
+        user096('u1'),
+      ];
+      const t1Out = await h.runBeforeRequest(t1In);
+      occurrences096(t1Out, 'HP: 100/100', 1);
+
+      // Turn 2: HP mutates 100->95 (!allBaselineIntact) AND both standalone + inline external module keyword lorebooks activate
+      const t2In = [
+        sys096(`${sysRoot}\n\n${modInline.content}`),
+        sys096(hp(95)),
+        sys096(modStandalone.content),
+        { role: 'system', memo: 'NewChat', content: '[Start]' },
+        user096('u1'),
+        { role: 'assistant', memo: 'a1', removable: true, content: 'A storm gathers.' },
+        user096('u2'),
+      ];
+      const t2Out = await h.runBeforeRequest(t2In);
+      // Both module lorebooks promoted out of pre-chat and appear exactly once in anchored lore block
+      assert.equal(t2Out[0].content.includes('[External Module Relic]'), false, 'Inline module lorebook must be stripped from system[0]');
+      assert.equal(t2Out.some((m) => m.role === 'system' && m.content.includes('[External Module Storm]')), false, 'Standalone module lorebook must be stripped from pre-chat system');
+      occurrences096(t2Out, '[External Module Storm]', 1);
+      occurrences096(t2Out, '[External Module Relic]', 1);
+      // Mutated static HP block stays in pre-chat (never hijacked into M1)
+      assert.equal(t2Out.some((m) => m.role === 'system' && m.content.includes('HP: 95/100')), true, 'Mutated HP static block must remain in pre-chat');
+      assert.equal(joined096(t2Out).includes('Storm Module Secret Title'), false, 'Module lore label must be anonymized');
+      assert.equal(joined096(t2Out).includes('Relic Module Secret Title'), false, 'Inline module lore label must be anonymized');
+      assert.ok(joined096(t2Out).includes('외부 모듈 로어북'), 'Promoted module lore must use safe anonymized label');
+
+      // Storage baseline must contain only the 1 static HP block (module lore NOT absorbed into baselinePreChatHashes)
+      const saved2 = JSON.parse(writes.at(-1)).chatStates['char1:room1'];
+      assert.equal(saved2.baselinePreChatHashes.length, 1, 'Module lore must not be absorbed into baselinePreChatHashes');
+      assert.equal(saved2.loreLedger.length, 2, 'Both external module lorebooks must be anchored in loreLedger');
+      assert.ok(saved2.loreLedger.every((e) => /^lb:id:mod_\d+:[0-9a-f]{8}$/.test(e.key)), 'Module lore ledger keys must use deterministic mod hash IDs');
+      assert.doesNotMatch(writes.at(-1), /ext_mod_storm|ext_mod_relic|Storm Module Secret Title|Relic Module Secret Title/);
+
+      // Turn 3: keywords turn OFF -> pre-chat stays identical to Turn 2, anchored module lorebooks still replayed at u2
+      const t3In = [
+        sys096(sysRoot),
+        sys096(hp(95)),
+        { role: 'system', memo: 'NewChat', content: '[Start]' },
+        user096('u1'),
+        { role: 'assistant', memo: 'a1', removable: true, content: 'A storm gathers.' },
+        user096('u2'),
+        { role: 'assistant', memo: 'a2', removable: true, content: 'The skies clear.' },
+        user096('u3'),
+      ];
+      const t3Out = await h.runBeforeRequest(t3In);
+      assert.equal(t3Out[0].content, t2Out[0].content, 'Pre-chat system[0] must stay byte-identical when module keyword turns OFF');
+      assert.equal(t3Out[1].content, t2Out[1].content, 'Pre-chat system[1] must stay byte-identical when module keyword turns OFF');
+      occurrences096(t3Out, '[External Module Storm]', 1);
+      occurrences096(t3Out, '[External Module Relic]', 1);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+// T723. [v2.0.1] A-B-A cross-room isolation under real >=16-char prompts: Subset Witness rejection & empty-snapshot anonymization/chaId guard
+await asyncTest('T723: v2.0.1 seals A-B-A cross-room lore leakage via subset witness (non-empty snapshot) and chaId + anonymization (empty snapshot)', async () => {
+  const globalA = { id: 'globalA', key: 'zone', comment: 'Room A World', constant: false, mode: 'normal', content: '[Room A Lore]\nPeaceful harbor town under the eastern lighthouse.' };
+  const foreignB = { id: 'foreignB_723', key: 'secret', comment: 'PRIVATE_B_LABEL', constant: false, mode: 'normal', content: '[Shared Trigger Block]\nShared phrase appearing in both rooms for attack probe.' };
+  const foreignChaId = { id: 'foreignCha_723', chaId: 'charB', key: 'secret', comment: 'PRIVATE_CHA_B', constant: false, mode: 'normal', content: '[Shared Trigger Block]\nShared phrase appearing in both rooms for attack probe.' };
+
+  // Case 1: Non-empty snapshotLore -> A-B-A returns room B entries lacking globalA -> subset witness rejects entire currentList
+  {
+    const { h, api, writes } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    try {
+      api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [globalA] });
+      api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [globalA] });
+      api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [] });
+      api.getCurrentLorebookEntries = async () => {
+        h.setActiveRoom(1, 0, 'charB', 'roomB');
+        const list = [foreignB]; // missing globalA!
+        h.setActiveRoom(0, 0, 'char1', 'room1');
+        return list;
+      };
+      const out = await h.runBeforeRequest([
+        sys096('Long system prompt exceeding sixteen characters for real room.'),
+        sys096(globalA.content),
+        sys096(foreignB.content),
+        user096('u1'),
+      ]);
+      occurrences096(out, 'PRIVATE_B_LABEL', 0);
+      occurrences096(out, '[Room A Lore]', 1);
+      // foreignB must NOT be promoted via unverified A-B-A list (stays in pre-chat untouched)
+      assert.equal(out.some((m) => m.role === 'system' && m.content.includes('[Shared Trigger Block]')), true);
+      assert.doesNotMatch(writes.at(-1), /PRIVATE_B_LABEL|foreignB_723/);
+      const saved = JSON.parse(writes.at(-1)).chatStates['char1:room1'];
+      assert.deepEqual(saved.loreLedger.map((e) => e.key), ['lb:id:globalA']);
+    } finally { await h.triggerUnload(); }
+  }
+
+  // Case 2: Empty snapshotLore [] + foreign chaId entry -> rejected completely
+  {
+    const { h, api, writes } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    try {
+      api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [] });
+      api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [] });
+      api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [] });
+      api.getCurrentLorebookEntries = async () => [foreignChaId];
+      const out = await h.runBeforeRequest([
+        sys096('Long system prompt exceeding sixteen characters for real room.'),
+        sys096(foreignChaId.content),
+        user096('u1'),
+      ]);
+      assert.equal(out.some((m) => m.role === 'system' && m.content.includes('[Shared Trigger Block]')), true, 'Mismatched chaId list must be rejected');
+      assert.doesNotMatch(writes.at(-1), /PRIVATE_CHA_B|foreignCha_723/);
+    } finally { await h.triggerUnload(); }
+  }
+
+  // Case 3: Empty snapshotLore [] + untagged A-B-A entry matching room A text -> anonymized ID & label, zero foreign metadata leak
+  {
+    const { h, api, writes } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    try {
+      api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [] });
+      api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [] });
+      api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [] });
+      api.getCurrentLorebookEntries = async () => {
+        h.setActiveRoom(1, 0, 'charB', 'roomB');
+        const list = [foreignB];
+        h.setActiveRoom(0, 0, 'char1', 'room1');
+        return list;
+      };
+      const out = await h.runBeforeRequest([
+        sys096('Long system prompt exceeding sixteen characters for real room.'),
+        sys096(foreignB.content),
+        user096('u1'),
+      ]);
+      occurrences096(out, 'PRIVATE_B_LABEL', 0);
+      occurrences096(out, '[Shared Trigger Block]', 1);
+      assert.doesNotMatch(writes.at(-1), /PRIVATE_B_LABEL|foreignB_723/);
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+// T724. [v2.0.1] Preflight scans (runRoomLoreScan & scanMegaBotPreflight) include witness-verified external module lorebooks and reject A-B-A contamination (distinguishable counts & dynamic rolls)
+await asyncTest('T724: v2.0.1 preflight scans include verified external module lorebooks and reject A-B-A mismatched lists', async () => {
+  const charBase = { id: 'base_char_1', key: 'world', comment: 'World Base', alwaysActive: true, content: 'Static base worldbook entry.' };
+  const modDynamic = { id: 'mod_roll_1', key: 'dice', comment: 'SECRET_MOD_NAME', alwaysActive: true, content: 'Dynamic roll module {{roll::20}} with active counter.' };
+  const h = createUxHarness({
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        schemaVersion: 1,
+        config: { ...core.createDefaultAssistConfig(), v2: { ...core.createDefaultAssistConfig().v2, view: 'expert' } },
+        chatStates: {},
+      }),
+    },
+    chatObj: { ...chat100(), localLore: [charBase] },
+  });
+  let currentEntries = [charBase, modDynamic];
+  h.sandbox.Risuai.getCurrentLorebookEntries = async () => currentEntries;
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    // 1) MegaBot preflight (#ag-v2-scan) + Room Lore preflight (#ag-v1-scan-lore) with verified module lorebook
+    await h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(120);
+    await h.mockDocument.getElementById('ag-v1-scan-lore').dispatch('click');
+    await h.flushMicrotasks(120);
+    const htmlWithMod = h.mockDocument.body.innerHTML;
+    assert.ok(htmlWithMod.includes('2개 검사'), 'MegaBot preflight must count both localLore and verified module lorebook');
+    assert.ok(htmlWithMod.includes('주사위 1개'), 'MegaBot preflight must count verified module roll');
+    assert.ok(htmlWithMod.includes('위험 1건'), 'runRoomLoreScan must count verified module dynamic roll');
+    assert.equal(htmlWithMod.includes('SECRET_MOD_NAME'), false, 'Module lorebook comment must stay anonymized in UI');
+
+    // 2) Discriminating negative control: A-B-A returns TWO foreign roll entries (missing charBase) -> rejected by subset witness!
+    // Must report 1 entry & 0 dynamic rolls (NOT 2 entries / 2 foreign rolls!) on BOTH scan buttons.
+    currentEntries = [
+      { id: 'foreign_b1', key: 'other1', comment: 'PRIVATE_B_PREFLIGHT_1', alwaysActive: true, content: 'Foreign {{roll::100}} entry one.' },
+      { id: 'foreign_b2', key: 'other2', comment: 'PRIVATE_B_PREFLIGHT_2', alwaysActive: true, content: 'Foreign {{roll::50}} entry two.' },
+    ];
+    await h.mockDocument.getElementById('ag-v2-scan').dispatch('click');
+    await h.flushMicrotasks(120);
+    await h.mockDocument.getElementById('ag-v1-scan-lore').dispatch('click');
+    await h.flushMicrotasks(120);
+    const htmlRejected = h.mockDocument.body.innerHTML;
+    assert.ok(htmlRejected.includes('1개 검사'), 'Mismatched A-B-A lore list must be rejected by subset witness (1 verified localLore only)');
+    assert.equal(htmlRejected.includes('2개 검사'), false, 'Foreign 2-entry A-B-A list must not replace verified 1-entry localLore');
+    assert.ok(htmlRejected.includes('주사위 0개'), 'MegaBot preflight must report 0 rolls after A-B-A rejection');
+    assert.ok(htmlRejected.includes('위험 0건'), 'runRoomLoreScan must report 0 high-risk dynamic rolls after A-B-A rejection');
+    assert.equal(htmlRejected.includes('PRIVATE_B_PREFLIGHT'), false);
+  } finally { await h.triggerUnload(); }
+});
+
+// T725. [v2.0.1] Simple View missing-read actionable manualAssistHint + one-click Expert Assist jump (normal & storage-locked)
+await asyncTest('T725: v2.0.1 surfaces manualAssistHint on missing read without altering readNote/progressNote and jumps directly to Expert Assist tab', async () => {
+  const missingEntry = {
+    ...request200, ts: jan200,
+    usage: { found: true, promptTokens: 10000, cachedTokens: null, hitPct: null, cacheEvidence: { read: 'missing', write: 'missing', input: 'reported', ratioEligible: false } },
+  };
+  const mObserve = core.buildSimpleDashboardModel({ entry: missingEntry, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [] } });
+  assert.match(mObserve.readNote, /읽기 토큰 미제공/);
+  assert.equal(mObserve.progressNote, '실측값이 제공된 턴만 집계합니다.');
+  assert.equal(mObserve.hit, '—');
+  assert.match(mObserve.manualAssistHint, /자동 보정이 대기합니다.*전문가 모드 \[캐시 보정\]/);
+
+  const mOff = core.buildSimpleDashboardModel({ entry: missingEntry, nowMs: jan200 + 60000, state: { phase: 'OFF', observations: [] } });
+  assert.match(mOff.manualAssistHint, /전문가 모드 \[캐시 보정\]/);
+
+  // Negative controls: pending, invalid, reported 0%, provider_miss -> manualAssistHint must be empty
+  const mPending = core.buildSimpleDashboardModel({
+    entry: { ...request200, ts: jan200, firstSeenBodyTs: jan200, streamRequested: true, usage: { found: false, mode: 'empty' } },
+    nowMs: jan200 + 1000,
+    state: { phase: 'OBSERVE', observations: [] },
+  });
+  assert.equal(mPending.manualAssistHint, '');
+  const mInvalid = core.buildSimpleDashboardModel({ entry: { ...missingEntry, usageSuspicious: true }, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [] } });
+  assert.equal(mInvalid.manualAssistHint, '');
+  const mZero = core.buildSimpleDashboardModel({
+    entry: { ...request200, ts: jan200, usage: { found: true, promptTokens: 10000, cachedTokens: 0, hitPct: 0, cacheEvidence: { read: 'reported', write: 'missing', input: 'reported', ratioEligible: true } } },
+    nowMs: jan200 + 60000,
+    state: { phase: 'OBSERVE', observations: [] },
+  });
+  assert.equal(mZero.manualAssistHint, '');
+
+  // DOM click test (normal + storage-locked): clicking #ag-v2-open-expert-assist switches to Expert view AND activates Assist tab
+  for (const corruptStorage of [false, true]) {
+    const missingLog = {
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      status: 200,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sys100 }] },
+        contents: b100.map((txt, idx) => ({ role: idx % 2 === 0 ? 'user' : 'model', parts: [{ text: txt }] })),
+      }),
+      response: JSON.stringify({
+        modelVersion: 'gemini-4-carbon',
+        candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+        usageMetadata: { promptTokenCount: 12000, candidatesTokenCount: 40 },
+      }),
+      timestamp: jan200,
+    };
+    const h = createUxHarness({
+      startNow: jan200 + 60000,
+      initialArgs: { show_floating: 'off' },
+      initialPluginStorage: corruptStorage ? { anchan_cache_guard_assist_v1: '{BROKEN_JSON' } : {},
+      fetchLogs: [missingLog],
+    });
+    try {
+      await h.bootSettle();
+      await h.openDashboard();
+      const hintEl = h.mockDocument.getElementById('ag-v2-manual-hint');
+      const jumpBtn = h.mockDocument.getElementById('ag-v2-open-expert-assist');
+      assert.ok(hintEl && hintEl.textContent.includes('전문가 모드'), 'Simple View must render manualAssistHint');
+      assert.ok(jumpBtn && jumpBtn.textContent.includes('전문가 수동 보정 열기'), 'Simple View must render one-click jump button');
+      assert.equal(h.mockDocument.querySelector('[role="dialog"]')?.getAttribute('data-view'), 'simple', 'Initially in Simple View');
+      await jumpBtn.dispatch('click');
+      await h.flushMicrotasks(120);
+      assert.equal(h.mockDocument.querySelector('[role="dialog"]')?.getAttribute('data-view'), 'expert', 'Must switch to Expert View after clicking jump button');
+      assert.equal(h.mockDocument.getElementById('ag-v2-view')?.getAttribute('aria-pressed'), 'true', 'View toggle must reflect Expert View');
+      assert.equal(h.mockDocument.getElementById('ag-tab-assist')?.getAttribute('aria-selected'), 'true', 'Assist tab must be active after one-click jump');
+      assert.ok(h.mockDocument.getElementById('ag-assist-enabled'), 'Manual assist toggle must be rendered immediately');
+    } finally { await h.triggerUnload(); }
+  }
+});
+
+// T726. [v2.0.1] Simple View pending usage timer refreshes automatically on USAGE_WAIT_MS expiry even when activeTab !== 'logs'
+await asyncTest('T726: v2.0.1 refreshes Simple View automatically when pending usage wait expires even if Expert activeTab is not logs', async () => {
+  const t0 = jan200;
+  const opaqueLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:streamGenerateContent',
+    status: 200,
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: sys100 }] },
+      contents: b100.map((txt, idx) => ({ role: idx % 2 === 0 ? 'user' : 'model', parts: [{ text: txt }] })),
+    }),
+    response: 'Streamed Fetch',
+    timestamp: t0,
+  };
+  const h = createUxHarness({
+    startNow: t0 + 1000,
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [opaqueLog],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    // Switch to Expert Assist tab and back to Simple so activeTab === 'assist' while in Simple View
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.ok(h.mockDocument.getElementById('ag-v2-read-note')?.textContent.includes('집계 대기 중'), 'Simple View initially shows pending state');
+    assert.equal(h.mockDocument.getElementById('ag-v2-manual-hint'), null, 'manualAssistHint stays hidden while pending');
+    // Advance virtual clock past 25s USAGE_WAIT_MS and fire scheduled timer
+    h.advanceTime(26000);
+    await h.flushMicrotasks(80);
+    assert.ok(h.mockDocument.getElementById('ag-v2-read-note')?.textContent.includes('읽기 토큰 미제공'), 'Simple View must auto-refresh to missing read after 25s expiry');
+    assert.ok(h.mockDocument.getElementById('ag-v2-manual-hint'), 'manualAssistHint must appear automatically after pending wait expires');
+  } finally { await h.triggerUnload(); }
+});
+
+// T727. [v2.0.1 Signoff B1..B4] IPC rejection fallback, multiset duplicate-body witness, shared-ID module promotion & strict missing-read hint guard
+await asyncTest('T727: v2.0.1 preserves verified snapshot on IPC reject (B1), enforces multiset witness (B2), promotes shared-ID modules (B3) and gates manualAssistHint on readEvidence===missing (B4)', async () => {
+  // B1: Inline room lore anchored on Turn 1; getCurrentLorebookEntries rejects on Turn 2 -> verified snapshot preserved (exact 1 copy, no duplicate)
+  {
+    const inlineRoomLore = { id: 'room_inline_b1', key: 'harbor', comment: 'Harbor Room Lore', constant: false, mode: 'normal', content: '[Room Inline Harbor]\nStone pier stretching into the calm autumn bay.' };
+    const { h, api } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    let rejectProbe = false;
+    api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [inlineRoomLore] });
+    api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [inlineRoomLore] });
+    api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [] });
+    api.getCurrentLorebookEntries = async () => {
+      if (rejectProbe) throw new Error('IPC rejected');
+      return [inlineRoomLore];
+    };
+    try {
+      const sysRoot = 'Main fantasy world prompt exceeding sixteen characters.';
+      const t1 = await h.runBeforeRequest([
+        sys096(`${sysRoot}\n\n${inlineRoomLore.content}`),
+        { role: 'system', memo: 'NewChat', content: '[Start]' },
+        user096('u1'),
+      ]);
+      occurrences096(t1, '[Room Inline Harbor]', 1);
+      rejectProbe = true;
+      const t2 = await h.runBeforeRequest([
+        sys096(`${sysRoot}\n\n${inlineRoomLore.content}`),
+        { role: 'system', memo: 'NewChat', content: '[Start]' },
+        user096('u1'),
+        { role: 'assistant', memo: 'a1', removable: true, content: 'Waves lap.' },
+        user096('u2'),
+      ]);
+      occurrences096(t2, '[Room Inline Harbor]', 1);
+      assert.equal(t2[0].content.includes('[Room Inline Harbor]'), false, 'B1: verified snapshot must still strip inline lore when module IPC rejects');
+    } finally { await h.triggerUnload(); }
+  }
+
+  // B2: Duplicate-body global+local snapshot entries -> A-B-A returning only 1 copy + foreign lore MUST be rejected by 1-to-1 multiset witness
+  {
+    const sharedBody = '[Duplicate Room Lore]\nIdentical text held in both global and local lorebooks.';
+    const gEntry = { id: 'g_dup', key: 'k1', comment: 'Global Dup', constant: false, mode: 'normal', content: sharedBody };
+    const lEntry = { id: 'l_dup', key: 'k2', comment: 'Local Dup', constant: false, mode: 'normal', content: sharedBody };
+    const foreignExtra = { id: 'foreign_b2', key: 'fx', comment: 'FOREIGN_B2_SECRET', constant: false, mode: 'normal', content: '[Foreign Extra Block]\nUnverified block from another room during A-B-A switch.' };
+    const { h, api, writes } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [gEntry] });
+    api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [gEntry] });
+    api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [lEntry] });
+    api.getCurrentLorebookEntries = async () => [gEntry, foreignExtra]; // only 1 of 2 required occurrences!
+    try {
+      const out = await h.runBeforeRequest([
+        sys096('Main fantasy world prompt exceeding sixteen characters.'),
+        sys096(foreignExtra.content),
+        user096('u1'),
+      ]);
+      assert.equal(out.some((m) => m.role === 'system' && m.content.includes('[Foreign Extra Block]')), true, 'B2: incomplete multiset witness must reject foreign extra');
+      assert.doesNotMatch(writes.at(-1), /FOREIGN_B2_SECRET|foreign_b2|lb:id:mod_/);
+    } finally { await h.triggerUnload(); }
+  }
+
+  // B3: Snapshot entry and external module keyword lorebook share the SAME id with different bodies + concurrent HP mutation
+  {
+    const snapLore = { id: 'shared_id_1', key: 'castle', comment: 'Snap Castle', constant: false, mode: 'normal', content: '[Snap Castle]\nOld fortified keep overlooking the river crossing.' };
+    const modSameIdStandalone = { id: 'shared_id_1', key: 'thunder', comment: 'Mod Thunder Secret', constant: false, mode: 'normal', content: '[Shared ID Module Standalone]\nThunder rolls across the iron plateau at dusk.' };
+    const modSameIdInline = { id: 'shared_id_1', key: 'ember', comment: 'Mod Ember Secret', constant: false, mode: 'normal', content: '[Shared ID Module Inline]\nGlowing embers drift from the forge chimney.' };
+    const { h, api, writes } = await runtime096({}, {
+      modules: { lorebookAnchor: true, tailRelocation: false, quantizedWindow: false, systemFreeze: false },
+    });
+    api.getCharacter = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [snapLore] });
+    api.getCharacterFromIndex = async () => ({ chaId: 'char1', chats: [{ id: 'room1' }], globalLore: [snapLore] });
+    api.getChatFromIndex = async () => ({ id: 'room1', message: [], localLore: [] });
+    api.getCurrentLorebookEntries = async () => [snapLore, modSameIdStandalone, modSameIdInline];
+    try {
+      const sysRoot = 'Main fantasy world prompt exceeding sixteen characters.';
+      const hp = (n) => `Character Description\nHP: ${n}/100\nActive stance: Ready.`;
+      await h.runBeforeRequest([sys096(sysRoot), sys096(hp(100)), { role: 'system', memo: 'NewChat', content: '[Start]' }, user096('u1')]);
+      const t2 = await h.runBeforeRequest([
+        sys096(`${sysRoot}\n\n${modSameIdInline.content}`),
+        sys096(hp(90)),
+        sys096(modSameIdStandalone.content),
+        { role: 'system', memo: 'NewChat', content: '[Start]' },
+        user096('u1'),
+        { role: 'assistant', memo: 'a1', removable: true, content: 'Ready.' },
+        user096('u2'),
+      ]);
+      assert.equal(t2[0].content.includes('[Shared ID Module Inline]'), false, 'B3: shared-ID inline module must still be promoted');
+      assert.equal(t2.some((m) => m.role === 'system' && m.content.includes('[Shared ID Module Standalone]')), false, 'B3: shared-ID standalone module must still be promoted');
+      occurrences096(t2, '[Shared ID Module Inline]', 1);
+      occurrences096(t2, '[Shared ID Module Standalone]', 1);
+      const saved = JSON.parse(writes.at(-1)).chatStates['char1:room1'];
+      assert.equal(saved.baselinePreChatHashes.length, 1, 'B3: standalone baseline must stay 1 (only mutated HP block)');
+      assert.equal(saved.loreLedger.length, 2, 'B3: both shared-ID external module lorebooks must enter loreLedger');
+    } finally { await h.triggerUnload(); }
+  }
+
+  // B4: Reported read with omitted prompt count OR invalid write evidence -> manualAssistHint MUST stay empty!
+  {
+    const reportedNoPrompt = {
+      ...request200, ts: jan200, firstSeenBodyTs: jan200,
+      usage: { found: true, promptTokens: 0, cachedTokens: 1000, outputTokens: 40, hitPct: null, cacheEvidence: { read: 'reported', write: 'missing', input: 'missing', ratioEligible: false } },
+    };
+    const mNoPrompt = core.buildSimpleDashboardModel({ entry: reportedNoPrompt, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [] } });
+    assert.equal(mNoPrompt.manualAssistHint, '', 'B4: reported read without promptTokens must NOT emit missing-read hint');
+
+    const reportedInvalidWrite = {
+      ...request200, ts: jan200, firstSeenBodyTs: jan200,
+      usage: { found: true, promptTokens: 10000, cachedTokens: 2000, outputTokens: 40, hitPct: null, cacheEvidence: { read: 'reported', write: 'invalid', input: 'reported', ratioEligible: false } },
+    };
+    const mInvalidWrite = core.buildSimpleDashboardModel({ entry: reportedInvalidWrite, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [] } });
+    assert.equal(mInvalidWrite.manualAssistHint, '', 'B4: reported read with invalid write evidence must NOT emit missing-read hint');
+
+    const providerMissEntry = {
+      ...request200, ts: jan200, firstSeenBodyTs: jan200, status: 429,
+      usage: { found: true, promptTokens: 10000, cachedTokens: null, hitPct: null, cacheEvidence: { read: 'missing', write: 'missing', input: 'reported', ratioEligible: false } },
+    };
+    const mProv = core.buildSimpleDashboardModel({ entry: providerMissEntry, nowMs: jan200 + 60000, state: { phase: 'OBSERVE', observations: [] } });
+    assert.equal(mProv.manualAssistHint, '', 'B4: provider_miss must suppress manualAssistHint');
+  }
+});
+
+// T728. [v2.0.1 Signoff B6] Delayed view save completing after close/reopen reconciles rendered view with config without applying stale tab redirect
+await asyncTest('T728: v2.0.1 reconciles reopened dashboard view when delayed view save completes without applying stale Assist tab redirect', async () => {
+  const missingLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+    status: 200,
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: sys100 }] },
+      contents: b100.map((txt, idx) => ({ role: idx % 2 === 0 ? 'user' : 'model', parts: [{ text: txt }] })),
+    }),
+    response: JSON.stringify({
+      modelVersion: 'gemini-4-carbon',
+      candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+      usageMetadata: { promptTokenCount: 12000, candidatesTokenCount: 40 },
+    }),
+    timestamp: jan200,
+  };
+  const h = createUxHarness({
+    startNow: jan200 + 60000,
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [missingLog],
+  });
+  let releaseSave = null;
+  const origSetItem = h.sandbox.Risuai.pluginStorage.setItem;
+  h.sandbox.Risuai.pluginStorage.setItem = async (k, v) => {
+    if (k === 'anchan_cache_guard_assist_v1' && !releaseSave) {
+      await new Promise((resolve) => { releaseSave = resolve; });
+    }
+    return origSetItem(k, v);
+  };
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    // Click one-click Expert Assist button -> starts delayed save
+    const pClick = h.mockDocument.getElementById('ag-v2-open-expert-assist').dispatch('click');
+    await h.flushMicrotasks(20);
+    assert.ok(releaseSave, 'Delayed save must be in-flight');
+    // Close and reopen dashboard BEFORE delayed save completes
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.openDashboard();
+    assert.equal(h.mockDocument.querySelector('[role="dialog"]')?.getAttribute('data-view'), 'simple', 'Reopened dashboard starts in simple view before delayed save finishes');
+    // Now complete delayed save -> reopened dashboard must reconcile data-view to expert WITHOUT stale assist tab redirect
+    releaseSave();
+    await pClick;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.querySelector('[role="dialog"]')?.getAttribute('data-view'), 'expert', 'B6: reopened dashboard must reconcile rendered view with saved expert config');
+    assert.equal(h.mockDocument.getElementById('ag-tab-logs')?.getAttribute('aria-selected'), 'true', 'B6: stale nextTab redirect must not override reopened logs tab');
+    // Clicking the view toggle now immediately switches back to simple (not a no-op!)
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.querySelector('[role="dialog"]')?.getAttribute('data-view'), 'simple', 'B6: subsequent view toggle must immediately flip back to simple');
   } finally { await h.triggerUnload(); }
 });
 console.log('\nALL ' + passed + ' TESTS PASSED!');
