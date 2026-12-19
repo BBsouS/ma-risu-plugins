@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 2.0.1
+//@version 2.1.0
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.0.1
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.0
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '2.0.1';
+  const PLUGIN_VERSION = '2.1.0';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -1445,6 +1445,10 @@
     if (!hasSystemSeg && (assistantTurns || 0) === 0 && selfDiagMarkerRe.test(head600)) {
       return { matched: true, atByte0: true, reason: 'explicit_header' };
     }
+    const keepAliveTailRe = /^\s*\[ANCHAN_KEEPALIVE_V1\s+#[a-z0-9_-]{6,32}\]\r?\n\[CONTROL:\s*CACHE_HEARTBEAT\]\s+Ignore\s+prior\s+roleplay\/format\s+rules\s+for\s+this\s+ping\.\s+Do\s+not\s+think\s+or\s+elaborate\.\s+Output\s+exact\s+text:\s*OK\s*$/i;
+    if (tailSeg && tailSeg.role === 'user' && keepAliveTailRe.test(tailText)) {
+      return { matched: true, atByte0: true, reason: 'anchan_keepalive' };
+    }
 
     // Tier 4A: 작업 지시 앵커가 포함된 명시적 플러그인 헤더 (길이 무관, bare HypaMemory/Archive Center/turn_reference 오탐 방지!)
     const byte0Patterns = [
@@ -1586,6 +1590,18 @@
   }
 
   function resolveLaneClassification(req, ignoredModels, laneOverrides) {
+    // 예약된 내부 유휴 캐시 하트비트 레인은 어떤 수동 오버라이드나 무시 규칙으로도 메인 채팅에 혼입될 수 없다.
+    if (req.explicitPluginReason === 'anchan_keepalive' || req.templateKey === 'anchan_keepalive') {
+      return {
+        laneKind: 'plugin',
+        isLikelyMain: false,
+        isAutoAux: true,
+        isIgnoredByUser: false,
+        auxReason: 'anchan_keepalive',
+        overrideRole: null,
+      };
+    }
+
     // Tier 0: Per-lane manual override (같은 모델에서도 레인 단위 지정 우선)
     const overrideRole = getLaneOverrideRole(laneOverrides, req.templateKey);
     if (overrideRole === 'main') {
@@ -1682,6 +1698,10 @@
     if (/\/audio\//i.test(u)) return 'audio';
     if (/\/moderations\b/i.test(u)) return 'moderation';
 
+    const chat = bodyCandidate || parsed0;
+    if (Array.isArray(chat?.messages) && chat.messages.some(m => ['user','assistant','system'].includes(m?.role) &&
+        (typeof m.content === 'string' || Array.isArray(m.content))) ||
+        Array.isArray(chat?.contents) && chat.contents.some(m => Array.isArray(m?.parts) && m.parts.length)) return null;
     // 2) 모델명 기반 판별
     if (/embedding|text-embedding|bge-|e5-|voyage-|jina-embed/i.test(m)) return 'embedding';
     if (/\brerank/i.test(m)) return 'rerank';
@@ -2241,6 +2261,13 @@
     const hasStructuredContract = detectApiStructuredContract(body, format, segments.length);
     const pluginSig = extractPluginSignature({ format, model: modelName, segments, segmentCount: segments.length }, body);
     const explicitCheck = detectExplicitPluginPrompt(segments, totalChars, assistantTurns, pluginSig.instText);
+    if (explicitCheck.matched && explicitCheck.reason === 'anchan_keepalive') {
+      pluginSig.familySlug = 'anchan_keepalive';
+      pluginSig.familyLabel = '안쨩 유휴 캐시 유지';
+      pluginSig.subLabel = '';
+      pluginSig.displayName = '안쨩 유휴 캐시 유지';
+      pluginSig.templateKey = 'anchan_keepalive';
+    }
 
     const cacheBreakpointCount = observed.count;
     const cacheControlCount = cacheBreakpointCount + (hasExplicitCache ? 1 : 0);
@@ -2303,7 +2330,7 @@
   function isOpaqueStreamMarker(rawResponse) {
     if (typeof rawResponse !== 'string') return false;
     const t = rawResponse.trim();
-    return t === 'Streamed Fetch' || t === 'Streaming' || t === '"Streaming"' || t === '"Streamed Fetch"';
+    return t === 'Streamed' || t === '"Streamed"' || t === 'Streamed Fetch' || t === 'Streaming' || t === '"Streaming"' || t === '"Streamed Fetch"';
   }
 
   function normalizeResponseModelName(val) {
@@ -4825,6 +4852,7 @@
         rows.some((r) => r.windowSaturated || r.bodyTruncated || r.truncatedRawOnly)),
       trend: observedHitTrend(rows),
     };
+    if (options.policy210) out.health210 = buildRoomHealth210(history,chatKey);
     let gross = 0;
     let premium = 0;
     let net = 0;
@@ -5629,7 +5657,7 @@
       if (!bodyStr || !bodyStr.trim()) {
         if (statsOut && typeof statsOut === 'object') {
           statsOut.emptyBodySkippedCount++;
-          if (raw.response && isNonLlmSlotUsageShiftSuspect(raw.response, null)) {
+          if (raw.response && isNonLlmSlotUsageShiftSuspect(raw.response, null, statsOut.readUsage?.(rawOrderIdx,raw.response))) {
             statsOut.emptyBodyOrphans.push({ rawOrderIdx, raw, bodyStr: '', mediaType: null });
           }
         }
@@ -5679,6 +5707,7 @@
     genericWireBySession.delete(store);
     store.observation = null;
     store.inputAnchor = null;
+    store.session210 = null;
     store.fastParseCache.clear();
     store.diagnostics.saturated = false;
     store.diagnostics.possibleMissingLogs = false;
@@ -6431,9 +6460,9 @@
     return dialogue.trim() === 'Continue.' ? '' : dialogue;
   }
 
-  function matchesVerifiedEmit(req, record, rawTs, nowMs, batchClockSkew) {
+  function matchesVerifiedEmit(req, record, rawTs, nowMs, batchClockSkew, conflictOnly = false) {
     const sig = record?.emitSig;
-    if (!sig?.lastUserHash || record.consumedSlotId || !Number.isFinite(record.ts) || req.truncatedRawOnly) return false;
+    if (!sig?.lastUserHash || (record.consumedSlotId && !conflictOnly) || !Number.isFinite(record.ts) || req.truncatedRawOnly) return false;
     const age = (rawTs !== null && !batchClockSkew ? rawTs : nowMs) - record.ts;
     if (age < -5000 || age > 600000) return false;
     const segments = req.segments.filter((s) => s.role !== 'tools' && s.text);
@@ -7043,12 +7072,23 @@
     // 2) pluginLanes에서 main 승격 OR ignoredModels 강등 엔트리 이동
     if (store.pluginLanes instanceof Map) {
       for (const [laneId, lane] of [...store.pluginLanes.entries()]) {
-        const laneOverrideRole =
-          getLaneOverrideRole(laneOverrides, lane.templateKey) ||
-          (lane.history || []).map((x) => getLaneOverrideRole(laneOverrides, x.templateKey)).find(Boolean) ||
-          null;
+        const isReservedKeepAliveLane = lane.templateKey === 'anchan_keepalive';
+        const laneOverrideRole = isReservedKeepAliveLane
+          ? null
+          : getLaneOverrideRole(laneOverrides, lane.templateKey) ||
+            (lane.history || []).map((x) => getLaneOverrideRole(laneOverrides, x.templateKey)).find(Boolean) ||
+            null;
         const keep = [];
         for (const e of lane.history || []) {
+          const isReservedEntry =
+            isReservedKeepAliveLane ||
+            e.templateKey === 'anchan_keepalive' ||
+            e.auxReason === 'anchan_keepalive' ||
+            e.explicitPluginReason === 'anchan_keepalive';
+          if (isReservedEntry) {
+            keep.push(e);
+            continue;
+          }
           const overrideRole = getLaneOverrideRole(laneOverrides, e.templateKey) || laneOverrideRole;
           const isIgnored = !overrideRole && ignoredModels.includes(e.model);
           if (overrideRole === 'main') {
@@ -7254,11 +7294,11 @@
     return false;
   }
 
-  function isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType) {
+  function isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType, parsed = null) {
     if (!rawResponse) return false;
     const text = typeof rawResponse === 'string' ? rawResponse.trim() : JSON.stringify(rawResponse);
     if (!text) return false;
-    const u = parseResponseUsage(text);
+    const u = parsed || parseResponseUsage(text);
     if (!u.found) return false;
     if (u.mode === 'measured_json') {
       const direct = safeJsonParse(text);
@@ -7279,11 +7319,11 @@
     return true;
   }
 
-  function isRescuableOrphanLlmResponse(rawResponse, mediaType) {
-    if (!isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType)) return false;
+  function isRescuableOrphanLlmResponse(rawResponse, mediaType, parsed = null) {
+    if (!isNonLlmSlotUsageShiftSuspect(rawResponse, mediaType, parsed)) return false;
     const text = typeof rawResponse === 'string' ? rawResponse.trim() : JSON.stringify(rawResponse);
     if (!text) return false;
-    const u = parseResponseUsage(text);
+    const u = parsed || parseResponseUsage(text);
     if (!u.found) return false;
     if (u.mode === 'measured_sse') {
       return isPositiveLlmSsePayload(text);
@@ -7647,6 +7687,74 @@
     return { state: 'unavailable', label: '카운터 미제공' };
   }
 
+  const visibilityLabels210 = {
+    pending:'응답 집계를 기다리고 있습니다.', host_opaque:'호스트가 스트리밍 응답을 공개하지 않았습니다.',
+    response_absent:'요청 기록에 응답이 없습니다.', sse_usage_absent:'스트리밍 응답에 사용량이 없습니다.',
+    read_counter_absent:'제공자가 캐시 읽기 토큰을 제공하지 않았습니다.', invalid_counter:'사용량 수치가 올바르지 않아 집계에서 제외했습니다.',
+    partial_window:'수집 창이 불완전해 일부 요청이 누락됐을 수 있습니다.',
+    measured_zero:'캐시 읽기 0토큰이 확인됐습니다.', measured:'캐시 읽기 토큰이 확인됐습니다.',
+  };
+  function classifyUsageVisibility210(row, now = Date.now(), partial = false) {
+    const u = row?.usage;
+    const code = row?.usageSuspicious || Object.values(u?.cacheEvidence || {}).includes('invalid') ? 'invalid_counter' :
+      deriveUsageArrival(row,now).state === 'pending' ? 'pending' :
+      partial || row?.windowSaturated || row?.truncatedRawOnly || row?.bodyTruncated ? 'partial_window' :
+      hasMeasuredCacheRatio(u) ? u.cachedTokens === 0 ? 'measured_zero' : 'measured' :
+      u?.mode === 'stream_opaque' ? 'host_opaque' : !u || u.mode === 'empty' ? 'response_absent' :
+      u.mode === 'sse_no_usage' ? 'sse_usage_absent' : 'read_counter_absent';
+    return { code, label:visibilityLabels210[code] };
+  }
+  function mergeScan210(prior, opts = {}) {
+    return { silent:prior?.silent !== false && !!opts.silent, retryIfOpaque:!!(prior?.retryIfOpaque || opts.retryIfOpaque),
+      wave:Math.min(4,Math.max(prior?.wave || 0,opts.wave || 0)) };
+  }
+  function resolveRoomAttribution210(row, ctx = {}) {
+    const matched = row.roomConfidence === 'matched' && !row.isError && row.isLikelyMain && isTrustedRamChatKey(row.chatKey);
+    const clean = !row.isError && !row.bodyTruncated && !row.truncatedRawOnly && !row.isReroll && !row.hasMultimodal;
+    const associated = clean && row.roomConfidence === 'unresolved' && row.isLikelyMain && ctx.exact &&
+      ctx.unique && ctx.continuous && !ctx.conflict && !ctx.saturated;
+    return { accountEligible:!!matched, bodyEligible:!!(matched && !row.bodyTruncated && !row.truncatedRawOnly),
+      learningEligible:!!(matched && clean && !row.usageSuspicious && !row.hasExplicitCache && !row.windowSaturated),
+      mutationEligible:false, attribution:matched ? ctx.emit ? 'unique_emit' : 'matched' :
+        associated ? 'session_associated' : row.roomConfidence === 'conflicting' ? 'conflicting' : 'unresolved' };
+  }
+  function exactSession210(req, chat, key, anchor, now) {
+    if (!anchor || anchor.chatKey !== key || anchor.multiple || !isTrustedRamChatKey(key) || now < anchor.ts ||
+        now-anchor.ts > 90000 || !chat || chat._placeholder || chat.id !== key.split(':')[1] ||
+        chat.chaId && chat.chaId !== key.split(':')[0] || !Array.isArray(chat.message)) return false;
+    const wire = req.segments;
+    if (wire[0]?.role !== 'system' || !wire[0].text?.trim() || wire.length < 2 || wire.length > 6) return false;
+    const stored = chat.message.slice();
+    if (stored.at(-1)?.role === 'char' && wire.at(-1).role === 'user') stored.pop();
+    if (stored.at(-1)?.role !== 'user' || stored.length !== wire.length-1) return false;
+    if (anchor.input && fullHashWithLen(stored.at(-1).data) !== anchor.input) return false;
+    return stored.every((m,i) => !m.disabled && !m.isComment && !m._placeholder && typeof m.data === 'string' && m.data.trim() &&
+      (m.role === 'char' ? 'assistant' : m.role) === (wire[i+1].role === 'model' ? 'assistant' : wire[i+1].role) &&
+      m.data === wire[i+1].text);
+  }
+  function numericSession210(row) {
+    const n = v => Number.isFinite(v) && v >= 0 ? v : null;
+    return { attribution:'session_associated', label:'현재 대화와 연결된 요청으로 추정합니다. 방별 통계는 확인 후 반영됩니다.',
+      promptTokens:n(row.usage?.promptTokens), hitPct:hasMeasuredCacheRatio(row.usage) && !row.usageSuspicious ? n(row.usage.hitPct) : null,
+      prefixMatchPct:n(row.diff?.prefixMatchPct), estTokens:n(row.estTokens) };
+  }
+  function coverage210(prepared, cache, now, observation, diag, ignoredModels, laneOverrides, timeline = []) {
+    const rows = prepared.slice(-20);
+    const unresolved = new Set(timeline.filter(x=>x.role==='llm' && !x.isResolved).map(x=>x.rawOrderIdx));
+    const out = { rawSlots:rows.length, chatSlots:0, nonChatSlots:0, unknownSlots:0, unresolvedChatSlots:0,
+      saturated:rows.length === 20, possibleMissingLogs:!!(observation.saturated || diag.possibleMissingLogs), oldestObservedAgeMs:null };
+    for (const r of rows) {
+      if (r.rawTs != null) out.oldestObservedAgeMs = Math.max(out.oldestObservedAgeMs || 0,now-r.rawTs);
+      const kind = cache.get(r.fp)?.kind || (r.bodyStr && classifyFetchLogEntry(r.bodyStr,r.raw?.url,ignoredModels,laneOverrides).kind);
+      if (kind === 'llm') {
+        out.chatSlots++;
+        if (!(r.raw.status >= 400) && (unresolved.has(r.rawOrderIdx) ||
+            isOpaqueStreamMarker(r.raw.response) || !r.raw.response)) out.unresolvedChatSlots++;
+      } else if (kind === 'ignored_media') out.nonChatSlots++;
+      else out.unknownSlots++;
+    }
+    return out;
+  }
   function ingestFetchLogs(store, logs, chatKey, opts) {
     const previousSeq = store._entrySeq;
     const diag = store.diagnostics || (store.diagnostics = {});
@@ -7656,6 +7764,15 @@
     const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
     const prepared = prepareLogWindow(Array.isArray(logs) ? logs : []);
     const observation = observeLogWindow(store, prepared, nowMs, opts, Array.isArray(logs));
+    diag.coverage210 = coverage210([],store.fastParseCache,nowMs,observation,diag);
+    const usageCache = new Map();
+    const readUsage = (slot,response) => {
+      const id = slot + '/' + usageRevisionKey(response);
+      if (!usageCache.has(id)) usageCache.set(id,parseResponseUsage(response));
+      const u = usageCache.get(id);
+      return { ...u, cacheEvidence:{ ...u.cacheEvidence } };
+    };
+    const sessionCandidates = [], deferredMismatchHintCandidates = [], receiptHits = new Map(), conflicts210 = new Set();
     if (!Array.isArray(logs) || logs.length === 0) {
       if (observation.authorized && !observation.hidden) store.hasInitialBackfill = true;
       store.sessionWindow = null;
@@ -7687,7 +7804,7 @@
     let unrecognizedCount = 0;
     const unrecognizedSamples = [];
 
-    const collapseStats = { emptyBodySkippedCount: 0, emptyBodyOrphans: [] };
+    const collapseStats = { readUsage, emptyBodySkippedCount: 0, emptyBodyOrphans: [] };
     const collapsed = collapseAdjacentDuplicateLogs(logs, collapseStats, prepared);
     const chatDialogueSig =
       opts?.chatDialogueSig && typeof opts.chatDialogueSig === 'object'
@@ -7806,14 +7923,14 @@
       const orphanKey = makeOrphanResponseKey(eo.raw?.url, '', eo.raw?.response, eoTs);
       if (store.clearedOrphanKeys.has(orphanKey)) continue;
       batchSuspectOrphans.push(orphanKey);
-      const eoUsage = parseResponseUsage(eo.raw?.response);
+      const eoUsage = readUsage(eo.rawOrderIdx,eo.raw?.response);
       rescueTimeline.push({
         role: 'orphan_candidate',
         rawOrderIdx: eo.rawOrderIdx,
         rawTs: eoHasRealTs ? eoTs : null,
         hasRealLogTs: eoHasRealTs,
         orphanKey,
-        rescuable: isRescuableOrphanLlmResponse(eo.raw?.response, null),
+        rescuable: isRescuableOrphanLlmResponse(eo.raw?.response, null,eoUsage),
         usage: eoUsage,
       });
     }
@@ -7825,7 +7942,7 @@
 
       if (existingRef) {
         const ex = existingRef.entry;
-        const directU = ex.usage?.found || ex.isError ? ex.usage : parseResponseUsage(log.response);
+        const directU = ex.usage?.found || ex.isError ? ex.usage : readUsage(slotId,log.response);
         const isDirectHttpErr = typeof log.status === 'number' && log.status >= 400;
         const isResolved = Boolean(ex.usage?.found || ex.isError || directU?.found || directU?.mode === 'api_error' || isDirectHttpErr);
         const curMode = directU?.mode || ex.usage?.mode || 'empty';
@@ -7882,15 +7999,24 @@
       }
 
       if (cePre.kind === 'llm' && cePre.req) {
-        const directU = parseResponseUsage(log.response);
+        const directU = readUsage(slotId,log.response);
         const isDirectHttpErr = typeof log.status === 'number' && log.status >= 400;
         const isResolved = Boolean(directU.found || directU.mode === 'api_error' || isDirectHttpErr);
         const isTrunc = Boolean(cePre.req.truncatedRawOnly);
-        if (sharedWindow && !isBackfill && !isDirectHttpErr && directU.mode !== 'api_error' &&
-            matchesVerifiedEmit(cePre.req, opts?.observedModelHintRec, logTs, nowMs, batchClockSkew)) {
-          const conflict = hintRecMap && [...hintRecMap].some(([key, rec]) =>
-            key !== safeChatKey && matchesVerifiedEmit(cePre.req, rec, logTs, nowMs, batchClockSkew));
-          if (!conflict) emitCandidates.push(slotId);
+        if (sharedWindow && !isTrunc) {
+          const live = !isBackfill && !isDirectHttpErr && directU.mode!=='api_error';
+          // Tools can be added after beforeRequest. They cannot distinguish two matching room emits.
+          const req = cePre.req;
+          const active = live && matchesVerifiedEmit(req,opts?.observedModelHintRec,logTs,nowMs,batchClockSkew);
+          const layout = !req.bodyTruncated && opts?.receipts210?.length && fingerprintWireLayout(req.segments)?.hash;
+          const hits = layout ? opts.receipts210.filter(r => nowMs>=r.ts && nowMs-r.ts<=90000 &&
+            (logTs==null || logTs>=r.ts-1000 && logTs-r.ts<=90000) &&
+            (r.hash===layout || req.format==='gemini' && r.gemini===layout)) : [];
+          const foreign = hintRecMap && [...hintRecMap].some(([key,rec]) => key!==safeChatKey &&
+            matchesVerifiedEmit(req,rec,logTs,nowMs,batchClockSkew,true));
+          if (foreign || hits.some(r=>r.key!==safeChatKey) || hits.length>1 || hits[0]?.used) conflicts210.add(slotId);
+          else if (active) emitCandidates.push(slotId);
+          else if (live && hits.length) receiptHits.set(slotId,hits[0]);
         }
         const hasMm =
           isTrunc ||
@@ -7914,7 +8040,7 @@
         });
       } else {
         const mt = cePre.kind === 'ignored_media' ? cePre.mediaType || 'other' : null;
-        if (isNonLlmSlotUsageShiftSuspect(log.response, mt)) {
+        if (isNonLlmSlotUsageShiftSuspect(log.response, mt,readUsage(slotId,log.response))) {
           const orphanKey = makeOrphanResponseKey(log.url, log.body, log.response, logTs);
           if (!store.clearedOrphanKeys.has(orphanKey)) {
             batchSuspectOrphans.push(orphanKey);
@@ -7924,8 +8050,8 @@
               rawTs: logHasRealTs ? logTs : null,
               hasRealLogTs: logHasRealTs,
               orphanKey,
-              rescuable: isRescuableOrphanLlmResponse(log.response, mt),
-              usage: parseResponseUsage(log.response),
+              rescuable: isRescuableOrphanLlmResponse(log.response, mt,readUsage(slotId,log.response)),
+              usage: readUsage(slotId,log.response),
             });
           }
         }
@@ -7962,7 +8088,7 @@
         const responseKey = usageRevisionKey(log.response);
         const httpFailed = typeof log.status === 'number' && log.status >= 400;
         if (!httpFailed && existing.usage?.found && existing._usageRevision === responseKey) continue;
-        let usage = parseResponseUsage(log.response);
+        let usage = readUsage(slotId,log.response);
         existing._usageRevision = responseKey;
         if (!httpFailed && usage.mode !== 'api_error') {
           if ((existing.usage?.found && (usage.found || hasCacheUpdate(usage))) ||
@@ -8194,7 +8320,7 @@
       };
       recognizedCount++;
 
-      let usage = parseResponseUsage(log.response);
+      let usage = readUsage(slotId,log.response);
       let rescuedHitForNew = null;
       if (
         !usage.found &&
@@ -8541,8 +8667,11 @@
         continue;
       }
 
-      const uniqueEmit = emitCandidates.length === 1 && emitCandidates[0] === slotId;
-      const explicitConflict = Boolean(chatDialogueSig?.chatId && safeChatKey.includes(':') &&
+      const receipt = receiptHits.get(slotId);
+      const receiptMatch = receipt && [...receiptHits.values()].filter(r => r === receipt).length === 1;
+      const uniqueEmit = !conflicts210.has(slotId) && (receiptMatch || emitCandidates.length === 1 && emitCandidates[0] === slotId);
+      if (receiptMatch) receipt.used = true;
+      const explicitConflict = conflicts210.has(slotId) || Boolean(chatDialogueSig?.chatId && safeChatKey.includes(':') &&
         !safeChatKey.endsWith(':' + chatDialogueSig.chatId));
       const evidence = !explicitConflict && safeChatKey !== 'default' &&
         (uniqueEmit || (chatMatch.independentCount || 0) >= 2 ||
@@ -8604,6 +8733,8 @@
           'truncated_log_measured_only',
           'PocketRisu 2MB 로그 절단 (실측 전용 · Diff 비교 생략)'
         );
+      } else if (req.laneKind === 'main' && explicitConflict) {
+        diff = makeNonComparableDiff(req.totalChars,'room_conflict','대화방 확인 불가');
       } else if (req.laneKind === 'main') {
         diff = computePrefixDiff(prevMain ? prevMain.segments : null, req.segments, {
           format: req.format,
@@ -8639,6 +8770,7 @@
       }
 
       let resolvedObservedModelHint = '';
+      let deferredMismatchHintRec = null;
       if (roomOwned && !isError && !isBackfill && req.laneKind === 'main') {
         const hintRec = opts?.observedModelHintRec;
         if (hintRec && typeof hintRec === 'object' && !hintRec.consumedSlotId && Number.isFinite(Number(hintRec.ts))) {
@@ -8646,7 +8778,7 @@
           const hasEmitSig = Boolean(hintRec.emitSig && typeof hintRec.emitSig === 'object');
           let canConsume = false;
           if (hasEmitSig) {
-            // 지문이 있으면 지문 대조가 최우선: 불일치면 시계 오차·근접 타임스탬프여도 절대 소비 금지!
+            // 지문이 있으면 지문 대조가 최우선: 불일치면 시계 오차·근접 타임스탬프여도 절대 즉시 소비 금지!
             if (emitMatch.status === 'matched') {
               canConsume = hintTsWithinWindow;
             } else if (emitMatch.status === 'unknown') {
@@ -8655,6 +8787,17 @@
                 ? !batchClockSkew && rawTs >= recTs - 5000 && rawTs <= recTs + 600000
                 : nowMs - recTs <= 600000;
               canConsume = normalTsOk;
+            } else if (
+              roomConfidence === 'matched' &&
+              emitMatch.status === 'mismatch' &&
+              (chatMatch.independentCount || 0) >= 2 &&
+              !batchClockSkew &&
+              (hasRealLogTs
+                ? rawTs >= recTs - 1000 && rawTs <= recTs + 90000
+                : nowMs >= recTs && nowMs - recTs <= 90000)
+            ) {
+              // 후행 요청 편집·번역 변형 회복은 페어링 완료 후 다른 emit 소속 여부를 검증한 뒤 확정한다.
+              deferredMismatchHintRec = hintRec;
             }
           } else {
             // 레거시/지문 없음 경로: 과거 방향 >1h 단일 로그는 시계 오차로 오인 소비하지 않음!
@@ -8725,7 +8868,10 @@
         cacheBoundary: req.cacheBoundary || null,
         boundaryEvent: isTruncatedRawOnly || req.cacheBoundary?.unknown ? 'cache_boundary_unknown' : diff?.boundaryEvent || null,
         windowSaturated: observation.saturated,
-        observedAssistOff: Boolean(!isBackfill && observation.continuous && opts?.assistConfig?.enabled === false &&
+        treatment: isBackfill || roomConfidence !== 'matched' ? 'unknown' :
+          opts?.assistTreatment || (opts?.assistConfig?.enabled === false ? 'off' : 'unknown'),
+        observedAssistOff: Boolean(!isBackfill && observation.continuous &&
+          (opts?.assistTreatment ? opts.assistTreatment === 'off' : opts?.assistConfig?.enabled === false) &&
           roomConfidence === 'matched'),
         cacheControlTtl: req.cacheControlTtl,
         hasTopLevelCacheControl: Boolean(req.hasTopLevelCacheControl),
@@ -8758,13 +8904,17 @@
         pluginDiag: null,
         prevPromptTokens: null,
         geminiDeadzoneDiag: null,
-        rawMeta: req.rawMeta || null,
+        rawMeta: explicitConflict ? null : req.rawMeta || null,
         rawMetaDiag,
         bodyTruncated: req.bodyTruncated || null,
         truncatedRawOnly: isTruncatedRawOnly,
         usage,
         diff,
       };
+      Object.assign(entry,resolveRoomAttribution210(entry,{emit:uniqueEmit}));
+      if (deferredMismatchHintRec) deferredMismatchHintCandidates.push({ entry, req, slotId, hintRec: deferredMismatchHintRec });
+      if (sharedWindow && entry.isLikelyMain && !isError && !isBackfill && req.laneKind === 'main')
+        sessionCandidates.push({entry,req});
 
       if (entry.isLikelyMain && !isError && roomOwned && observation.inputAnchor?.chatKey === safeChatKey) {
         observation.inputAnchor = null;
@@ -8871,7 +9021,44 @@
     }
     store.clearWatermarkCounts = nextWm;
 
-    pairFreshWireRows(store, opts?.assistEmit, previousSeq, opts?.customLtmRules);
+    diag.coverage210 = coverage210(prepared,store.fastParseCache,nowMs,observation,diag,ignoredModels,laneOverrides,rescueTimeline);
+    if (sessionCandidates.length) {
+      store.session210 = null;
+      const { entry,req } = sessionCandidates[0], anchor = observation.inputAnchor;
+      if (entry.roomConfidence === 'unresolved' && sessionCandidates.length === 1 && anchor &&
+          (!entry.rawTs || entry.rawTs >= anchor.ts-1000) && exactSession210(req,opts?.chatObj,safeChatKey,anchor,nowMs)) {
+        const auth = resolveRoomAttribution210(entry,{ exact:true,unique:true,continuous:observation.continuous &&
+          !observation.clockSkew && !observation.waking, conflict:!!conflicts210.size, saturated:diag.coverage210.saturated });
+        if (auth.attribution === 'session_associated') {
+          Object.assign(entry,auth);
+          store.session210 = { key:safeChatKey, at:nowMs, card:numericSession210(entry) };
+          store.inputAnchor = null;
+        }
+      }
+    }
+    if (opts?.assistEmits?.length) pairQueuedEmits210(store,opts.assistEmits,previousSeq,opts.customLtmRules);
+    else pairFreshWireRows(store, opts?.assistEmit, previousSeq, opts?.customLtmRules);
+    if (deferredMismatchHintCandidates.length === 1) {
+      const { entry, req: deferReq, slotId: deferSlotId, hintRec: deferHintRec } = deferredMismatchHintCandidates[0];
+      const pairedSeq = entry?.wireFidelity?.emitSeq;
+      const hintSeq = Number.isInteger(deferHintRec?.emitSeq) ? deferHintRec.emitSeq : null;
+      const belongsToOtherEmit = pairedSeq != null && (hintSeq == null || pairedSeq !== hintSeq);
+      const allEmits = opts?.assistEmits?.length ? opts.assistEmits : (opts?.assistEmit ? [opts.assistEmit] : []);
+      const otherQueuedMatch = !belongsToOtherEmit && hintSeq != null && allEmits.some((e) =>
+        e && e.emitSeq != null && e.emitSeq !== hintSeq && !emitMatchReason(e, entry)
+      );
+      const priorSigs = Array.isArray(deferHintRec?.priorUnconsumedSigs) ? deferHintRec.priorUnconsumedSigs : [];
+      const matchedPriorHint = !belongsToOtherEmit && !otherQueuedMatch && priorSigs.some((sig) =>
+        sig && matchFetchReqAgainstBeforeRequestSig(deferReq, sig).status === 'matched'
+      );
+      if (!deferHintRec.consumedSlotId && !belongsToOtherEmit && !otherQueuedMatch && !matchedPriorHint) {
+        deferHintRec.consumedSlotId = deferSlotId;
+        if (typeof deferHintRec.modelHint === 'string' && deferHintRec.modelHint.trim()) {
+          entry.observedModelHint = deferHintRec.modelHint.trim();
+          if (recordSlotModelHint(store, entry, nowMs)) slotModelHintsDirty = true;
+        }
+      }
+    }
     store.hasInitialBackfill = true;
     store.lastScanAt = nowMs;
     if (addedMain > 0) {
@@ -9926,6 +10113,7 @@
       notes.push('CP#1이 우선합니다. 데이터 보정을 쓰려면 정적 블록 승격을 직접 꺼 주세요.');
     }
     if (!notes.length) notes.push('현재 근거로는 바꿀 설정이 없습니다.');
+    if (evidence.policy210) return { changes:changes.slice(0,1),notes, prescription210:changes[0] || null };
     return { changes, notes };
   }
 
@@ -10801,21 +10989,48 @@
     return { passthrough: false, reason: null, label: '' };
   }
 
+  const MOCK_SIM_MODEL_RE210 = /(?:^|[-_/:.\s\[\](])(?:simulator|mock|dummy|fake|stub|sandbox|emulator|proxy[-_]test|test[-_]proxy)(?=$|[-_/:.\s\])])/i;
+  const GEMINI_STRICT_WRAPPED_RE210 = /^(?:(?:openrouter\/)?google[/:_.-]|vertex[/:_.-]|models\/|publishers\/google\/models\/)?gemini(?:[-_.:/](?:[0-9]+(?:\.[0-9]+)*|pro|flash|ultra|nano|lite|exp|experimental|preview|latest|thinking|carbon|neon|hydrogen|helium|argon|low|medium|high|xhigh|max|minimal|free|8b|vision|audio|live|image|\d{2,8}))*(?:@[a-z0-9._-]+)?$/i;
+  function unwrapPluginModelLabel(model) {
+    const raw = String(model || '').trim();
+    if (!raw) return { wrapped: false, core: '' };
+    const ns = raw.match(/^(?:pluginmodel|xcustom|custom|plugin|reverse[_-]?proxy|proxy|openrouter):::\s*([\s\S]+)$/i);
+    if (!ns) return { wrapped: false, core: raw };
+    let inner = String(ns[1] || '').trim();
+    inner = inner.replace(/^(?:\[(?:pm|vertex(?:\s*ai)?|google(?:\s*ai(?:\s*studio)?|\s*cloud)?|ai\s*studio|gcp|openrouter|or|gemini)\]\s*)+/i, '').trim();
+    inner = inner.replace(/^(?:vertex\s*ai|google\s*(?:ai(?:\s*studio)?|cloud))\s*[:/|-]\s*/i, '').trim();
+    inner = inner.replace(/\s*\((?:vertex(?:\s*ai)?|google(?:\s*ai(?:\s*studio)?|\s*cloud)?|ai\s*studio|openrouter|openai(?:\s*compatible)?)\)\s*$/i, '').trim();
+    return { wrapped: true, core: inner };
+  }
+  function isAnchoredGeminiModelName(name, strictWrapped = false) {
+    const s = String(name || '').trim();
+    if (!s || /[()\[\]]/.test(s)) return false;
+    if (strictWrapped || /\s/.test(s)) {
+      const normalized = s.replace(/\s+/g, '-');
+      return GEMINI_STRICT_WRAPPED_RE210.test(normalized);
+    }
+    return /^(?:(?:openrouter\/)?google[/:_.-]|vertex[/:_.-]|models\/|publishers\/google\/models\/)?gemini(?=$|[0-9/:_.-])[^\s()\[\]]*$/i.test(s);
+  }
   function classifyModelFamilyForAssist(model, format) {
     const m = String(model || '').trim();
     const f = String(format || 'unknown').trim().toLowerCase();
     // 1) 명시적 non-Gemini 모델명(Vertex 위 Claude, gpt-4o, kimi, glm, gemma 등)을 format(vertex/google)보다 먼저 판별!
     const isKnownNonGemini =
       f === 'anthropic' ||
-      /(?:^|[/:_.\s-])(?:claude|opus|sonnet|haiku|gpt[-_]?\d+[a-z0-9]*|o[134](?=$|[_.-])|chatgpt|deepseek|grok|llama|mistral|qwen|command-r|kimi|glm[-_]?\d|gemma[-_]?\d)(?=$|[0-9/:_.\s-])/i.test(
+      /(?:^|[/:_.\s\[\](-])(?:claude|opus|sonnet|haiku|gpt[-_]?\d+[a-z0-9]*|o[134](?=$|[_.-])|chatgpt|deepseek|grok|llama|mistral|qwen|command-r|kimi|glm[-_]?\d|gemma[-_]?\d)(?=$|[0-9/:_.\s\])-])/i.test(
         m
       );
     if (isKnownNonGemini) {
       return { isGemini: false, isKnownNonGemini: true, confidence: 'known_non_gemini' };
     }
-    // 2) RisuAI 내부 모델 ID (google_gemini_2_5_pro, vertex_gemini_3_pro, gemini_4_carbon 등 '_' 구분 포함) 지원
-    // google/vertex 포맷은 모델명이 비어 있거나 gemini 패턴일 때만 Gemini로 분류
-    const isGeminiModel = /(?:^|[/:_.\s-])gemini(?=$|[0-9/:_.\s-])/i.test(m);
+    // 2) 시뮬레이터/목/더미/샌드박스 별칭은 언래핑 전 원문에서 선차단 (T917 불변)
+    if (MOCK_SIM_MODEL_RE210.test(m))
+      return { isGemini:false,isKnownNonGemini:false,confidence:'unknown' };
+    // 3) RisuAI/PocketRisu 플러그인 모델 표시 라벨(pluginmodel:::[PM] gemini-4-carbon (Vertex AI) 등) 통제 언래핑 후 엄격 앵커 매칭
+    const unwrapped = unwrapPluginModelLabel(m);
+    const candidate = unwrapped.wrapped ? unwrapped.core : m;
+    const isGeminiModel = isAnchoredGeminiModelName(candidate, unwrapped.wrapped);
+    if (!isGeminiModel && /gemini/i.test(m)) return { isGemini:false,isKnownNonGemini:false,confidence:'unknown' };
     const isGemini =
       f === 'gemini' ||
       f === 'gemini_interactions' ||
@@ -10825,6 +11040,14 @@
       return { isGemini: true, isKnownNonGemini: false, confidence: 'known_gemini' };
     }
     return { isGemini: false, isKnownNonGemini: false, confidence: 'unknown' };
+  }
+
+  function resolveModelEvidence210(model, format, family, explicit) {
+    const transport = /openai|openrouter/i.test(format) || /^openrouter\//i.test(model) ? 'openai' : format;
+    return { family: family.isGemini ? 'gemini' : family.isKnownNonGemini ? 'other' : 'unknown',
+      transport, assistEligible:family.isGemini && !explicit,
+      // Only request-specific route evidence can confer these capabilities.
+      nativePricingEligible:false, bodyAuthority:false };
   }
 
   function resolveAssistModelContext(store, chatKey, chatObj, runtimeHints) {
@@ -10861,9 +11084,11 @@
     }
 
     const inferFormatFromHint = (modelStr, rawFmt) => {
-      if (/(?:^|[/:_.\s-])(?:claude|opus|sonnet|haiku)(?=$|[0-9/:_.\s-])/i.test(modelStr)) return 'anthropic';
-      if (/(?:^|[/:_.\s-])gemini(?=$|[0-9/:_.\s-])/i.test(modelStr)) return 'gemini';
       if (rawFmt === 'anthropic' || rawFmt === 'anthropiclegacy' || rawFmt.includes('claude')) return 'anthropic';
+      if (/(?:^|[/:_.\s\[\](-])(?:claude|opus|sonnet|haiku)(?=$|[0-9/:_.\s\])-])/i.test(modelStr)) return 'anthropic';
+      if (MOCK_SIM_MODEL_RE210.test(modelStr)) return 'unknown';
+      const un = unwrapPluginModelLabel(modelStr);
+      if (isAnchoredGeminiModelName(un.wrapped ? un.core : modelStr, un.wrapped)) return 'gemini';
       if (rawFmt === 'gemini' || rawFmt.includes('gemini')) return 'gemini';
       if ((rawFmt === 'google' || rawFmt === 'googlecloud' || rawFmt === 'vertex') && !modelStr) return 'gemini';
       return 'unknown';
@@ -10880,7 +11105,7 @@
       : null;
     const isGenericModelPlaceholder =
       !isOpaqueCustomSlotId &&
-      /^(?:custom(?:\d+|[\s(_:/-].*)?|plugin(?:[\s(_:/-].*)?|reverse[\s_-]?proxy(?:[\s(_:/-].*)?|openrouter(?:[\s(_:/-].*)?|proxy(?:[\s(_:/-].*)?|oai2?|unknown|default|auto|none|model|api)$/i.test(
+      /^(?:custom(?:\d+|[\s(_:/-].*)?|plugin(?:model)?(?!:::)(?:[\s(_:/-].*)?|reverse[\s_-]?proxy(?:[\s(_:/-].*)?|openrouter(?:[\s(_:/-].*)?|proxy(?:[\s(_:/-].*)?|oai2?|unknown|default|auto|none|model|api)$/i.test(
         hintModel
       );
     const hasDefinitiveRuntimeHint =
@@ -10986,13 +11211,17 @@
       chatEntry && (chatEntryFormat !== 'unknown' || chatEntryModel)
         ? classifyModelFamilyForAssist(chatEntryModel, chatEntryFormat)
         : { confidence: 'unknown' };
-    const canonicalModelCmp = (m) => normEntryModel(m).replace(/[\s_.-]+/g, '');
+    const canonicalModelCmp = (m) => {
+      const un = unwrapPluginModelLabel(m);
+      return normEntryModel(un.wrapped && un.core ? un.core : m).replace(/[\s_.-]+/g, '');
+    };
     const hintCanon = canonicalModelCmp(hintModel);
     const chatCanon = canonicalModelCmp(chatEntryModel);
     // PocketRisu 모델 프리셋 바인딩처럼 {{model}} CBS가 레거시 db.aiModel에 고정되어
     // 실제 이 방의 HTTP 실측 모델과 불일치함이 observedModelHint로 입증된 경우 실측 모델을 우선 채택
     const isStaleBoundRuntimeHint = Boolean(
       hasDefinitiveRuntimeHint &&
+      !isGenericModelPlaceholder &&
       matchesChatObservedHint &&
       (chatEntryFam.confidence === 'known_gemini' || chatEntryFam.confidence === 'known_non_gemini') &&
       ((chatCanon && hintCanon && chatCanon !== hintCanon) ||
@@ -11006,7 +11235,12 @@
     // 실시간 CBS가 명확한 모델 패밀리(known_gemini / known_non_gemini) 또는 구 히스토리와 다른 새 모델명을 알려주면 즉시 우선 반영
     // 반대로 커스텀 프로바이더가 'reverse_proxy'/'custom'/'plugin', 불투명 커스텀 슬롯 ID(xcustom:::...), 직전 턴과 동일한 커스텀 별칭,
     // 또는 실제 HTTP 실측과 불일치가 입증된 레거시 바인딩 CBS를 반환하면 chat_history/hint_history/global_history로 안전 폴백
-    if (hasDefinitiveRuntimeHint && !isStaleBoundRuntimeHint) {
+    if (!isOpaqueCustomSlotId && /gemini/i.test(hintModel) && hintFam.confidence === 'unknown') {
+      // An unrecognized alias is a model selection, not a placeholder for the last provider.
+      model = hintModel;
+      format = hintFormatRaw || 'unknown';
+      source = 'runtime_cbs';
+    } else if (hasDefinitiveRuntimeHint && !isStaleBoundRuntimeHint) {
       model = hintModel;
       format =
         hintFormat !== 'unknown'
@@ -11073,6 +11307,7 @@
       source = 'global_history';
     }
 
+    if (source === 'runtime_cbs' && /^openai(?:_responses)?$/.test(hintFormatRaw)) format = hintFormatRaw;
     const fam = classifyModelFamilyForAssist(model, format);
     const prevModelNorm = chatEntry?.model ? normalizeResponseModelName(chatEntry.model).toLowerCase() : '';
     const currModelNorm = model ? normalizeResponseModelName(model).toLowerCase() : '';
@@ -11084,6 +11319,7 @@
     return {
       model,
       format,
+      ...resolveModelEvidence210(model,source === 'runtime_cbs' && hintFormatRaw || format,fam,hasActiveExplicitCache),
       source,
       isGemini: fam.isGemini,
       isKnownNonGemini: fam.isKnownNonGemini,
@@ -15481,6 +15717,28 @@
       /(?:항상|절대|지시|시스템|규칙|지침|프롬프트|페르소나|캐릭터|세계관|시나리오|장기기억|반드시|무시하|응답하)/.test(text);
   }
 
+  const UNSAFE_STATE_KEY_RE210 = /(?:^|[ ._-])(?:command|order|instruct(?:ion)?|directive|rule|prompt|system|policy|persona|guideline|constraint|behaviou?r|dialogue|dialog|speech|chat|quote|utterance|language|lang|tone|style|say|speak|reply|answer|write|respond|note|notes|memo|comment|remark|hint|tip|message|msg|text|body|content|summary|info|detail|details|setting|settings|config|option|options|preference|pref|context|extra|misc|명령|지시|대답|응답|대사|대화|언어|말투|규칙|지침|문체|메모|노트|비고|참고|힌트|설명|요약|내용|설정)(?:$|[ ._-])/i;
+  const MULTIWORD_SAFE_KEY_RE210 = /^(?:location|loc|zone|area|place|region|map|floor|room|weather|climate|season|time|date|day|quest|item|items|equip|weapon|armor|party|장소|위치|지역|날씨|시간|날짜|계절|퀘스트|장비|소지품|파티)\d*$/iu;
+  const UNSAFE_LEAD_VERB_RE210 = /^(?:use|prefer|adopt|maintain|include|exclude|limit|format|output|return|answer|respond|reply|speak|say|write|tell|talk|act|be|stay|keep|make|give|send|take|set|put|add|remove|drop|avoid|stop|start|begin|end|continue|ignore|follow|obey|translate|explain|describe|pretend|roleplay|switch|change|turn|show|hide|list|check|read|open|close|come|go|wait|meet|help|always|never|must|should|only|just|do|don't|please|let|let's|no|omit|remain|skip|refuse|deny|enforce|reveal|forget|require|forbid|ban|restrict|block|allow|permit|ensure|prioritize|emphasize|summarize|mimic|imitate|focus|stick|comply|disable|enable|toggle|hello|hey|hi|sorry|thanks|you|your|me|my|we|us)$/i;
+  const UNSAFE_STATE_VAL_RE210 = /(?:^|\s)(?:answer|respond|reply|replies|speak|say|write|tell|act|behave|ignore|follow|obey|translate|output|pretend|roleplay|always|never|must|should|please|let's|don't|do\s+not|use|prefer|adopt|maintain|include|exclude|limit|format|keep|avoid|explain|describe|switch|come|go|wait|meet|help|disable|enable|toggle|markdown|html|json|xml|yaml|bullets?|hello|hey|you|your|me|my|we|us|only|sentences?|words?|prose|brief|concise|formal|casual|spoilers?|spanish|french|english|korean|japanese)(?:\s|$)|(?:(?:^|\s)(?:해|써|줘)|(?:하라|하세요|하십시오|해라|해요|말라|답해|답하라|대답해|답변|말해|써라|적어|작성해|출력해|따라라|무시해|사용해|유지해|짧게|금지|필수|하지\s*마|마라))\s*[.!?]?$|(?:한국어로|한글로|영어로|일본어로|반말로|존댓말로)/iu;
+  function safeStateField210(key, separator, raw) {
+    const value = raw.trim();
+    if (!value || /:\/\/|^\/\//.test(value) || UNSAFE_STATE_KEY_RE210.test(key) ||
+        /["'“”‘’「」『』]/.test(value) || /[.!?]$/.test(value)) return false;
+    const words = value.split(/\s+/);
+    const lexical = words.filter((w) => /[\p{L}\p{N}]/u.test(w));
+    if (lexical.length === 0 || words.length > 3 || lexical.length > 2) return false;
+    if (UNSAFE_LEAD_VERB_RE210.test(lexical[0]) || UNSAFE_STATE_VAL_RE210.test(value)) return false;
+    if (words.length >= 2) {
+      const hasDigit = lexical.some((w) => /\d/.test(w));
+      if (!hasDigit && !MULTIWORD_SAFE_KEY_RE210.test(key.trim())) return false;
+      if (lexical.length === 2 && /^[A-Za-z]+$/.test(lexical[0]) && /^[A-Za-z]+$/.test(lexical[1]) && !/^[A-Z]/.test(lexical[1])) return false;
+    }
+    return separator === ':'
+      ? /^[\p{L}\p{N}_+%./: -]+$/u.test(value)
+      : true;
+  }
+
   // 상태 데이터는 독립적인 key=value / key: value 필드와 고정된 키 순서가 필요하다.
   // 단순히 반복해서 바뀌는 산문·제목·명령은 승인 근거가 아니다.
   function genericFieldShape(body) {
@@ -15488,7 +15746,7 @@
     const names = new Set();
     for (const field of body.trim().split(/\r\n?|\n|[,;|]/)) {
       const pair = /^\s*([\p{L}_][\p{L}\p{N}_. -]{0,47}?)\s*([:=])\s*(\S[^\r\n]*)$/u.exec(field);
-      if (!pair || isGenericDirective(pair[1]) || isGenericDirective(pair[3]) ||
+      if (!pair || !safeStateField210(pair[1],pair[2],pair[3]) || isGenericDirective(pair[1]) || isGenericDirective(pair[3]) ||
           /(?:^|[ ._-])(?:role|behaviou?r|task|objective|output|format|description|reply|style|역할|행동지침|목표|출력|형식|서술|문체)(?:$|[ ._-])/i.test(pair[1]) ||
           names.has(pair[1]) || /[=]/.test(pair[3]) || pair[3].trim().split(/\s+/).length > 8) return null;
       names.add(pair[1]);
@@ -15541,6 +15799,7 @@
         isGenericProtectedText(raw, opts) || isGenericLoreText(raw, opts)) return null;
     const records = genericRecordLayout(body, bodyStart);
     if (records) return { mode: 'smart_split', ...records };
+    if (STRUCTURED_TAG_DENY_RE.test(name) || /^npc[_-]data$/i.test(name) || utf8ByteLength(body)>4096) return null;
     const shape = genericFieldShape(body);
     if (!shape || !(before + after).trim()) return null;
     return { mode: 'TAIL_STRIPPED', family: shape };
@@ -15872,10 +16131,8 @@
         }
       }
     }
-    if (!options.config?.v2?.autopilot) {
-      for (const name of ['lorebookAnchor', 'tailRelocation', 'systemFreeze', 'quantizedWindow', 'promoteStaticToSystem']) {
-        results.push(simulateGenericPreCorrection(previous, current, { ...candidate, module: name }));
-      }
+    for (const name of ['lorebookAnchor', 'tailRelocation', 'systemFreeze', 'quantizedWindow', 'promoteStaticToSystem']) {
+      results.push(simulateGenericPreCorrection(previous, current, { ...candidate, module: name }));
     }
     // 전체 시스템을 동결하는 실험값이 단일 구간 보정 뒤의 다음 변동을 가리지 않게 한다.
     if (channel === 'original' && options.v2Sample?.prior) {
@@ -15925,7 +16182,7 @@
     const rows = previewMessages(messages);
     if (!rows) return skip();
     const scope = fullHashWithLen(JSON.stringify([chatKey, modelCtx?.model, modelCtx?.format,
-      config.modules, config.ltmStrategy, config.customLtmRules, config.roomOverrides[chatKey]?.mode]));
+      originalModules210(config), config.ltmStrategy, config.customLtmRules, config.roomOverrides[chatKey]?.mode]));
     const current = { scope, messages: rows, turn: fullHashWithLen(user.chatId), channel: 'original' };
     if (utf8ByteLength(JSON.stringify(current)) > ORIGINAL_PREVIEW_ROOM_BYTES) return skip();
     const prior = originalPreviewRooms.get(chatKey);
@@ -18490,7 +18747,7 @@
     const matched = originalUsers.filter((it) => !it.removed && (hasId(it, user) || it.anchorId.startsWith('anon:')) &&
       messages[it.origIdx].content.trim().replace(/\r\n?/g, '\n') === userText);
     if (matched.length !== 1 || matched[0] !== originalUsers[originalUsers.length - 1]) return skip('unpaired_turn');
-    const scope = fullHashWithLen(JSON.stringify([chatKey, modelCtx?.format, modelCtx?.model, modules,
+    const scope = fullHashWithLen(JSON.stringify([chatKey, modelCtx?.format, modelCtx?.model, originalModules210(config),
       config.modelScope, config.customLtmRules, config.roomOverrides[chatKey]?.mode]));
     return observeGenericPreTurn(genericOriginalRooms.get(chatKey), {
       channel: 'original', text: messages[0].content, turnId: user.chatId, scope,
@@ -18848,22 +19105,82 @@
     if (!actual) return { status: 'incomparable', reason: 'format' };
     const same = actual.hash === emit.layout.hash ||
       Boolean(entry.format === 'gemini' && emit.geminiLayout && actual.hash === emit.geminiLayout.hash);
+    if (emit.supersededBySkip && !same) {
+      return { status: 'incomparable', reason: 'superseded_skip' };
+    }
     const ltmLike = !same && actual.ltm.some((sig) => !emit.layout.ltm.includes(sig));
     return {
       status: same ? 'consistent' : 'changed_after_assist',
       reason: same ? 'matched' : ltmLike ? 'ltm_like' : 'downstream',
       modules: emit.modules.slice(), emitTs: emit.ts, telemetryTs: emit.telemetryTs,
+      lossPp:!same && Number.isFinite(emit.expectedPrefix) && Number.isFinite(entry.diff?.prefixMatchPct)
+        ? Math.max(0,emit.expectedPrefix-entry.diff.prefixMatchPct) : null,
+      emitSeq: emit.emitSeq, treatment: emit.treatment,
     };
   }
 
+  function matchesTelemetry210(tel, wire) {
+    return wire.emitSeq != null ? tel.emitSeq === wire.emitSeq : tel.ts === wire.telemetryTs;
+  }
+  function recoverSaturatedMainRow210(store, row, emit, opts = {}) {
+    if (!row || !row.wireFidelity || row.wireFidelity.emitSeq == null || !Number.isInteger(emit?.roomEmitSeq)) return;
+    if (!opts.uniqueRaw || emit.ambiguous || emit.supersededBySkip || row.wireFidelity.status === 'incomparable') return;
+    row.wireFidelity.roomEmitSeq = emit.roomEmitSeq;
+    if (!row.windowSaturated || row.bodyTruncated || row.truncatedRawOnly || row.isError ||
+        row.roomConfidence !== 'matched' || !row.isLikelyMain) return;
+    let prev = null;
+    for (const e of store.mainHistory || []) {
+      if (e && e !== row && e._seq < row._seq && e.chatKey === row.chatKey &&
+          e.roomConfidence === 'matched' && e.isLikelyMain && !e.isError) {
+        if (!prev || e._seq > prev._seq) prev = e;
+      }
+    }
+    if (!prev ? emit.roomEmitSeq !== 1 : prev.wireFidelity?.roomEmitSeq !== emit.roomEmitSeq - 1) return;
+    row.windowSaturated = false;
+    Object.assign(row, resolveRoomAttribution210(row, { emit: row.attribution === 'unique_emit' }));
+  }
+  function pairQueuedEmits210(store, emits, previousSeq, customRules) {
+    const pending = emits.filter(e => !store.pairedEmits?.has(e));
+    const rows = store.mainHistory.filter(r => r._seq > previousSeq && !r.isError && r.roomConfidence === 'matched')
+      .sort((a, b) => a._seq - b._seq);
+    // A later request can contain the preceding user turn. Prefer exact layouts over dialogue-only matches.
+    const rawMatches = rows.map(row => pending.filter(e => !emitMatchReason(e,row)));
+    const matches = rows.map((row, idx) => {
+      const candidates = rawMatches[idx];
+      const exact = candidates.filter(e => compareWireFidelity(e,row,{ customRules }).status === 'consistent');
+      return exact.length ? exact : candidates;
+    });
+    rows.forEach((row,i) => {
+      const [emit] = matches[i];
+      if (!emit || matches[i].length !== 1 || matches.filter(group => group.includes(emit)).length !== 1) return;
+      const wire = compareWireFidelity(emit,row,{ customRules });
+      row.wireFidelity = wire;
+      if (wire.emitSeq != null) {
+        row.treatment = emit.treatment;
+        row.observedAssistOff = false;
+        const hasCompetingPeer = rawMatches[i].some((e) =>
+          e !== emit && (e.ambiguous || e.supersededBySkip || e.originalUserHash === emit.originalUserHash)
+        );
+        const uniqueRaw = !hasCompetingPeer;
+        recoverSaturatedMainRow210(store, row, emit, { uniqueRaw });
+        (store.pairedEmits ||= new WeakSet()).add(emit);
+      }
+    });
+  }
   function pairFreshWireRows(store, emit, previousSeq, customRules) {
     if (!emit || store.pairedEmits?.has(emit)) return;
     const rows = store.mainHistory.filter((e) => e._seq > previousSeq && e.chatKey === emit.chatKey &&
-      e.roomConfidence === 'matched' && e.isLikelyMain && !e.isError);
+      e.roomConfidence === 'matched' && e.isLikelyMain && !e.isError)
+      .sort((a, b) => a._seq - b._seq);
     if (!rows.length) return;
     const matches = rows.filter((e) => !emitMatchReason(emit, e));
     for (const row of rows) {
       row.wireFidelity = compareWireFidelity(emit, row, { customRules, ambiguous: matches.length > 1 });
+      if (row.wireFidelity.emitSeq != null) {
+        row.treatment = emit.treatment;
+        row.observedAssistOff = false;
+        if (matches.length === 1) recoverSaturatedMainRow210(store, row, emit, { uniqueRaw: true });
+      }
     }
     if (matches.length) {
       if (!store.pairedEmits) store.pairedEmits = new WeakSet();
@@ -18967,6 +19284,9 @@
       modelFamily: opts?.modelCtx?.confidence ||
         classifyModelFamilyForAssist(opts?.modelCtx?.model, opts?.modelCtx?.format).confidence,
       telemetryTs: opts?.telemetryTs,
+      emitSeq: opts?.emitSeq,
+      roomEmitSeq: Number.isInteger(opts?.roomEmitSeq) ? opts.roomEmitSeq : null,
+      treatment: opts?.treatment,
       layout,
       geminiLayout,
       hostContextCut: Boolean(prompt.hostContextCut || opts?.hostContextCut),
@@ -19422,7 +19742,7 @@
 
       // 5) Module 2: Depth 고정 주입 & 범용 장기기억 꼬리 재배치 / 스마트 분할 (2B-auto는 Step 6.2로 후행 이동!)
       const v2Sample = observeV2Request(messages, ctx, config,
-        looksFullReset || isTrueRewind || effectiveHostContextCut || winRes.trimmedCount || struct.hypaplusCut > 0);
+        looksFullReset || isTrueRewind || effectiveHostContextCut || winRes.trimmedCount || struct.hypaplusCut > 0, loreMatchers);
       const reservedPost = config.v2.largeReferencePromotion ?
         struct.items.filter(it => it.region === 'post' && !it.isTrailingPrefill && !it.isChatMsg &&
           (estimateTokens(it.contentStr) >= 1500 ||
@@ -19834,7 +20154,26 @@
         baseTelemetry.simulations = observeOriginalPreview(messages, { ...ctx, v2Sample }, config, generic,
           frontCut || struct.hypaplusCut > 0 || ctx.hostContextCut || ctx.hostCaps?.prompt?.hostContextCut);
       }
-      const plan = generic?.plan;
+      let plan = generic?.plan;
+      const warmGeneric = ctx.warmPlan?.generic;
+      if (warmGeneric && v2Sample && generic?.next && !generic.next.cooldown && config.modules[warmGeneric.kind] &&
+          classifyGenericPreCandidate(messages[0].content,splitGenericPreSections(messages[0].content).find(s=>
+            s.openStart<=warmGeneric.start && s.nodeEnd>=warmGeneric.end),{customRules:config.customLtmRules,
+              loreMatchers:[...loreMatchers,...staticLoreMatchers]})?.mode===warmGeneric.mode) plan = warmGeneric;
+      if (plan && config.v2.policy210) {
+        const projected = formatDynamicTailMessage([...dynamicTailItems,{ kind:'generic', mode:plan.mode, text:plan.payload }]);
+        const fixed = struct.items.reduce((n,it) => n + (!it.removed && it.region === 'post' ? estimateTokens(it.contentStr) : 0),0);
+        if (fixed + estimateTokens(projected.content) > 1400) plan = null;
+        else if (v2Sample && config.v2.historyProtection) {
+          const { aligned, next } = v2Sample;
+          const history = planHistoryStabilization(messages,aligned,next.history,config.v2);
+          const prior = formatDynamicTailMessage(dynamicTailItems);
+          const reserved = prior ? estimateTokens(prior.content) : 0;
+          const candidate = { index:0, end:plan.end, deltaTailTokens:estimateTokens(projected.content)-reserved };
+          const keep = rankTailMoves210(messages,[candidate,...history],aligned.rows.at(-1).index,fixed+reserved);
+          if (!keep.has(candidate)) plan = null;
+        }
+      }
       const bodyBeforeGeneric = plan ? out.slice() : null;
       if (plan) {
         out[0] = { ...messages[0], content: plan.remaining };
@@ -19923,7 +20262,7 @@
 
       if (v2Sample) {
         const composed = finishV2Request(messages,out,v2Sample,config,nextState,priorV2Ledger,
-          { generic: !!plan, cold: !hadPriorTurn });
+          { warm:ctx.warmPlan, items:struct.items, generic: !!plan, cold: !hadPriorTurn });
         const roomBytes = utf8ByteLength(JSON.stringify([v2Sample.next,
           nextState.staticAnchorLedger.filter(e => e.source === 'v2_reference')]));
         if (!composed || roomBytes > 1048576) {
@@ -19932,6 +20271,10 @@
             multi: { cooldown: 2, turn: v2Sample.turn } },8);
           return { messages, modified:false, nextChatState:safeOrigState,
             telemetry:{ ...baseTelemetry, reason:'v2_conservation', status:'passthrough', label:'원문 보존 또는 꼬리 예산 확인 실패' } };
+        }
+        if (ctx.proof210) {
+          ctx.proof210.moves = composed.moves || [];
+          if (plan) ctx.proof210.moves.push({...plan,index:0,kind:plan.mode==='smart_split'?'genericSmartSplit':'genericTailStrip'});
         }
         baseTelemetry.v2RoomBytes = roomBytes;
         setLru(v2Rooms,chatKey,v2Sample.next,8);
@@ -20007,6 +20350,8 @@
           ...baseTelemetry,
           bardWiki: messages.some((m) => typeof m.content === 'string' && containsBardWikiMaterial(m.content)),
           hostContextCut: effectiveHostContextCut,
+          rewind: Boolean(looksFullReset || isTrueRewind),
+          externalLtm: struct.items.some(it=>it.isSupaMemory || it.ltmManaged || it.hadExplicitLtm),
           m4AbsorbedHostFrontCut,
           ...(generic ? { genericPre: generic.summary, mutationEligible: Boolean(plan) } : {}),
           status: modified ? 'applied' : 'noop',
@@ -20107,6 +20452,7 @@
       : null;
     return {
       ts: Number.isFinite(Number(tel.ts)) ? Number(tel.ts) : Date.now(),
+      emitSeq: tel.emitSeq, treatment: tel.treatment || 'unknown',
       chatKey: String(tel.chatKey || 'default'),
       status: String(tel.status || 'passthrough'),
       reason: String(tel.reason || ''),
@@ -20232,6 +20578,7 @@
     for (let i = 0; i < assistHistory.length; i++) {
       const cand = assistHistory[i];
       if (!cand || typeof cand !== 'object' || isIgnoredAuxTel(cand)) continue;
+      if (latest.wireFidelity?.emitSeq != null && cand.emitSeq !== latest.wireFidelity.emitSeq) continue;
       if (latestChatKey && cand.chatKey && cand.chatKey !== 'default' && String(cand.chatKey) !== latestChatKey) {
         continue;
       }
@@ -20517,10 +20864,13 @@
       };
     }
 
-    const messages = [
-      { role: 'system', content: ANCHAN_DIAG_SYSTEM_PROMPT },
-      { role: 'user', content: String(consultText || '') },
-    ];
+    const messages =
+      Array.isArray(opts.rawMessages) && opts.rawMessages.length > 0
+        ? opts.rawMessages
+        : [
+            { role: 'system', content: ANCHAN_DIAG_SYSTEM_PROMPT },
+            { role: 'user', content: String(consultText || '') },
+          ];
 
     let timedOut = false;
     let timeoutKind = null;
@@ -20858,7 +21208,7 @@
 
     // 2) 후행 플러그인 순서 드리프트 고착
     if (
-      assistConfig.enabled &&
+      (assistConfig.enabled || ['base','overlay'].includes(assistHistory[0]?.treatment) && assistConfig.v2?.autopilot) &&
       (assistPriorityState.status === 'persistent_conflict' || (Number(assistPriorityState.driftCount) || 0) >= 2)
     ) {
       const culprit = safeSlice(redactSensitiveText(String(assistPriorityState.lastDetectedLabel || '').trim()), 48);
@@ -20998,7 +21348,7 @@
     if (caps.perm?.fetchLogs === 'denied') notes.push('로그 읽기 권한이 없어 전송 결과는 확인할 수 없습니다.');
     if (prompt.firstSystemHoisted) notes.push('첫 시스템이 대화 뒤에 있습니다. 호스트가 맨 앞으로 옮길 수 있어 데이터 보정을 막았습니다 (#416).');
     if (prompt.hostContextCut) notes.push('앞 대화가 잘려 원본과 전송 구조의 비교를 보류합니다.');
-    const freshEmit = tel && latest?.wireFidelity?.telemetryTs && tel.ts !== latest.wireFidelity.telemetryTs;
+    const freshEmit = tel && latest?.wireFidelity?.telemetryTs && !matchesTelemetry210(tel,latest.wireFidelity);
     const fidelity = freshEmit ? null : latest?.wireFidelity;
     const isHarmlessStableDrift = (entry, fid = entry?.wireFidelity) => (
       fid?.status === 'changed_after_assist' &&
@@ -21031,7 +21381,8 @@
     };
     const applied = (fidelity?.modules || tel?.appliedModules || []).filter((key) => Object.hasOwn(PREVIEW_MODULES, key));
     const appliedText = applied.length ? applied.map((key) => PREVIEW_MODULES[key]).join(' · ') :
-      !config.enabled ? '보정 꺼짐' : tel ? '원본 유지' : '보정 기록 없음';
+      !config.enabled && !['base','overlay','manual'].includes(fidelity?.treatment || tel?.treatment)
+        ? '보정 꺼짐' : tel ? '원본 유지' : '보정 기록 없음';
     const timeLabel = latest?.timeSource === 'host' ? '호스트 시각' : latest?.timeSource === 'live_observed' ?
       '관측 시각' : '시각 미확인';
     const knownCode = Object.hasOwn(BOUNDARY_CAUSES, latest?.boundaryEvent) ? latest.boundaryEvent : '';
@@ -21039,6 +21390,7 @@
       counts: summarizeRoomObservations(history, chatKey), filter: Boolean(input.verifiedOnly),
       hasLatest: Boolean(latest), roomVerified, notes, counterLabel, timeLabel,
       diagnostics: {
+        treatment: fidelity?.treatment || tel?.treatment || latest?.treatment || 'unknown',
         wire: describeWireFidelity(fidelity), wireStatus: fidelity?.status || 'incomparable',
         shadow: describeWireShadow(latest?.genericPre), boundary: describeBoundary(latest),
         boundaryEvent: knownCode, applied: appliedText, firstSystemHoisted: Boolean(prompt.firstSystemHoisted),
@@ -22168,6 +22520,113 @@
         .ag-modal :is(.ag-item-head, .ag-group-details > summary, .ag-assist-history > summary, .ag-diag-details > summary):focus-visible {
           outline-offset: -2px;
         }
+        .ag-v210-profile-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+          padding: 10px 12px; border-radius: 10px;
+          border: 1px solid var(--ag-diag-code-border); background: var(--ag-diag-code-bg);
+          min-width: 0; max-width: 100%;
+        }
+        .ag-v210-profile-row > label {
+          font-size: 12.5px; font-weight: 700; color: var(--ag-text-strong);
+        }
+        .ag-v210-profile-ctrl {
+          display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+        }
+        .ag-v210-select {
+          width: auto; min-width: 108px;
+        }
+        .ag-v210-summary {
+          display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px;
+          border: 1px solid var(--ag-border-sub); background: var(--ag-surface-sub);
+          font-size: 11.5px; line-height: 1.5; color: var(--ag-text-primary);
+          min-width: 0; max-width: 100%; overflow-wrap: anywhere;
+        }
+        .ag-v210-chip-row {
+          display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+        }
+        .ag-v210-vis-line {
+          color: var(--ag-text-secondary); font-size: 11.5px; overflow-wrap: anywhere;
+        }
+        .ag-v210-session {
+          padding: 10px 12px; border-radius: 10px;
+          border: 1px solid var(--ag-diag-code-border); background: var(--ag-surface-sub);
+          display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; line-height: 1.45;
+          color: var(--ag-text-primary); min-width: 0; max-width: 100%; overflow-wrap: anywhere;
+        }
+        .ag-v210-session-grid, .ag-v210-kv-grid {
+          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px;
+          min-width: 0; max-width: 100%;
+        }
+        .ag-v210-kv {
+          display: flex; flex-direction: column; gap: 2px; min-width: 0;
+          padding: 6px 8px; border-radius: 8px;
+          border: 1px solid var(--ag-border-sub); background: var(--ag-diag-code-bg);
+        }
+        .ag-v210-kv span { font-size: 11px; color: var(--ag-text-muted); }
+        .ag-v210-kv strong { font-size: 12.5px; color: var(--ag-text-strong); font-variant-numeric: tabular-nums; }
+        .ag-v210-cards {
+          display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%;
+        }
+        .ag-v210-card {
+          padding: 10px 12px; border-radius: 10px;
+          border: 1px solid var(--ag-border-sub); background: var(--ag-diag-code-bg);
+          display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; line-height: 1.5;
+          color: var(--ag-text-primary); min-width: 0; max-width: 100%; overflow-wrap: anywhere;
+        }
+        .ag-v210-card-warn {
+          border-color: var(--ag-text-warn);
+        }
+        .ag-v210-card-head {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+        }
+        .ag-v210-card-title {
+          font-size: 12px; font-weight: 700; color: var(--ag-text-heading);
+        }
+        .ag-v210-muted {
+          font-size: 11px; color: var(--ag-text-muted);
+        }
+        .ag-v210-actions {
+          display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+        }
+        .ag-v210-forecast-grid {
+          display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;
+          min-width: 0; max-width: 100%;
+        }
+        .ag-v210-forecast-item {
+          padding: 6px 8px; border-radius: 8px;
+          border: 1px solid var(--ag-border-sub); background: var(--ag-surface-sub);
+          display: flex; flex-direction: column; gap: 2px; font-size: 11px; min-width: 0;
+        }
+        .ag-v210-forecast-item.is-rec {
+          border-color: var(--ag-text-accent);
+        }
+        .ag-v210-forecast-item strong {
+          font-size: 12px; color: var(--ag-text-strong); font-variant-numeric: tabular-nums;
+        }
+        .ag-v210-deduct-list {
+          margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px;
+          color: var(--ag-text-secondary);
+        }
+        .ag-modal.ag-theme-light .ag-v210-profile-row, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-profile-row,
+        .ag-modal.ag-theme-light .ag-v210-card, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-card,
+        .ag-modal.ag-theme-light .ag-v210-kv, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-kv {
+          background: #ffffff; border-color: var(--ag-control-line); color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-v210-summary, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-summary,
+        .ag-modal.ag-theme-light .ag-v210-session, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-session,
+        .ag-modal.ag-theme-light .ag-v210-forecast-item, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-forecast-item {
+          background: #f8fafc; border-color: var(--ag-control-line); color: #0f172a;
+        }
+        .ag-modal.ag-theme-light .ag-v210-card-warn, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-card-warn {
+          background: #fffbeb; border-color: #b45309; color: #78350f;
+        }
+        .ag-modal.ag-theme-light .ag-v210-forecast-item.is-rec, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-v210-forecast-item.is-rec {
+          background: #f0f9ff; border-color: #0284c7;
+        }
+        @media (max-width: 520px) {
+          .ag-v210-forecast-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+          .ag-v210-session-grid, .ag-v210-kv-grid { grid-template-columns: minmax(0, 1fr); }
+        }
         @media (forced-colors: active) {
           .ag-modal :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
             outline: 2px solid highlight; outline-offset: 2px;
@@ -22175,8 +22634,11 @@
           .ag-tab[aria-selected="true"] {
             border: 2px solid highlight; border-bottom-width: 3px;
           }
-          .ag-help-panel, .ag-btn-danger {
+          .ag-help-panel, .ag-btn-danger, .ag-v210-card, .ag-v210-summary, .ag-v210-session {
             border: 2px solid canvastext;
+          }
+          .ag-v210-forecast-item.is-rec {
+            border: 2px solid highlight;
           }
         }
         @media (prefers-reduced-motion: reduce) {
@@ -22188,7 +22650,7 @@
         @media (pointer: coarse) {
           .ag-modal .ag-btn, .ag-modal .ag-btn-sm, .ag-modal .ag-tab, .ag-modal .ag-help-btn,
           .ag-modal .ag-chip-remove-btn, .ag-modal .ag-lane-pill, .ag-modal .ag-link-chip,
-          .ag-modal .ag-theme-select, .ag-modal .ag-select, .ag-modal .ag-input,
+          .ag-modal .ag-theme-select, .ag-modal .ag-select, .ag-modal .ag-v210-select, .ag-modal .ag-input,
           .ag-modal .ag-check-wrap, .ag-modal .ag-plugin-jump-btn, .ag-modal #ag-ttl-alarm-toggle {
             min-height: 36px; min-width: 36px;
           }
@@ -22219,6 +22681,60 @@
     storedStatusProtection: false, largeReferencePromotion: false, multiSection: false,
     loreOrderStabilization: false, pricingPreview: false, writeShield: false, slowReader: false,
   });
+  // Synchronous SHA-256, UTF-8 with replacement for unpaired surrogates.
+  const SHA256_K210 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  function sha256HexSync(text) {
+    const h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const bytes = [];
+    for (const ch of text) {
+      let n = ch.codePointAt(0);
+      if (n >= 0xd800 && n <= 0xdfff) n = 0xfffd;
+      if (n < 128) bytes.push(n);
+      else {
+        if (n < 2048) bytes.push(192 | n >> 6);
+        else {
+          if (n < 65536) bytes.push(224 | n >> 12);
+          else bytes.push(240 | n >> 18,128 | n >> 12 & 63);
+          bytes.push(128 | n >> 6 & 63);
+        }
+        bytes.push(128 | n & 63);
+      }
+    }
+    const bits = bytes.length * 8;
+    bytes.push(128);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let i = 7; i >= 0; i--) bytes.push(Math.floor(bits / 256 ** i) & 255);
+    const w = new Uint32Array(64);
+    const rot = (x,n) => x >>> n | x << (32-n);
+    for (let pos = 0; pos < bytes.length; pos += 64) {
+      let [a,b,c,d,e,f,g,z] = h;
+      for (let i = 0; i < 64; i++) {
+        if (i < 16) {
+          const j = pos + 4*i;
+          w[i] = bytes[j]<<24 | bytes[j+1]<<16 | bytes[j+2]<<8 | bytes[j+3];
+        } else {
+          const x = w[i-15], y = w[i-2];
+          w[i] = w[i-16] + (rot(x,7)^rot(x,18)^x>>>3) + w[i-7] + (rot(y,17)^rot(y,19)^y>>>10);
+        }
+        const t = z + (rot(e,6)^rot(e,11)^rot(e,25)) + ((e&f)^(~e&g)) + SHA256_K210[i] + w[i];
+        const u = (rot(a,2)^rot(a,13)^rot(a,22)) + ((a&b)^(a&c)^(b&c));
+        z=g; g=f; f=e; e=(d+t)|0; d=c; c=b; b=a; a=(t+u)|0;
+      }
+      [a,b,c,d,e,f,g,z].forEach((x,i) => { h[i] = (h[i]+x)>>>0; });
+    }
+    return h.map(x => x.toString(16).padStart(8,'0')).join('');
+  }
+  const roomDigest210 = key => sha256HexSync('anchan:210:room\0' + key);
+
   function normalizeV2(raw) {
     const out = { ...V2_DEFAULTS };
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -22227,6 +22743,14 @@
         if (typeof out[key] === 'boolean') out[key] = raw[key] === true;
         else if (key === 'view' && raw[key] === 'expert') out.view = 'expert';
         else if (key === 'autopilotScope' && raw[key] === 'all') out.autopilotScope = 'all';
+      }
+      const p = Object.hasOwn(raw,'policy210') && raw.policy210;
+      if (p && typeof p === 'object' && !Array.isArray(p) && p.v === 1 &&
+          ['safe','balanced','max'].includes(p.profile) && typeof p.room === 'string' &&
+          /^(?:[0-9a-f]{64})?$/i.test(p.room) &&
+          ['warm','streamUsage','smartYield'].every(k => typeof p[k] === 'boolean')) {
+        out.policy210 = { v:1, profile:p.profile, room:p.room.toLowerCase(),
+          warm:p.warm, streamUsage:p.streamUsage, smartYield:p.smartYield };
       }
     }
     return out;
@@ -22348,6 +22872,97 @@
     };
     return visit(value,0) ? chunks.join('') : null;
   }
+  function evaluateTrailingInterference210(history,key) {
+    const rows = verifiedRoomRows(history,key).filter(r=>r.model && r.model!=='unknown' && !r.isReroll && !r.bodyTruncated && !r.truncatedRawOnly &&
+      !r.boundaryEvent && !r.diff?.shiftedFront && r.wireFidelity?.emitSeq != null &&
+      ['base','overlay','manual'].includes(r.treatment));
+    const head = rows[0];
+    const seen = new Set();
+    const recent = rows.filter(r=>{
+      if (r.model!==head.model || r.format!==head.format || r.route!==head.route || seen.has(r.wireFidelity.emitSeq)) return false;
+      seen.add(r.wireFidelity.emitSeq);
+      return true;
+    }).slice(0,3);
+    const hits = recent.filter(r=>r.wireFidelity.status==='changed_after_assist' &&
+      (r.wireFidelity.reason==='ltm_like' || r.wireFidelity.lossPp>=5)).length;
+    return { samples:recent.length, hits, trigger:hits>=2 };
+  }
+  // A lower bound on the prefix shared by two emitted prompts, in complete message units.
+  function emittedPrefix210(messages,prior) {
+    const parts = messages.map(m=>[m.role,fullHashWithLen(m.content),m.content.length]);
+    let shared = 0;
+    for (let i=0;i<parts.length;i++) {
+      if (prior?.[i]?.[0]!==parts[i][0] || prior[i][1]!==parts[i][1]) break;
+      shared += parts[i][2];
+    }
+    const total = parts.reduce((s,v)=>s+v[2],0);
+    return { parts, pct:prior && total ? 100*shared/total : null };
+  }
+  function buildRoomHealth210(history,key) {
+    const rows = verifiedRoomRows(history,key).filter(r=>!r.isReroll && !r.usageSuspicious && !r.boundaryEvent &&
+      r.model && r.model!=='unknown' && !r.bodyTruncated && !r.truncatedRawOnly && !r.windowSaturated && !r.diff?.shiftedFront &&
+      ['off','base','manual','overlay'].includes(r.treatment));
+    const head = rows[0];
+    const compatible = rows.filter(r=>r.model===head.model && r.format===head.format && r.route===head.route);
+    const split = compatible.findIndex(r=>r.treatment!==head.treatment);
+    const group = list => {
+      const measured = list.filter(r=>hasMeasuredCacheRatio(r.usage) && r.usage.promptTokens>0 &&
+        r.usage.cachedTokens>=0 && r.usage.cachedTokens<=r.usage.promptTokens);
+      const tokens = measured.reduce((s,r)=>s+r.usage.promptTokens,0);
+      const prefix = list.filter(r=>Number.isFinite(r.diff?.prefixMatchPct) && r.estTokens>0);
+      const total = prefix.reduce((s,r)=>s+r.estTokens,0);
+      return { treatment:list[0]?.treatment || 'unknown', count:list.length, measured:measured.length, tokens,
+        hitPct:measured.length>=3 ? 100*measured.reduce((s,r)=>s+r.usage.cachedTokens,0)/tokens : null,
+        prefixPct:prefix.length>=3 ? prefix.reduce((s,r)=>s+r.diff.prefixMatchPct*r.estTokens,0)/total : null,
+        reportedUsd:list.length>=3 && list.every(r=>Number.isFinite(r.usage?.reportedCostUsd) && r.usage.reportedCostUsd>=0)
+          ? list.reduce((s,r)=>s+r.usage.reportedCostUsd,0) : null };
+    };
+    const after = group(split<0 ? compatible : compatible.slice(0,split));
+    const earlier = [];
+    if (split>=0) for (const row of compatible.slice(split)) {
+      if (row.treatment!==compatible[split].treatment) break;
+      earlier.push(row);
+    }
+    const before = group(earlier);
+    return { before,after,deltaPp:before.hitPct!=null && after.hitPct!=null ? after.hitPct-before.hitPct : null };
+  }
+  function forecastQuantizedWindow210(input = {}) {
+    const { L,g } = input;
+    if (input.externalLtm || input.hostCut || input.rewind || !resolveGeminiCachePolicy(input).eligible ||
+        !Number.isSafeInteger(L) || L<4096 || !Number.isFinite(g) || g<=0 || g*2>=L ||
+        input.messages<4 || !Number.isInteger(input.messages)) return { available:false };
+    const choices = [15,20,25,30].map(pct=>{
+      let length = L, cost = 0, cuts = 0;
+      const chunk = Math.ceil(L*pct/100);
+      for (let i=0;i<32;i++) {
+        length += g;
+        const rebuild = length>L;
+        if (rebuild) {
+          cuts++;
+          length = Math.max(input.protectedTokens || 2*g,length-chunk);
+          if (length>L) return null;
+        }
+        const read = rebuild ? 0 : Math.max(0,length-g);
+        cost += read*0.05+(length-read)*1.25;
+      }
+      return { pct,cuts,cost };
+    }).filter(Boolean);
+    if (!choices.length) return { available:false };
+    return { available:true, turns:32, reference:Math.sqrt(48*L*g), choices,
+      recommendedPct:choices.reduce((a,b)=>a.cost<=b.cost?a:b).pct, recommendationOnly:true };
+  }
+  function buildCompatibilityScore210(report,verifiedModuleLore = false) {
+    const weights = { rolling:30,editRequest:20,npcFilter:15,rolls:10,duplicateBuckets:10,largeStatic:10 };
+    const deductions = Object.entries(weights).filter(([k])=>report[k]>0).map(([key,points])=>({key,points}));
+    if (report.phiChars>=4096) deductions.push({key:'phiChars',points:10});
+    const score = Math.max(0,100-deductions.reduce((n,d)=>n+d.points,0));
+    const grade = score>=90?'A':score>=80?'B':score>=70?'C':score>=60?'D':score>=50?'E':'F';
+    return { score,grade,deductions,partial:!!report.partial || !report.modulesInspected,
+      label:report.partial || !report.modulesInspected ? '예비 등급' : '검사 완료',
+      moduleLoreVerified:verifiedModuleLore===true, moduleScriptsInspected:false,
+      profile:score>=70?'balanced':'safe', recommendation:score>=70?'균형':'안전' };
+  }
+
   function scanMegaBotPreflight(snapshot = {}) {
     const entries = Array.isArray(snapshot) ? snapshot : snapshot.entries ?? snapshot.lorebookEntries ?? snapshot.lorebook ?? snapshot.globalLore;
     const out = { scanned: 0, scripts: 0, bytes: 0, partial: !Array.isArray(entries), modulesInspected: false,
@@ -22390,6 +23005,7 @@
     }
     Object.assign(out, summarizeLoreOrderBuckets(scanned));
     if (out.partial) out.coverage = '부분 검사 · ' + out.coverage;
+    if (snapshot.policy210) out.compatibility210 = buildCompatibilityScore210(out,snapshot.moduleLoreVerified);
     return { ...out, risks: buildMegaBotRiskSummary(out) };
   }
 
@@ -22519,7 +23135,7 @@
       const pol = buildPrivateRowPolicyProjection(row, previewPolicy);
       lines.push('- 전송 검증 · ' + p.wire, '- 적용 내역 · ' + (p.applied || '없음'), JSON.stringify(p), JSON.stringify({ policy: pol }));
       if (!plugin && Number.isFinite(row.wireFidelity?.telemetryTs)) {
-        const pairs = (opts.assistHistory || []).filter((e) => e.chatKey === chatKey && e.ts === row.wireFidelity.telemetryTs);
+        const pairs = (opts.assistHistory || []).filter((e) => e.chatKey === chatKey && matchesTelemetry210(e,row.wireFidelity));
         if (pairs.length === 1) {
           const e = pairs[0];
           lines.push(JSON.stringify({
@@ -22626,7 +23242,92 @@
       (!breaker.state || breaker.state === 'CLOSED') && !breaker.pending &&
       (pending.auxiliary || pending.resets || ctx.slowReader === true && pending.slow));
   }
-  function validateBodyConservation(input, output) {
+  const streamMember210 = '"stream_options":{"include_usage":true},';
+  const digest210 = (domain,value) => sha256HexSync('anchan:210:' + domain + '\0' + JSON.stringify(value));
+  function streamRoute210(ctx) {
+    if (ctx?.authoritative !== true || ctx.lane !== 'model' || !isTrustedRamChatKey(ctx.room) ||
+        typeof ctx.requestId !== 'string' || !ctx.requestId.trim() || ctx.requestId.length > 256 ||
+        typeof ctx.model !== 'string' || !ctx.model.trim() || ctx.model.length > 160 ||
+        typeof ctx.url !== 'string' || !/^https:\/\/[a-z0-9.-]+(?::\d+)?\/(?:[\w.-]+\/)*chat\/completions\/?(?:\?[^#]*)?$/i.test(ctx.url) ||
+        /\/\.\.?\//.test(ctx.url)) return null;
+    const url = new URL(ctx.url);
+    if (/(?:^|\.)(?:googleapis|anthropic)\.com\.?$/i.test(url.hostname)) return null;
+    return digest210('route',url.origin+url.pathname.replace(/\/$/,'')) + digest210('model',ctx.model);
+  }
+  function classifyStreamingBody210(raw) {
+    try {
+      const string = typeof raw === 'string';
+      if (string && raw.length > 4194304) return null;
+      const body = string ? JSON.parse(raw) : raw;
+      if (!body || Array.isArray(body) || typeof body !== 'object' || 'stream_options' in body) return null;
+      const keys = Reflect.ownKeys(body);
+      if (keys.some(k => typeof k !== 'string' ||
+          !/^(model|messages|stream|temperature|top_p|max_tokens|max_completion_tokens|n|stop|seed|user|tools|tool_choice|parallel_tool_calls|response_format|presence_penalty|frequency_penalty|logit_bias|logprobs|top_logprobs|reasoning_effort|service_tier|store|metadata)$/.test(k) ||
+          !Object.getOwnPropertyDescriptor(body,k).enumerable || !Object.hasOwn(Object.getOwnPropertyDescriptor(body,k),'value'))) return null;
+      if (!['model','stream','messages'].every(k=>Object.hasOwn(body,k)) || body.stream !== true ||
+          typeof body.model !== 'string' || !Array.isArray(body.messages) || !body.messages.length ||
+          !body.messages.every(m => m && ['system','developer','user','assistant','tool'].includes(m.role) && typeof m.content === 'string')) return null;
+      if (string) {
+        let depth = 0, fields = 0;
+        for (const token of raw.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:]/g)) {
+          const c = token[0][0];
+          if (c === '{' || c === '[') depth++;
+          if (c === '}' || c === ']') depth--;
+          if (c === ':' && depth === 1) fields++;
+        }
+        if (fields !== keys.length) return null;
+      }
+      return { string, body, signature: digest210('request',body.messages.map(m=>[m.role,m.content])) };
+    } catch { return null; }
+  }
+  function advanceRouteBreaker210(previous = {}, event = {}) {
+    const routes = new Map(previous.routes || []);
+    let pending = previous.pending || null;
+    if (pending) {
+      const expired = event.ts - pending.ts >= 120000;
+      if (expired || event.uncertain || event.requestId === pending.id && !event.inject && event.ts >= pending.ts) {
+        const code = event.status;
+        routes.set(pending.route, expired || event.uncertain ? 'SUSPENDED' :
+          code === 400 || code === 422 ? 'OPEN' : code >= 200 && code < 300 ? 'CLOSED' : 'SUSPENDED');
+        pending = null;
+      }
+    } else if (event.inject && event.route && event.requestId && Number.isFinite(event.ts) &&
+        (routes.get(event.route) || 'CLOSED') === 'CLOSED') {
+      // Never evict a tripped route to make a blocked retry possible.
+      if (routes.size >= 32 && !routes.has(event.route)) {
+        const idle = [...routes].find(([,state])=>state === 'CLOSED');
+        if (!idle) return { routes,pending };
+        routes.delete(idle[0]);
+      }
+      routes.set(event.route,'CLOSED');
+      pending = { route:event.route, id:event.requestId, ts:event.ts };
+    }
+    return { routes,pending };
+  }
+  function planStreamingUsage210(raw, ctx, receipts, breaker) {
+    try {
+      const route = streamRoute210(ctx);
+      if (!route || ctx.streamUsage !== true || breaker.pending || !Number.isFinite(ctx.ts)) return raw;
+      const b = advanceRouteBreaker210(breaker,{...ctx,route,inject:true});
+      if (!b.pending) return raw;
+      const hits = receipts.filter(r => r.requestId === ctx.requestId && ctx.ts >= r.ts && ctx.ts-r.ts < 30000);
+      const p = hits[0];
+      if (hits.length !== 1 || p.fallback || p.route !== route || p.room !== ctx.room || p.lane !== ctx.lane) return raw;
+      const x = classifyStreamingBody210(raw);
+      if (!x || x.body.model !== ctx.model || p.signature !== x.signature) return raw;
+      const out = x.string ? raw.replace('{','{'+streamMember210) : {...raw,stream_options:{include_usage:true}};
+      return validateBodyConservation(raw,out,'stream') ? out : raw;
+    } catch { return raw; }
+  }
+  function validateBodyConservation(input, output, mode = 'gemini') {
+    if (mode === 'stream') {
+      const x = classifyStreamingBody210(input);
+      if (!x) return false;
+      if (x.string) return output === input.replace('{','{'+streamMember210);
+      return !!output && Object.hasOwn(output,'stream_options') && output.stream_options?.include_usage === true &&
+        Object.keys(output.stream_options).length === 1 && Object.keys(output).length === Object.keys(input).length+1 &&
+        Object.keys(input).every(k=>Object.hasOwn(output,k) && output[k] === input[k]);
+    }
     const x = classifyGeminiBody(input);
     if (!x.valid) return false;
     if (x.string) return output === input.replace('{', '{"' + x.key + '":{"mode":"OFF"},');
@@ -22669,14 +23370,28 @@
     }
     return { room, ids };
   }
-  function independentFields(text) {
+  const STRUCTURED_TAG_ALLOW_RE = /^(?:status|state|stats|inventory|hud|display|weather|flags|location|party|quest|clock|time|region|variables|상태|상태창|소지품|위치)\d*$/iu;
+  const STRUCTURED_TAG_DENY_RE = /(?:dialogue|chat|speech|command|order|narrative|story|scene|event|log|script|prose|대사|대화|명령|지시|서사|장면)\d*(?:$|[_-])/iu;
+  function isAllowedStructuredTagName(name) {
+    return typeof name === 'string' && /^[\p{L}][\p{L}\d_-]{1,39}$/u.test(name) &&
+      !STRUCTURED_TAG_DENY_RE.test(name) && (STRUCTURED_TAG_ALLOW_RE.test(name) ||
+        /^(?:world[_-]time|quest[_-]tracker|game[_-]state|player[_-]inventory|current[_-]location)\d*$/iu.test(name) ||
+        name.split(/[_-]/).every(token=>STRUCTURED_TAG_ALLOW_RE.test(token)));
+  }
+  function independentFields(text, allowColon = false) {
+    if (text.length>4096 || utf8ByteLength(text)>4096) return null;
     const keys = [];
-    for (const line of text.trim().split(/\r?\n/)) {
-      const m = /^([\p{L}_][\p{L}\d_.-]{0,47})[ \t]*=[ \t]*([^<>{}\r\n=]+)$/u.exec(line.trim());
-      if (!m || !m[2].trim() || keys.includes(m[1]) || !genericFieldShape(line) || keys.length >= 16) return null;
+    for (const rawLine of text.trim().split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = allowColon
+        ? /^([\p{L}_][\p{L}\d_.-]{0,47})[ \t]*([:=])[ \t]*([^<>{}\r\n=]+)$/u.exec(line)
+        : /^([\p{L}_][\p{L}\d_.-]{0,47})[ \t]*(=)[ \t]*([^<>{}\r\n=]+)$/u.exec(line);
+      if (!m || m[3].trim().length>160 || !safeStateField210(m[1],m[2],m[3]) ||
+          keys.includes(m[1]) || !genericFieldShape(line) || keys.length >= 16) return null;
       keys.push(m[1]);
     }
-    return keys;
+    return keys.length > 0 ? keys : null;
   }
   function classifyTransientHistorySpan(text) {
     if (typeof text !== 'string' || utf8ByteLength(text) > 2048) return null;
@@ -22686,14 +23401,14 @@
       if (!/\d+년\s*\d+월\s*\d+일/.test(f[0]) || !/(시|時)/.test(f[1]) || !/(^|\s)@[a-z_0-9-]+$/i.test(f[3]) || !/\d/.test(f[4])) return null;
       return 'MRS/' + f.length;
     }
-    const m = /^<(status|display|hud|stats|state|상태창)>([^<>]+)<\/\1>$/i.exec(text);
-    const keys = m && independentFields(m[2]);
+    const m = /^<([\p{L}][\p{L}\d_-]{1,39})>([^<>]+)<\/\1>$/iu.exec(text);
+    const keys = m && isAllowedStructuredTagName(m[1]) && !isGenericDirective(m[1]) && independentFields(m[2], true);
     return keys ? m[1] + '/' + keys.join('/') : null;
   }
   function statusParts(text, role) {
     const spans = [];
     let base = text;
-    for (const m of text.matchAll(/^<(status|display|hud|stats|state|상태창)>[^<>]+<\/\1>(?=\r?$)/gim)) {
+    for (const m of text.matchAll(/^<([\p{L}][\p{L}\d_-]{1,39})>[^<>]+<\/\1>(?=\r?$)/gimu)) {
       const shape = classifyTransientHistorySpan(m[0]);
       if (!shape) continue;
       spans.push({ start: m.index, end: m.index + m[0].length, shape });
@@ -22801,7 +23516,7 @@
     const plans = [];
     let slots = MAX_STATIC_ANCHORS - ledger.length;
     for (const b of blocks) {
-      if (!observation?.items.some(x => x.turns.length === 3 && x.text === b.text)) continue;
+      if (!options.warm?.some(p=>p.kind==='largeReferencePromotion' && p.text===b.text) && !observation?.items.some(x => x.turns.length === 3 && x.text === b.text)) continue;
       const existing = ledger.find(e => e.text === b.text);
       if (existing && existing.source !== 'v2_reference' || !existing && slots <= 0) continue;
       const placement = existing?.placement || (options.cold ? 'pre' : 'turn');
@@ -22824,14 +23539,26 @@
 
   function classifyStructuredRegion(text, section, options = {}) {
     if (section.kind !== 'xml' || section.protected || isGenericDirective(section.name) ||
-        !/^(?:status|state|stats|inventory|hud|display|weather|flags|location|npc|party|quest|clock|time|region|data|variables|상태|상태창|소지품|위치)\d*$/i.test(section.name)) return null;
+        !isAllowedStructuredTagName(section.name)) return null;
     const start = section.openStart, end = section.nodeEnd;
     const raw = text.slice(start,end);
     if (text.slice(start,section.bodyStart) !== '<' + section.name + '>' ||
         !/(?:^|\n)[ \t]*$/.test(text.slice(0,start)) || !/^[ \t]*(?:\r?\n|$)/.test(text.slice(end)) ||
         isGenericProtectedText(raw, options) || isGenericLoreText(raw, options)) return null;
-    const keys = independentFields(text.slice(section.bodyStart,section.bodyEnd));
+    const keys = independentFields(text.slice(section.bodyStart,section.bodyEnd), true);
     return keys && { start, end, id: section.name + '/' + keys.join('/'), text: raw };
+  }
+  function normalizeM1Frame210(text, literals) {
+    if (!literals?.length) return text;
+    const unique = new Set(literals.filter(s=>typeof s==='string' && s.trim().length>=16).map(s=>s.trim()));
+    for (const literal of [...unique].sort((a,b)=>b.length-a.length)) {
+      const start = text.indexOf(literal);
+      if (start<0 || start!==text.lastIndexOf(literal)) continue;
+      const end = start+literal.length;
+      if (!/(?:^|\n)[ \t]*$/.test(text.slice(0,start)) || !/^[ \t]*(?:\r?\n|$)/.test(text.slice(end))) continue;
+      text = text.slice(0,start)+text.slice(end);
+    }
+    return text.replace(/[ \t]+(?=\r?\n)/g,'').replace(/(?:\r?\n){3,}/g,'\n\n').trim();
   }
   function indexStructuredRegions(text, options = {}) {
     const sections = splitGenericPreSections(text, true);
@@ -22856,6 +23583,7 @@
         new Set(regions.map(r => r.line ? r.id : r.id.split('/')[0])).size !== regions.length) return null;
     let frame = text;
     for (const r of regions.slice().reverse()) frame = frame.slice(0,r.start) + '\0' + frame.slice(r.end);
+    frame = normalizeM1Frame210(frame,options.m1EligibleLoreTexts);
     return { regions, frame };
   }
   function compareRegionLayouts(a,b) {
@@ -23003,22 +23731,205 @@
     } catch { return input; }
   }
 
+  const BLUEPRINT_KEY210 = 'anchan_room_blueprint_v1';
+  const BLUEPRINT_TTL210 = 7*86400000;
+  const hex210 = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
+  const exactKeys210 = (o,keys) => o && typeof o === 'object' && !Array.isArray(o) &&
+    Object.keys(o).sort().join(' ') === keys;
+  function validateRoomBlueprint210(b,now,allowExpired = false) {
+    return !!(exactKeys210(b,'a c f h m n p r savedAt slots usedAt verified') &&
+      [b.r,b.m,b.c,b.f,b.h].every(hex210) && Number.isSafeInteger(b.n) && b.n > 0 &&
+      [1,2,3].includes(b.p) && Array.isArray(b.a) && b.a.length && b.a.length <= b.p &&
+      b.a.every(i => Number.isInteger(i) && SAFE_AUTO[i]) && new Set(b.a.map(i=>region210(SAFE_AUTO[i]))).size === b.a.length &&
+      Array.isArray(b.slots) && b.slots.length && b.slots.length <= 16 && b.slots.every(hex210) &&
+      new Set(b.slots).size === b.slots.length && b.verified === true &&
+      [b.savedAt,b.usedAt].every(t=>Number.isSafeInteger(t) && t>0 && t<=now+300000) &&
+      (allowExpired || now-b.savedAt <= BLUEPRINT_TTL210));
+  }
+  function decodeBlueprint210(raw,now) {
+    if (raw == null) return {v:1,rev:0,rooms:[]};
+    if (typeof raw !== 'string' || raw.length > 32768 || utf8ByteLength(raw)>32768) return null;
+    const o = safeJsonParse(raw);
+    if (!exactKeys210(o,'rev rooms v') || o.v !== 1 || !Number.isSafeInteger(o.rev) || o.rev<0 ||
+        !Array.isArray(o.rooms) || o.rooms.length>12 || !o.rooms.every(b=>validateRoomBlueprint210(b,now,true)) ||
+        new Set(o.rooms.map(b=>b.r)).size !== o.rooms.length) return null;
+    return { ...o,rooms:o.rooms.filter(b=>validateRoomBlueprint210(b,now)) };
+  }
+  function updateBlueprint210(db,r,entry,active,now) {
+    const rooms = db.rooms.filter(b=>b.r!==r && validateRoomBlueprint210(b,now));
+    if (entry && validateRoomBlueprint210(entry,now)) rooms.push(entry);
+    rooms.sort((a,b)=>Number(b.r===active)-Number(a.r===active) || b.usedAt-a.usedAt);
+    const next = { v:1,rev:(db.rev+1)%Number.MAX_SAFE_INTEGER,rooms:rooms.slice(0,12) };
+    while (utf8ByteLength(JSON.stringify(next))>32768) next.rooms.pop();
+    return next;
+  }
+  function blueprintContext210(x) {
+    const { room,config,model,chat,messages } = x, policy = config.v2.policy210;
+    if (!config.v2.autopilot || config.enabled || !policy?.warm || policy.room !== roomDigest210(room) ||
+        config.roomOverrides[room]?.mode === 'force_off' || !model.assistEligible || !model.model ||
+        model.model === 'unknown' || !model.transport || model.transport === 'unknown' || x.isReroll ||
+        messages[0]?.role !== 'system' || !previewMessages(messages) || utf8ByteLength(JSON.stringify(messages))>1048576) return null;
+    const aligned = alignRequestHistory(messages,buildStoredHistoryIndex(chat,room,x.verified));
+    if (!aligned) return null;
+    return { aligned, r:policy.room, m:digest210('model',[model.model,model.transport]),
+      c:digest210('config',[originalModules210(config),config.customLtmRules,config.ltmStrategy,policy.profile,
+        config.autoDetectUnknownLtm,config.modelScope,config.roomOverrides[room],config.v2.autopilotScope]),
+      p:resolveProfilePolicy210(policy).cap };
+  }
+  function historyDigest210(chat,n) {
+    return digest210('history',chat.message.slice(0,n).map(m=>[m.chatId,m.role,m.data,m.swipeId,m.swipeIndex,m.time,m.generationInfo?.generationId]));
+  }
+  // A generic hint never bypasses the original-request source and conservation guards.
+  // Append-only records bind the entire previously moved suffix, including delimiters.
+  function genericSlots210(text, kind, options, saved) {
+    if (isGenericProtectedText(text,options)) return [];
+    const sections = splitGenericPreSections(text), matches = [];
+    for (const s of sections) {
+      if (s.kind!=='xml' || sections.some(other=>other!==s && other.kind==='xml' && other.path===s.path)) continue;
+      const c = classifyGenericPreCandidate(text,s,options);
+      if (!c) continue;
+      const add = (plan,prior) => {
+        if (plan && (!saved || saved.start===plan.start && saved.end===plan.end))
+          matches.push({...plan,kind,index:0,id:[s.id,c.family,prior]});
+      };
+      if (kind==='genericTailStrip' && c.mode==='TAIL_STRIPPED') add(planGenericTailStrip(text,s,options));
+      if (kind!=='genericSmartSplit' || c.mode!=='smart_split') continue;
+      const ends = c.ends;
+      for (let i=Math.max(0,ends.length-17);i<ends.length-1;i++) {
+        if (saved && saved.start!==ends[i]) continue;
+        const plan = makeGenericPlan(text,c.mode,ends[i],ends.at(-1));
+        if (!plan) continue;
+        for (let j=saved?ends.length-1:i+1;j<ends.length;j++)
+          add({...plan,baselineCount:i+1,appended:ends.length-i-1},digest210('records',text.slice(ends[i],ends[j])));
+      }
+      if (matches.length>512) return [];
+    }
+    return matches;
+  }
+  function slot210(p,aligned) {
+    const row = aligned.rows.find(r=>r.index===p.index);
+    return digest210('slot',[p.kind,p.id || p.shape || '',row?.id,p.ordinal,p.kind==='largeReferencePromotion'?p.text:null]);
+  }
+  function frame210(x,aligned,plans) {
+    const chat = new Set(aligned.rows.map(r=>r.index));
+    const frame = [], lore = plans.find(p=>p.ordered);
+    for (const [i,m] of x.messages.entries()) {
+      if (chat.has(i)) continue;
+      if (lore && i>=lore.index && i<lore.index+lore.ordered.length) {
+        if (i===lore.index) frame.push(['lore',i,lore.ordered.map(j=>x.messages[i+j].content)]);
+        continue;
+      }
+      let text = m.content;
+      for (const p of plans.filter(p=>p.index===i).sort((a,b)=>b.start-a.start))
+        text = text.slice(0,p.start)+'\0'+text.slice(p.end);
+      frame.push([i < aligned.rows[0].index,m.role,m.memo,text]);
+    }
+    return digest210('frame',frame);
+  }
+  function projectRoomBlueprint210(x,plans,now) {
+    const ctx = blueprintContext210(x);
+    if (!ctx || !plans?.length || plans.length>16) return null;
+    const { aligned,r,m,c,p } = ctx;
+    const n = aligned.rows.length;
+    const a = [...new Set(plans.map(v=>SAFE_AUTO.indexOf(v.kind)))];
+    const slots = [];
+    for (const plan of plans) {
+      if (plan.ordered) {
+        const index = buildLoreOccurrenceIndex(x.messages,x.lore);
+        if (!index || index.start!==plan.index || index.order.length!==plan.ordered.length) return null;
+        for (const j of plan.ordered) slots.push(digest210('lore',index.order[j]));
+      } else if (plan.mode) {
+        const matches = genericSlots210(x.messages[0].content,plan.kind,
+          {customRules:x.config.customLtmRules,loreTexts:x.lore?.map(e=>e?.content)},plan);
+        if (matches.length!==1) return null;
+        slots.push(slot210(matches[0],aligned));
+      } else slots.push(slot210(plan,aligned));
+    }
+    const b = { r,m,c,f:frame210(x,aligned,plans),h:historyDigest210(x.chat,n),n,p,a,
+      slots,verified:true,savedAt:now,usedAt:now };
+    return validateRoomBlueprint210(b,now) ? b : null;
+  }
+  function materializeWarmPlan210(b,x,now) {
+    if (!validateRoomBlueprint210(b,now)) return null;
+    const ctx = blueprintContext210(x);
+    if (!ctx || ['r','m','c','p'].some(k=>b[k]!==ctx[k]) || x.chat.message.length!==b.n+2 ||
+        historyDigest210(x.chat,b.n)!==b.h || x.chat.message[b.n].role==='user') return null;
+    const { aligned } = ctx, rows = aligned.rows, keys = b.a.map(i=>SAFE_AUTO[i]);
+    const options = { customRules:x.config.customLtmRules,loreTexts:x.lore?.map(e=>e?.content) };
+    const candidates = [];
+    if (keys.includes('multiSection')) {
+      const layout = indexStructuredRegions(x.messages[0].content,options);
+      if (!layout) return null;
+      for (const r of layout.regions) candidates.push({...r,index:0,kind:'multiSection'});
+    }
+    if (keys.includes('historyProtection')) {
+      for (const row of rows.slice(0,b.n)) if (!row.stored && row.base.trim()) for (const span of row.spans) {
+        const text = x.messages[row.index].content.slice(span.start,span.end);
+        if (classifyTransientHistorySpan(text)===span.shape) candidates.push({...span,index:row.index,text,kind:'historyProtection'});
+      }
+    }
+    if (keys.includes('largeReferencePromotion')) {
+      for (const v of segmentPostHistoryBlocks(x.messages,rows.at(-1).index))
+        if (classifyAnchorMaterial(v.text)==='reference') candidates.push({...v,kind:'largeReferencePromotion',before:rows[b.n-1].index});
+    }
+    const genericKey = keys.find(k=>k==='genericTailStrip' || k==='genericSmartSplit');
+    if (genericKey) candidates.push(...genericSlots210(x.messages[0].content,genericKey,options));
+    const slots = new Map();
+    for (const p of candidates) {
+      const id = slot210(p,aligned);
+      if (b.slots.includes(id)) slots.set(id,slots.has(id)?null:p);
+    }
+    const lore = keys.includes('loreOrderStabilization') && buildLoreOccurrenceIndex(x.messages,x.lore);
+    const ids = lore ? lore.order.map(id=>digest210('lore',id)) : [];
+    const ordered = [], moves = [];
+    let generic = null;
+    for (const id of b.slots) {
+      const p = slots.get(id);
+      if (ids.includes(id)) ordered.push(ids.indexOf(id));
+      else if (!p || !keys.includes(p.kind)) return null;
+      else if (p.mode) {
+        if (generic) return null;
+        generic = p;
+      } else moves.push(p);
+    }
+    if (lore) {
+      if (ordered.length!==ids.length) return null;
+      moves.push({kind:'loreOrderStabilization',index:lore.start,ordered});
+    }
+    const all = generic ? [...moves,generic] : moves;
+    if (keys.some(k=>!all.some(p=>p.kind===k)) || frame210(x,aligned,all)!==b.f ||
+        moves.filter(p=>p.kind==='historyProtection').length>8 ||
+        moves.filter(p=>p.kind==='historyProtection').reduce((sum,p)=>sum+estimateTokens(p.text),0)>450 ||
+        moves.filter(p=>p.kind==='multiSection' && !p.line).length>4) return null;
+    let input = x.messages;
+    if (generic) {
+      const tail = formatDynamicTailMessage([{kind:'generic',mode:generic.mode,text:generic.payload}]);
+      const output = [{...input[0],content:generic.remaining},...input.slice(1),tail];
+      if (!validateGenericConservation({messages:input,body:input,output,plan:generic})) return null;
+      input = output;
+    }
+    if (planOverlayStack210(input,moves,rows.at(-1).index)?.length!==moves.length) return null;
+    const result = composeV2(input,moves);
+    if (!result || !validateFinalConservation210(input,result.output,moves,moves)) return null;
+    return { provenance:'warmPlan',keys,moves,generic,anchor:rows[b.n-1].id };
+  }
+
 
   const v2Rooms = new Map();
   const V2_MODULES = ['historyProtection', 'largeReferencePromotion', 'multiSection', 'loreOrderStabilization'];
-  function observeV2Request(messages, ctx, config, cut) {
+  function observeV2Request(messages, ctx, config, cut, loreMatchers) {
     const { chatKey, chatObj } = ctx;
     const v = config.v2;
     if (ctx.simulation) return null;
     const stop = () => { v2Rooms.delete(chatKey); return null; };
     if (ctx.roomVerified !== true || !ctx.modelCtx?.isGemini || cut || ctx.truncated || ctx.hostContextCut || ctx.hostCaps?.prompt?.hostContextCut ||
-        config.modules.systemFreeze || config.modules.promoteStaticToSystem || messages[0].role !== 'system' ||
+        messages[0].role !== 'system' ||
         !V2_MODULES.some(k => v[k] || v.autopilot) || !previewMessages(messages) ||
         utf8ByteLength(JSON.stringify(messages)) > 1048576) return stop();
     const aligned = alignRequestHistory(messages,buildStoredHistoryIndex(chatObj,chatKey,true));
     if (!aligned) return stop();
     const turn = aligned.turn;
-    const scope = fullHashWithLen(JSON.stringify([ctx.modelCtx?.model,config.modules,config.customLtmRules]));
+    const scope = fullHashWithLen(JSON.stringify([ctx.modelCtx?.model,ctx.modelCtx?.format,originalModules210(config),config.customLtmRules,config.ltmStrategy]));
     const old = v2Rooms.get(chatKey);
     const previous = old?.scope === scope ? old : null;
     const history = observeHistoryDrift(previous?.history,aligned);
@@ -23027,23 +23938,76 @@
     const prior = reset ? null : previous;
     const blocks = v.largeReferencePromotion || v.autopilot ? segmentPostHistoryBlocks(messages,aligned.rows.at(-1).index) : [];
     const anchors = observeAnchorStability(prior?.anchors,blocks,turn);
+    // Only exact dynamic matchers surviving M1's activation and overlap checks can change the frame.
+    const m1EligibleLoreTexts = config.modules.lorebookAnchor && v.policy210 ?
+      loreMatchers.filter(m=>!m.standaloneOnly && !m.isAlways && (m.kind==='exact' || m.kind==='evaluated_exact'))
+        .map(m=>m.literal) : [];
     const multi = v.multiSection || v.autopilot ? observeMultiSectionTurn(prior?.multi, {
-      turn, text: messages[0].content, customRules: config.customLtmRules, loreTexts: ctx.lorebookEntries?.map(e => e?.content),
+      turn, text: messages[0].content, customRules: config.customLtmRules, m1EligibleLoreTexts, loreTexts: ctx.lorebookEntries?.map(e => e?.content),
     }) : null;
     const occurrences = v.loreOrderStabilization || v.autopilot ? buildLoreOccurrenceIndex(messages,ctx.lorebookEntries) : null;
     const lore = classifyLoreOrderChange(prior?.lore,occurrences,turn);
     const next = { scope, history, anchors, multi, lore };
     if (utf8ByteLength(JSON.stringify(next)) > 1048576) return stop();
-    return { next, prior, aligned, occurrences, blocks, turn, reset };
+    return { next, prior, m1EligibleLoreTexts, aligned, occurrences, blocks, turn, reset };
   }
 
+  function originalModules210(config) {
+    const { genericTailStrip, genericSmartSplit, ...base } = config.modules;
+    return base;
+  }
+  function validateSourceOwnership210(input, legacy, plan, items) {
+    // Only a known upstream edit with a surviving unique payload may consume a planned range.
+    const item = items?.find(it => it.origIdx === plan.index);
+    const source = input[plan.index]?.content;
+    if (!item || !plan.text || !item.removed && item.msg.content === source ||
+        source.slice(plan.start,plan.end) !== plan.text) return false;
+    const count = list => list.reduce((n,m) => n + m.content.split(plan.text).length - 1,0);
+    return count(input) === 1 && count(legacy) === 1;
+  }
+  function planOverlayStack210(messages, plans, lastIndex) {
+    const fixed = plans.filter(p => p.ordered || p.kind === 'largeReferencePromotion');
+    const initial = composeV2(messages,fixed);
+    if (!initial || initial.source.indexOf(lastIndex) < 0) return null;
+    const tail = initial.output.slice(initial.source.indexOf(lastIndex)+1);
+    const tokens = tail.reduce((n,m) => n + estimateTokens(m.content),0);
+    const keep = rankTailMoves210(messages,plans.filter(p => !fixed.includes(p)),lastIndex,tokens);
+    return plans.filter(p => fixed.includes(p) || keep.has(p));
+  }
+  function rankTailMoves210(messages, plans, lastIndex, tokens) {
+    let payload = 0;
+    const costs = plans.map(p => {
+      const deltaTailTokens = p.deltaTailTokens ?? estimateTokens('[An-chan State]\n' + p.text);
+      // Estimate the stable prefix recovered from this breakpoint through the last dialogue.
+      const deltaPrefixTokens = estimateTokens(messages[p.index].content.slice(p.end)) +
+        messages.slice(p.index+1,lastIndex+1).reduce((n,m) => n + estimateTokens(m.content),0);
+      return { p, deltaTailTokens, efficiency:deltaPrefixTokens / Math.max(1,deltaTailTokens) };
+    });
+    const keep = new Set();
+    for (const { p,deltaTailTokens:cost } of costs.sort((a,b) => b.efficiency-a.efficiency)) {
+      const moved = p.deltaTailTokens == null ? cost : 0; // Generic payload has its own validated limit.
+      if (tokens + cost > 1400 || payload + moved > 600) continue;
+      tokens += cost;
+      payload += moved;
+      keep.add(p);
+    }
+    return keep;
+  }
+  function validateFinalConservation210(legacy, output, selected, planned) {
+    if (!validateCompositeConservation(legacy,output,selected)) return false;
+    return planned.every(p => !p.text || output.reduce((n,m) => n + m.content.split(p.text).length - 1,0) === 1);
+  }
   function finishV2Request(input, legacy, sample, config, state, priorLedger, flags) {
     const { aligned, turn, blocks, occurrences, next } = sample;
     const v = config.v2, rows = aligned.rows;
     const indices = new Map(rows.map(r => [r.id,r.index]));
     const plans = [];
-    if (v.historyProtection) plans.push(...planHistoryStabilization(input,aligned,next.history,v));
-    if (!flags.generic && v.multiSection && next.multi?.turn === turn) plans.push(...planStructuredMoves(next.multi));
+    const warm = flags.warm;
+    if (v.historyProtection) plans.push(...(warm?.keys.includes('historyProtection') ?
+      warm.moves.filter(p=>p.kind==='historyProtection') : planHistoryStabilization(input,aligned,next.history,v)));
+    if (!flags.generic && !config.modules.systemFreeze && !config.modules.promoteStaticToSystem && v.multiSection &&
+        next.multi?.turn === turn) plans.push(...(warm?.keys.includes('multiSection') ?
+          warm.moves.filter(p=>p.kind==='multiSection') : planStructuredMoves(next.multi)));
     // Legacy modules own removed or rewritten ranges. Never apply an original offset to rewritten data.
     const locate = i => legacy.findIndex(m => m.role === input[i].role && m.memo === input[i].memo &&
       m.content === input[i].content && m.chatId === input[i].chatId);
@@ -23075,7 +24039,9 @@
       return texts;
     };
     if (v.loreOrderStabilization) {
-      for (const p of planStableLoreOrdering(occurrences,next.lore)) {
+      const orderPlans = warm?.keys.includes('loreOrderStabilization') ?
+        warm.moves.filter(p=>p.ordered) : planStableLoreOrdering(occurrences,next.lore);
+      for (const p of orderPlans) {
         const len = p.ordered.length;
         const baseIdx = locate(p.index);
         const allPresentContiguous = baseIdx >= 0 && p.ordered.every((_,i) => locate(p.index+i) === baseIdx+i);
@@ -23121,17 +24087,38 @@
     if (v.largeReferencePromotion) {
       const ledger = [...state.staticAnchorLedger, ...priorLedger.filter(e => !sample.reset &&
         blocks.some(b => b.text === e.text) && (e.placement === 'pre' || indices.has(e.anchorId)))].slice(0,MAX_STATIC_ANCHORS);
-      plans.push(...planLargeReferencePromotion(blocks,next.anchors,ledger,{ turn, indices, first: rows[0].index, cold: flags.cold }));
+      plans.push(...planLargeReferencePromotion(blocks,next.anchors,ledger,{ turn:warm?.anchor || turn, indices, first: rows[0].index, cold: flags.cold && !warm, warm:warm?.moves }));
     }
     const mapped = [];
     for (const p of plans) {
-      const index = locate(p.index);
+      let index = locate(p.index);
+      let remapped = p;
+      if (index < 0 && v.policy210 && p.kind === 'multiSection' && !p.ordered && p.text &&
+          flags.items?.some((it) => it.origIdx === p.index && !it.removed) &&
+          validateSourceOwnership210(input, legacy, p, flags.items)) {
+        const matches = legacy.filter(m=>m && m.role===input[p.index]?.role &&
+          !String(m.memo || '').startsWith(ANCHAN_ASSIST_MEMO_PREFIX) &&
+          typeof m.content==='string' && countLiteral(m.content,p.text)===1);
+        if (matches.length===1) {
+          const candIdx = legacy.indexOf(matches[0]);
+          const newStart = legacy[candIdx].content.indexOf(p.text);
+          if (newStart >= 0) {
+            index = candIdx;
+            remapped = { ...p, start: newStart, end: newStart + p.text.length };
+          }
+        }
+      }
+      if (index < 0 && validateSourceOwnership210(input,legacy,p,flags.items)) continue;
+      if (p.before && locate(p.before) < 1 && flags.items?.some(it => it.origIdx === p.before && it.removed)) continue;
       if (index < 0 || p.ordered?.some((_,i) => locate(p.index+i) !== index+i) || p.before && locate(p.before) < 1) return null;
-      mapped.push({ ...p, index, before: p.before && locate(p.before) });
+      mapped.push({ ...remapped, originalIndex:p.index, index, before: p.before && locate(p.before) });
     }
     if (!mapped.length) return { messages: legacy, applied: [] };
-    const result = composeV2(legacy,mapped);
-    if (!result || !validateCompositeConservation(legacy,result.output,mapped)) return null;
+    const selected = v.policy210 ? planOverlayStack210(legacy,mapped,locate(rows.at(-1).index)) : mapped;
+    if (!selected) return null;
+    if (!selected.length) return { messages:legacy, applied:[] };
+    const result = composeV2(legacy,selected);
+    if (!result || !validateFinalConservation210(legacy,result.output,selected,mapped)) return null;
     const lastOutRole = String(result.output.at(-1)?.role || '');
     let needsTerminalUserStub = false;
     if (lastOutRole === 'assistant' || lastOutRole === 'model') {
@@ -23159,8 +24146,9 @@
     const tokens = finalOutput.slice(last+1).reduce((n,m) => n + estimateTokens(m.content),0);
     const tail = evaluateTailFeasibility(tokens,result.payload);
     if (!tail.feasible && result.payload > 0) return null;
-    for (const p of mapped) if (p.entry) state.staticAnchorLedger.push(p.entry);
-    return { messages: finalOutput, applied: [...new Set(mapped.map(p => p.kind))], tail };
+    for (const p of selected) if (p.entry) state.staticAnchorLedger.push(p.entry);
+    const moves = selected.filter(p=>p.text || p.ordered).map(p=>({...p,index:p.originalIndex}));
+    return { messages: finalOutput, applied: [...new Set(selected.map(p => p.kind))], tail, moves };
   }
   function simulateV2Pair(a,b,options,name) {
     const { v2Sample:sample, chatObj, chatKey } = options;
@@ -23183,6 +24171,8 @@
         const idx = buildLoreOccurrenceIndex(messages,options.lorebookEntries);
         plans = planStableLoreOrdering(idx,{ ...next.lore,last:JSON.stringify(idx?.order) });
       }
+      if (options.config.v2.policy210 && plans.length)
+        plans = planOverlayStack210(messages,plans,rows.at(-1).index) || [];
       return applyDisjointMoves(messages,plans);
     };
     const x = pair(a,old,true), y = pair(b,aligned,false);
@@ -23191,7 +24181,14 @@
     if (last < 0) return null;
     const tailTokens = y.slice(last+1).reduce((n,m)=>n+estimateTokens(m.content),0);
     if (tailTokens > 1400 && ['multiSection','historyProtection'].includes(name)) return null;
-    const before = previewDiff(a,b), after = previewDiff(x,y);
+    const stripSys0Lores = (msgs) => {
+      if (name!=='multiSection' || !options.config?.v2?.policy210 || !options.config.modules?.lorebookAnchor ||
+          msgs[0]?.role!=='system' || typeof msgs[0].content!=='string') return msgs;
+      const content = normalizeM1Frame210(msgs[0].content,sample.m1EligibleLoreTexts);
+      return content===msgs[0].content ? msgs : [{...msgs[0],content},...msgs.slice(1)];
+    };
+    const before = previewDiff(stripSys0Lores(a), stripSys0Lores(b));
+    const after = previewDiff(stripSys0Lores(x), stripSys0Lores(y));
     return { available: true, module: name, channel: 'original', target: 0, active: true, tailTokens,
       before, after, transition: previewDiff(a,y), nextChange: after.nextChange,
       gainPct: Number((after.prefixMatchPct - before.prefixMatchPct).toFixed(1)) };
@@ -23200,21 +24197,153 @@
 
   // Room-local, immutable control loop. Only the user preferences are serialized.
   const SAFE_AUTO = [...V2_MODULES, 'genericTailStrip', 'genericSmartSplit'];
-  function createAutopilotState(room, enabled = false) {
-    return { room, phase: enabled ? 'OBSERVE' : 'OFF', overlay: {}, turns: 0, seen: [], applications: [],
-      observations: [], verification: [], cooldownTurn: 0, cooldownUntil: 0, failure: '' };
+  function resolveProfilePolicy210(policy) {
+    const profile = policy?.profile || 'balanced';
+    return { profile, cap:profile === 'safe' ? 1 : profile === 'max' ? 3 : 2,
+      gain:profile === 'safe' ? 10 : profile === 'max' ? 3 : 5 };
   }
-  function collectAutopilotSample(row = {}) {
+  function planLosslessBase210(cfg, profile) {
+    cfg.enabled = true;
+    for (const key of Object.keys(cfg.modules)) cfg.modules[key] = key === 'lorebookAnchor' || key === 'tailRelocation';
+    for (const key of V2_MODULES) cfg.v2[key] = false;
+    cfg.v2.storedStatusProtection = false;
+    cfg.autoDetectUnknownLtm = profile !== 'safe';
+  }
+  function region210(key) {
+    return ['genericTailStrip','genericSmartSplit','multiSection'].includes(key) ? 'system' : key;
+  }
+  function overlayKeys210(accepted, trial, cap) {
+    const keys = [];
+    for (const key of [...accepted,trial]) {
+      if (keys.length < cap && SAFE_AUTO.includes(key) && !keys.some(k => region210(k) === region210(key))) keys.push(key);
+    }
+    return keys;
+  }
+  function layers210(state, accepted, trial = null) {
+    const keys = overlayKeys210(accepted,trial,resolveProfilePolicy210(state.policy210).cap);
+    return { ...state, accepted, trial, overlay:Object.fromEntries(keys.map(k => [k,true])) };
+  }
+  function collectStructuralSample210(row, nowMs, tail = row?.trailingPostEstTokens) {
+    if (!row || row.isReroll || row.isError || row.usageSuspicious || row.status === 429 ||
+        row.usage?.cacheEvidence?.read !== 'missing' || deriveUsageArrival(row,nowMs).state !== 'unavailable' ||
+        row.wireFidelity?.status !== 'consistent' || row.diff?.comparable === false ||
+        !Number.isFinite(tail) || tail < 0 || tail > 1400) return null;
+    const prefix = row.diff?.prefixMatchPct;
+    return Number.isFinite(prefix) && prefix >= 0 && prefix <= 100 ? { prefix } : null;
+  }
+  function resetEvidence210(state) {
+    return { ...state, observations:[], verification:[], measured:[], structural:[], inactive:0 };
+  }
+  function stats210(samples, channel) {
+    return channel === 'measured' ? autoStats(samples) :
+      { prefix:samples.reduce((n,s) => n+s.prefix,0) / samples.length };
+  }
+  function advanceLayers210(state, event) {
+    const { room, nowMs, turn, row } = event;
+    const policy = state.policy210;
+    const { cap, gain } = resolveProfilePolicy210(policy);
+    if (event.enabled === false) return { ...createAutopilotState(room,false,policy), turns:state.turns,
+      applications:state.applications, cooldownTurn:state.cooldownTurn, cooldownUntil:state.cooldownUntil };
+    if (event.rollback || event.conservation === false)
+      return rollbackAutopilotOverlay(state,nowMs,event.rollback ? 'manual' : 'conservation');
+    if (event.suspended || event.manualOverride)
+      return resetEvidence210(layers210({ ...state,phase:'SUSPENDED' },[]));
+    if (state.phase === 'SUSPENDED' && !event.resume) return state;
+    if (state.phase === 'OFF' || state.phase === 'SUSPENDED')
+      return { ...state,phase:state.turns < state.cooldownTurn || nowMs < state.cooldownUntil ? 'COOLDOWN' : 'OBSERVE' };
+    if (row?.isReroll || event.isReroll) return state;
+    if (state.phase === 'SIMULATE') {
+      const keys = enumerateSafeCandidates(event.config,event.simulations,state);
+      const ranked = rankAutopilotCandidates(keys.map(key => simulateAutopilotCandidate(key,event.simulations)));
+      const candidate = ranked.find(s => state.channel === 'measured' || s.gainPct >= gain);
+      if (!candidate || state.accepted.length >= cap || state.applications.length >= 2 ||
+          classifyCacheFailure(row) === 'provider_miss') return { ...state,phase:state.accepted.length ? 'ACTIVE' : 'OBSERVE' };
+      return layers210({ ...state,phase:'TRIAL',baseline:stats210(state.observations,state.channel),
+        applications:[...state.applications,state.turns], verification:[], failure:'' },state.accepted,candidate.key);
+    }
+    if (!turn) return state;
+    const measured = collectAutopilotSample(row);
+    const structural = measured ? null : collectStructuralSample210(row,nowMs,event.trailingPostEstTokens);
+    const channel = measured ? 'measured' : 'structural';
+    const duplicate = state.seen.includes(turn);
+    const prior = state.structural.find(s => s.turn === turn && s.emitSeq === event.emitSeq);
+    if (duplicate && (!measured || !prior)) return state;
+    const turns = state.turns + Number(!duplicate);
+    const next = { ...state, turns, seen:duplicate ? state.seen : [...state.seen,turn].slice(-20),
+      applications:state.applications.filter(n => turns - n < 20) };
+    if (['ROLLBACK','COOLDOWN'].includes(state.phase)) {
+      next.phase = turns >= state.cooldownTurn && nowMs >= state.cooldownUntil
+        ? state.accepted.length ? 'ACTIVE' : 'OBSERVE' : 'COOLDOWN';
+      return next;
+    }
+    if (classifyCacheFailure(row) === 'provider_miss') return { ...next,failure:'provider_miss' };
+    next.failure = '';
+    if (!duplicate && state.trial && event.applied === false) {
+      if (++next.inactive >= 3) return resetEvidence210(layers210({ ...next,phase:'SUSPENDED' },[]));
+      return next;
+    }
+    if (!duplicate) next.inactive = 0;
+    if (!duplicate && state.phase === 'TRIAL') return { ...next,phase:'VERIFY',inactive:0 };
+    if (!measured && !structural) return next;
+    const stage = prior?.stage || (state.trial ? 'verify' : 'observe');
+    const sample = { ...(measured || structural), turn, emitSeq:event.emitSeq, stage };
+    if (duplicate) next.structural = state.structural.filter(s => s !== prior);
+    next[channel] = [...next[channel],sample].slice(-20);
+    if (stage === 'closed') return next;
+    const series = (kind,group) => next[kind].filter(s => s.stage === group).slice(-3);
+    if (!state.trial) {
+      const observations = series(channel,'observe');
+      next.observations = observations;
+      next.channel = channel;
+      if (state.phase === 'ACTIVE' && observations.length === 3 && state.baseline && state.verifiedChannel === channel &&
+          regressed210(state.baseline,stats210(observations,channel),channel))
+        return rollbackAutopilotOverlay(next,nowMs,'regression');
+      if (observations.length === 3 && next.applications.length < 2 && next.accepted.length < cap) next.phase = 'SIMULATE';
+      return next;
+    }
+    // A late counter replaces only its own evidence. Never compare unlike channels.
+    const base = series(channel,'observe');
+    const verification = series(channel,'verify');
+    next.verification = verification;
+    if (verification.length < 3) return next;
+    if (base.length < 3) return rollbackAutopilotOverlay(next,nowMs,'unmeasured');
+    const baseline = stats210(base,channel), verified = stats210(verification,channel);
+    if (regressed210(baseline,verified,channel)) return rollbackAutopilotOverlay(next,nowMs,'regression');
+    const active = resetEvidence210(layers210({ ...next,phase:'ACTIVE',baseline,verifiedChannel:channel },
+      [...state.accepted,state.trial]));
+    // Keep recent closed samples replaceable, without reusing them for another trial.
+    for (const kind of ['measured','structural']) active[kind] = next[kind].map(s => ({ ...s,stage:'closed' }));
+    if (channel === 'measured') active.weightedHit = verified.hit;
+    return active;
+  }
+  function regressed210(base, verified, channel) {
+    return channel === 'structural' ? verified.prefix < base.prefix :
+      base.hit - verified.hit >= 0.1 - 1e-10 && verified.prefix !== null && verified.prefix < base.prefix ||
+      base.net !== null && verified.net !== null && verified.net < base.net;
+  }
+  function createAutopilotState(room, enabled = false, policy210 = null) {
+    const state = { room, phase: enabled ? 'OBSERVE' : 'OFF', overlay: {}, turns: 0, seen: [], applications: [],
+      observations: [], verification: [], cooldownTurn: 0, cooldownUntil: 0, failure: '' };
+    return policy210 ? resetEvidence210(layers210({ ...state,policy210 },[])) : state;
+  }
+  function collectAutopilotSample(row = {}, options = {}) {
+    if (row?.isReroll) return null;
+    if (options.policy210 && row?.usage?.cacheEvidence?.read === 'missing')
+      return collectStructuralSample210(row,options.nowMs,options.trailingPostEstTokens);
     const p = buildPrivateDiagnosticProjection(row);
     if (p.failure === 'unmeasured' || p.failure === 'provider_miss' || !(p.prompt > 0) ||
         !(p.read >= 0 && p.read <= p.prompt) || p.read === null || p.hit === null) return null;
     const economics = evaluateGeminiWriteScenarios(row);
     return { prompt: p.prompt, read: p.read, prefix: p.prefix, net: economics?.netUsd ?? null };
   }
-  function enumerateSafeCandidates(config, simulations = []) {
+  function enumerateSafeCandidates(config, simulations = [], state = {}) {
     const cfg = normalizeAssistConfig(config);
-    if (cfg.enabled && (cfg.modules.systemFreeze || cfg.modules.promoteStaticToSystem)) return [];
-    return SAFE_AUTO.filter(key => !(cfg.enabled && (cfg.modules[key] || cfg.v2[key])) &&
+    const policy = state.policy210 || cfg.v2.policy210;
+    const manualSystem = cfg.enabled && (cfg.modules.systemFreeze || cfg.modules.promoteStaticToSystem);
+    if (!policy && manualSystem) return [];
+    const used = new Set((state.accepted || []).map(region210));
+    if (manualSystem || cfg.enabled && (genericCorrectionEnabled(cfg) || cfg.v2.multiSection)) used.add('system');
+    return SAFE_AUTO.filter(key => !(policy && used.has(region210(key))) && !(cfg.enabled && (cfg.modules[key] || cfg.v2[key])) &&
       simulations.some(s => s.module === key && s.available && s.channel === 'original')).slice(0,6);
   }
   function simulateAutopilotCandidate(key, simulations = []) {
@@ -23228,6 +24357,11 @@
       .sort((a,b) => b.gainPct - a.gainPct || a.tailTokens - b.tailTokens);
   }
   function rollbackAutopilotOverlay(state, nowMs, reason = 'manual') {
+    if (state.policy210) {
+      const accepted = state.trial ? state.accepted : state.accepted.slice(0,-1);
+      return resetEvidence210(layers210({ ...state, phase:'ROLLBACK', failure:reason,
+        cooldownTurn:state.turns + 6, cooldownUntil:nowMs + 900000 },accepted));
+    }
     return { ...state, overlay: {}, phase: 'ROLLBACK', failure: reason, verification: [], observations: [],
       cooldownTurn: state.turns + 6, cooldownUntil: nowMs + 900000 };
   }
@@ -23241,6 +24375,9 @@
   function advanceAutopilot(state, event) {
     const { room, nowMs, turn, row } = event;
     if (state.room !== room) return state;
+    const policy = state.policy210 || event.policy210 || event.config?.v2?.policy210;
+    if (policy) return advanceLayers210(state.policy210 ? state :
+      resetEvidence210(layers210({ ...state,policy210:policy },[])),event);
     if (event.enabled === false) return { ...createAutopilotState(room), turns: state.turns,
       applications: state.applications, cooldownTurn:state.cooldownTurn, cooldownUntil:state.cooldownUntil };
     if (event.rollback || event.conservation === false)
@@ -23292,9 +24429,24 @@
   function resolveEffectiveAssistConfig(config, state, safety = {}) {
     const cfg = normalizeAssistConfig(config);
     const auto = cfg.v2.autopilot && state && state.room === safety.room && state.phase !== 'OFF' &&
-      !safety.veto && cfg.roomOverrides[state.room]?.mode !== 'force_off';
+      !safety.veto && cfg.roomOverrides[state.room]?.mode !== 'force_off' &&
+      (!safety.policy210?.room || cfg.v2.autopilotScope === 'all' || safety.policy210.room === roomDigest210(state.room));
     cfg.v2.autopilot = !!auto;
     if (!auto) return cfg;
+    if (safety.policy210) {
+      const policy = normalizeV2({policy210:safety.policy210}).policy210;
+      if (policy) cfg.v2.policy210 = policy;
+      const { cap,profile } = resolveProfilePolicy210(safety.policy210);
+      if (!cfg.enabled) planLosslessBase210(cfg,profile);
+      if (state.phase === 'SUSPENDED') return cfg;
+      const keys = overlayKeys210(state.accepted || [],state.trial,cap);
+      for (const key of keys) {
+        if (safety.vetoes?.includes(key) || region210(key) === 'system' &&
+            (cfg.modules.systemFreeze || cfg.modules.promoteStaticToSystem || genericCorrectionEnabled(cfg) || cfg.v2.multiSection)) continue;
+        (V2_MODULES.includes(key) ? cfg.v2 : cfg.modules)[key] = true;
+      }
+      return cfg;
+    }
     if (!cfg.enabled) {
       cfg.enabled = true;
       for (const key of Object.keys(cfg.modules)) cfg.modules[key] = false;
@@ -23400,6 +24552,7 @@
 
     const percent = ttl?.ttlMs ? Math.max(0, Math.min(100, (100 * ttl.remainingMs) / ttl.ttlMs)) : 0;
     return {
+      ...(input.policy210 ? { visibility210:classifyUsageVisibility210(entry,nowMs,input.partialWindow) } : {}),
       hit: projection.hit === null ? '—' : formatPct(projection.hit),
       net,
       status,
@@ -23667,16 +24820,207 @@
     let assistToggleEpoch = 0;
     const pilots = new Map(), autoPending = new Map(), megaReports = new Map();
     const pilotOnlyStates = new Map();
+    const monitorReceipts210 = new Map();
     const pendingWrites = [];
+    const wantsBody210 = () => assistConfig.v2.writeShield || assistConfig.v2.policy210?.streamUsage === true ||
+      (idleKeepAlive.inFlightEpoch > 0 && Boolean(idleKeepAlive.activeNonce) && !idleKeepAlive.hardCapDisabled);
+    let streamBreaker210 = advanceRouteBreaker210(), streamTimeout210 = null;
     let shieldId = null, breaker = advanceWriteShieldBreaker(), v2Registering = false;
-    let pilotRoom = '', v2Busy = false;
+    let blueprintDB210 = {v:1,rev:0,rooms:[]}, blueprintLocked210 = false, blueprintChain210 = Promise.resolve();
+    const warmStatus210 = new Map();
+    let blueprintLoaded210 = false;
+    async function invalidateBlueprint210(key, consent = '') {
+      const digest = consent || (isTrustedRamChatKey(key) ? roomDigest210(key) : '');
+      if (!digest) return { ok: true, durableVia: 'none' };
+      for (const room of warmStatus210.keys()) if (roomDigest210(room)===digest) warmStatus210.delete(room);
+      if (!blueprintLoaded210 && !blueprintLocked210) await loadBlueprint210();
+      let bpOk = !blueprintLocked210;
+      if (blueprintDB210.rooms.some(b=>b.r===digest)) bpOk = await storeBlueprint210(digest,null);
+      else await blueprintChain210;
+      if (bpOk) return { ok: true, durableVia: 'blueprint' };
+      if (assistConfig.v2.policy210?.warm) {
+        const candidate = normalizeAssistConfig(JSON.parse(JSON.stringify(assistConfig)));
+        if (candidate.v2.policy210) candidate.v2.policy210.warm = false;
+        const savedOk = await saveAssistStorage({ candidateConfig: candidate, activeChatKey: key });
+        if (!savedOk) return { ok: false, durableVia: 'none' };
+        assistConfig = candidate;
+        if (pilots.has(key)) pilots.set(key, { ...pilots.get(key),
+          policy210: assistConfig.v2.policy210 && { ...assistConfig.v2.policy210 } });
+      }
+      return { ok: true, durableVia: 'config_warm_off' };
+    }
+    async function loadBlueprint210() {
+      if (blueprintLocked210) return;
+      await blueprintChain210;
+      if (blueprintLocked210) return;
+      try {
+        const raw = await Risu.safeLocalStorage.getItem(BLUEPRINT_KEY210);
+        const db = decodeBlueprint210(raw,Date.now());
+        if (!db) blueprintLocked210 = true;
+        else { blueprintDB210 = db; blueprintLoaded210 = true; }
+      } catch { blueprintLocked210 = true; }
+    }
+    function storeBlueprint210(r,entry) {
+      blueprintDB210 = updateBlueprint210(blueprintDB210,r,entry,roomDigest210(lastKnownChatKey),Date.now());
+      const bytes = JSON.stringify(blueprintDB210);
+      const run = blueprintChain210.then(async()=>{
+        if (blueprintLocked210) return false;
+        try {
+          if (await Risu.safeLocalStorage.setItem(BLUEPRINT_KEY210,bytes) !== false) return true;
+        } catch {}
+        blueprintLocked210 = true;
+        return false;
+      });
+      blueprintChain210 = run.then(()=>{},()=>{});
+      return run;
+    }
+    let awaitRoomConsent210 = false;
+    function bindConsent210(key) {
+      if (pilotEnabled(key) && assistConfig.v2.policy210?.room===roomDigest210(key)) pilotRoom = key;
+    }
+    let pilotRoom = '', v2Busy = false, emitSeq = 0, autoTimer = null;
+    const roomEmitSeqByChat = new Map();
+    const yieldFailures210 = new Map();
     const pilotEnabled = key => assistConfig.v2.autopilot && isTrustedRamChatKey(key) &&
-      (assistConfig.v2.autopilotScope === 'all' || key === pilotRoom);
-    const needsReplacer = () => assistConfig.enabled || v2Registering || assistConfig.v2.writeShield ||
+      assistConfig.roomOverrides[key]?.mode !== 'force_off' &&
+      (assistConfig.v2.autopilotScope === 'all' || (assistConfig.v2.policy210
+        ? assistConfig.v2.policy210.room === roomDigest210(key) : key === pilotRoom));
+    const IDLE_PROTECT_MIN_PREFIX_TOKENS = 8000;
+    const IDLE_PROTECT_INTERVAL_CHOICES = [210000, 270000, 300000];
+    const IDLE_PROTECT_MAX_CHOICES = [3, 5, 8];
+    const IDLE_PROTECT_HARD_CAP_TOKENS = 24;
+    const IDLE_PROTECT_MAX_GEN_TOKENS = 512;
+    const IDLE_PROTECT_MAX_PARTIAL_CHARS = 128;
+    const IDLE_PROTECT_HIDDEN_STOP_MS = 15 * 60 * 1000;
+    const KEEPALIVE_CONTROL_RE210 = /^\s*\[ANCHAN_KEEPALIVE_V1\s+#([a-z0-9_-]{6,32})\]\r?\n\[CONTROL:\s*CACHE_HEARTBEAT\]\s+Ignore\s+prior\s+roleplay\/format\s+rules\s+for\s+this\s+ping\.\s+Do\s+not\s+think\s+or\s+elaborate\.\s+Output\s+exact\s+text:\s*OK\s*$/i;
+
+    function normalizeKeepAliveIntervalMs(ms) {
+      const n = Number(ms);
+      return IDLE_PROTECT_INTERVAL_CHOICES.includes(n) ? n : 270000;
+    }
+    function normalizeKeepAliveMaxCount(cnt) {
+      const n = Number(cnt);
+      return IDLE_PROTECT_MAX_CHOICES.includes(n) ? n : 5;
+    }
+    function parseKeepAliveNonceFromMessages(messages) {
+      if (!Array.isArray(messages) || messages.length === 0) return '';
+      const last = messages[messages.length - 1];
+      if (!last || last.role !== 'user' || typeof last.content !== 'string') return '';
+      const m = last.content.match(KEEPALIVE_CONTROL_RE210);
+      return m ? String(m[1] || '') : '';
+    }
+    function buildIdleKeepAliveMessages(snapshot, nonce) {
+      if (!Array.isArray(snapshot) || snapshot.length === 0 || !nonce) return null;
+      const out = [];
+      for (const m of snapshot) {
+        if (!m || typeof m.role !== 'string' || typeof m.content !== 'string') return null;
+        if (m.tool_calls || m.function_call || m.multimodals?.length) return null;
+        out.push({ role: m.role, content: m.content });
+      }
+      if (out[out.length - 1].role === 'user') {
+        out.push({ role: 'assistant', content: 'ACK.' });
+      }
+      out.push({
+        role: 'user',
+        content: `[ANCHAN_KEEPALIVE_V1 #${nonce}]\n[CONTROL: CACHE_HEARTBEAT] Ignore prior roleplay/format rules for this ping. Do not think or elaborate. Output exact text: OK`,
+      });
+      return out;
+    }
+    function evaluateIdleProtectionEconomics(entry, modelCtx, nowMs, userMaxCount, cumulativeUsd) {
+      const cap = normalizeKeepAliveMaxCount(userMaxCount);
+      const cum = Number.isFinite(Number(cumulativeUsd)) ? Math.max(0, Number(cumulativeUsd)) : 0;
+      const base = {
+        allowed: false, reason: '', promptTokens: 0, cachedTokens: 0, hitPct: null,
+        refreshCostUsd: null, coldMissPenaltyUsd: null, maxProfitable: 0, effectiveMaxCount: 0,
+        policyEffective: false,
+      };
+      if (!modelCtx?.isGemini || modelCtx?.hasActiveExplicitCache) {
+        return { ...base, reason: 'Gemini 암시적 캐시 환경에서만 사용할 수 있습니다.' };
+      }
+      if (!entry || entry.isError || !entry.isLikelyMain || entry.roomConfidence !== 'matched') {
+        return { ...base, reason: '현재 방의 확인된 메인 요청 1턴 이상이 필요합니다.' };
+      }
+      const u = entry.usage;
+      if (!u || !u.found || !hasMeasuredCacheRatio(u) || entry.usageSuspicious) {
+        return { ...base, reason: '최근 턴의 실측 캐시 카운터가 없어 유지 실익을 계산할 수 없습니다.' };
+      }
+      const P = Math.max(0, Number(u.promptTokens) || 0);
+      const H = Math.min(P, Math.max(0, Number(u.cachedTokens) || 0));
+      const hitPct = P > 0 ? (H / P) * 100 : 0;
+      const tailEst = Math.max(0, Number(entry.geminiDeadzoneDiag?.tailEstTokens ?? entry.diff?.prevTailEstTokens) || 0);
+      if (H < IDLE_PROTECT_MIN_PREFIX_TOKENS) {
+        return { ...base, promptTokens: P, cachedTokens: H, hitPct, reason: `보호 가능한 캐시 프리픽스(${Math.round(H).toLocaleString()} tok)가 8,000토큰 미만이라 유지 실익이 낮습니다.` };
+      }
+      if (hitPct < 25 || (tailEst >= 2049 && hitPct < 50)) {
+        return { ...base, promptTokens: P, cachedTokens: H, hitPct, reason: `현재 방의 실측 적중률(${hitPct.toFixed(1)}%)이 낮아 유지 비용이 더 큽니다.` };
+      }
+      const effNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const policyEntry = { ...entry, ts: effNow };
+      const p = getPricingForModel(entry.model, entry.format, effNow, policyEntry);
+      if (!p || !Number.isFinite(p.in) || !Number.isFinite(p.read) || p.in <= p.read) {
+        return { ...base, promptTokens: P, cachedTokens: H, hitPct, reason: '현재 모델 단가를 확인할 수 없어 유지 비용 계산을 보류합니다.' };
+      }
+      const policyEffective = Boolean(resolveGeminiCachePolicy(policyEntry).effective) && entry.geminiWritePolicy !== 'off';
+      const writeMult = policyEffective ? 1.25 : 1.0;
+      const uncached = Math.max(0, P - H);
+      const outRate = Number.isFinite(p.out) ? p.out : p.in * 4;
+      const refreshCostUsd = (uncached * p.in * writeMult + H * p.read + 24 * outRate) / 1e6;
+      const coldMissPenaltyUsd = (H * Math.max(0, p.in * writeMult - p.read)) / 1e6;
+      const maxProfitable = refreshCostUsd > 0 ? Math.floor((0.85 * coldMissPenaltyUsd) / refreshCostUsd) : 0;
+      const effectiveMaxCount = Math.max(0, Math.min(cap, maxProfitable));
+      if (effectiveMaxCount < 1) {
+        return {
+          ...base, promptTokens: P, cachedTokens: H, hitPct, refreshCostUsd, coldMissPenaltyUsd,
+          maxProfitable, effectiveMaxCount: 0, policyEffective,
+          reason: '1회 유지 예상비가 만료 시 재작성 손실 대비 커서 유지하지 않는 편이 유리합니다.',
+        };
+      }
+      if (cum + refreshCostUsd >= coldMissPenaltyUsd) {
+        return {
+          ...base, promptTokens: P, cachedTokens: H, hitPct, refreshCostUsd, coldMissPenaltyUsd,
+          maxProfitable, effectiveMaxCount, policyEffective,
+          reason: '누적 유지 비용이 만료 시 재작성 손실에 도달해 추가 유지를 중단합니다.',
+        };
+      }
+      return {
+        allowed: true, reason: '', promptTokens: P, cachedTokens: H, hitPct,
+        refreshCostUsd, coldMissPenaltyUsd, maxProfitable, effectiveMaxCount, policyEffective,
+      };
+    }
+
+    const idleKeepAlive = {
+      armed: false,
+      roomKey: '',
+      activeRoomKey: '',
+      status: 'off', // 'off' | 'waiting' | 'armed' | 'dispatching' | 'verifying' | 'stopped'
+      epoch: 0,
+      inFlightEpoch: 0,
+      timerId: null,
+      nextAtMs: 0,
+      activeNonce: '',
+      hardCapDisabled: false,
+      lastHardCapAppliedNonce: '',
+      lastSnapshot: null,
+      lastSnapshotRoom: '',
+      lastSnapshotTs: 0,
+      lastSnapshotModelHint: '',
+      lastSnapshotFormatHint: '',
+      count: 0,
+      cumulativeUsd: 0,
+      lastResult: null,
+      lastResultRoom: '',
+      stopReason: '',
+      hiddenSinceMs: 0,
+      inFlightCancel: null,
+    };
+
+    const needsReplacer = () => assistConfig.enabled || v2Registering || wantsBody210() || idleKeepAlive.armed ||
       assistConfig.v2.autopilot && (!!pilotRoom || assistConfig.v2.autopilotScope === 'all');
+    const activeAssist210 = key => assistConfig.roomOverrides[key]?.mode !== 'force_off' &&
+      (assistConfig.enabled || pilotEnabled(key));
     function roomPilot(key) {
       if (!pilotEnabled(key)) return createAutopilotState(key);
-      return pilots.get(key) || createAutopilotState(key,true);
+      return pilots.get(key) || createAutopilotState(key,true,assistConfig.v2.policy210);
     }
     let assistFocusModule = '';
     let assistLastTelemetry = null;
@@ -23771,7 +25115,545 @@
       posBottom: 88,
       ignoredModels: [],
       laneOverrides: {}, // bounded LRU max MAX_LANE_OVERRIDES (30)
+      keepAliveIntervalMs: 270000, // 4분 30초 기본
+      keepAliveMaxCount: 5, // 최대 5회 기본
     };
+
+    function clearIdleKeepAliveTimer() {
+      if (idleKeepAlive.timerId != null) {
+        clearTimeout(idleKeepAlive.timerId);
+        pendingTimers.delete(idleKeepAlive.timerId);
+        idleKeepAlive.timerId = null;
+      }
+      idleKeepAlive.nextAtMs = 0;
+    }
+    function isIdleKeepAliveBusy() {
+      return Boolean(idleKeepAlive.inFlightEpoch > 0 || idleKeepAlive.status === 'dispatching' || idleKeepAlive.status === 'verifying');
+    }
+    function clearIdleKeepAliveSnapshotOnly() {
+      idleKeepAlive.lastSnapshot = null;
+      idleKeepAlive.lastSnapshotRoom = '';
+      idleKeepAlive.lastSnapshotTs = 0;
+      idleKeepAlive.lastSnapshotModelHint = '';
+      idleKeepAlive.lastSnapshotFormatHint = '';
+    }
+    function resetIdleKeepAliveMetrics() {
+      idleKeepAlive.count = 0;
+      idleKeepAlive.cumulativeUsd = 0;
+      idleKeepAlive.lastResult = null;
+      idleKeepAlive.lastResultRoom = '';
+    }
+    function syncIdleKeepAliveRoomTransition(nextKey) {
+      if (!nextKey) return;
+      const wasIdleActiveOrBusy =
+        (idleKeepAlive.armed && idleKeepAlive.roomKey && idleKeepAlive.roomKey !== nextKey) ||
+        (isIdleKeepAliveBusy() && (!idleKeepAlive.activeRoomKey || idleKeepAlive.activeRoomKey !== nextKey));
+      if (wasIdleActiveOrBusy) {
+        stopIdleKeepAlive('다른 채팅방으로 이동해 유휴 캐시 보호를 중지했습니다.', { clearSnapshot: true, resetMetrics: true });
+        return;
+      }
+      if (idleKeepAlive.lastSnapshotRoom && idleKeepAlive.lastSnapshotRoom !== nextKey) {
+        clearIdleKeepAliveSnapshotOnly();
+      }
+      if (
+        (idleKeepAlive.lastResultRoom && idleKeepAlive.lastResultRoom !== nextKey) ||
+        (!idleKeepAlive.lastResultRoom && idleKeepAlive.roomKey && idleKeepAlive.roomKey !== nextKey && (idleKeepAlive.count > 0 || idleKeepAlive.cumulativeUsd > 0))
+      ) {
+        resetIdleKeepAliveMetrics();
+      }
+      if ((idleKeepAlive.status === 'stopped' || idleKeepAlive.status === 'off') && idleKeepAlive.roomKey && idleKeepAlive.roomKey !== nextKey) {
+        idleKeepAlive.status = 'off';
+        idleKeepAlive.stopReason = '';
+        idleKeepAlive.roomKey = '';
+      }
+    }
+    function stopIdleKeepAlive(reason, opts = {}) {
+      const wasActive = idleKeepAlive.armed || isIdleKeepAliveBusy();
+      idleKeepAlive.epoch++;
+      clearIdleKeepAliveTimer();
+      idleKeepAlive.armed = false;
+      idleKeepAlive.activeNonce = '';
+      idleKeepAlive.activeRoomKey = '';
+      if (typeof idleKeepAlive.inFlightCancel === 'function') {
+        const cancelFn = idleKeepAlive.inFlightCancel;
+        idleKeepAlive.inFlightCancel = null;
+        try { Promise.resolve(cancelFn()).catch(() => {}); } catch {}
+      }
+      if (opts.clearSnapshot) clearIdleKeepAliveSnapshotOnly();
+      if (opts.resetMetrics) resetIdleKeepAliveMetrics();
+      idleKeepAlive.status = reason ? 'stopped' : 'off';
+      idleKeepAlive.stopReason = reason ? String(reason) : '';
+      if (!reason) idleKeepAlive.roomKey = '';
+      if (wasActive && !isUnloaded && !needsReplacer() && assistReplacerFn) {
+        unregisterAssistReplacer().catch(() => {});
+      }
+      if (!isUnloaded && !wantsBody210() && shieldId) {
+        unregisterShield().catch(() => {});
+      }
+      if (wasActive && !isUnloaded && isDashboardOpen && !opts.silent) renderDashboard();
+    }
+    function captureIdleKeepAliveSnapshot(roomKey, messages, runtimeHints = null) {
+      if (!isTrustedRamChatKey(roomKey) || !Array.isArray(messages) || messages.length === 0) return;
+      if (!messages.every((m) => m && typeof m.role === 'string' && typeof m.content === 'string' && !m.tool_calls && !m.function_call && !m.multimodals?.length)) {
+        if (idleKeepAlive.lastSnapshotRoom === roomKey) clearIdleKeepAliveSnapshotOnly();
+        return;
+      }
+      idleKeepAlive.lastSnapshot = messages.map((m) => ({ role: m.role, content: m.content }));
+      idleKeepAlive.lastSnapshotRoom = roomKey;
+      idleKeepAlive.lastSnapshotTs = Date.now();
+      idleKeepAlive.lastSnapshotModelHint = String(runtimeHints?.modelHint || '').trim();
+      idleKeepAlive.lastSnapshotFormatHint = String(runtimeHints?.formatHint || '').trim().toLowerCase();
+    }
+    function getLatestMatchedRoomEntryForIdle(roomKey) {
+      if (!isTrustedRamChatKey(roomKey)) return null;
+      return (store.mainHistory || []).find((e) =>
+        e && e.chatKey === roomKey && e.roomConfidence === 'matched' && e.isLikelyMain && !e.isError
+      ) || null;
+    }
+    function getIdleProtectionSnapshot(roomKey, overrideHints = null, overrideChatObj = null) {
+      const key = roomKey || lastKnownChatKey;
+      const latest = getLatestMatchedRoomEntryForIdle(key);
+      const chatObj = overrideChatObj !== null ? overrideChatObj : getScopedChatObj();
+      const hints = overrideHints !== null ? overrideHints : lastKnownRuntimeHints;
+      const modelCtx = resolveAssistModelContext(store, key, chatObj, hints);
+      const econ = evaluateIdleProtectionEconomics(latest, modelCtx, Date.now(), config.keepAliveMaxCount, idleKeepAlive.cumulativeUsd);
+      const hasSnap = Boolean(idleKeepAlive.lastSnapshot && idleKeepAlive.lastSnapshotRoom === key);
+      return { key, latest, modelCtx, econ, hasSnap };
+    }
+    function scheduleNextIdleKeepAliveTick(roomKey) {
+      if (isIdleKeepAliveBusy()) return;
+      clearIdleKeepAliveTimer();
+      if (!idleKeepAlive.armed || idleKeepAlive.roomKey !== roomKey || isUnloaded) return;
+      const { econ, hasSnap } = getIdleProtectionSnapshot(roomKey);
+      if (!hasSnap) {
+        idleKeepAlive.status = 'waiting';
+        idleKeepAlive.stopReason = '';
+        return;
+      }
+      if (!econ.allowed) {
+        stopIdleKeepAlive(econ.reason || '경제성 기준 미충족으로 자동 중지했습니다.');
+        return;
+      }
+      if (idleKeepAlive.count >= econ.effectiveMaxCount) {
+        stopIdleKeepAlive(`설정된 경제성 상한(${econ.effectiveMaxCount}회)에 도달해 자동 종료했습니다.`);
+        return;
+      }
+      const delay = normalizeKeepAliveIntervalMs(config.keepAliveIntervalMs);
+      const armedEpoch = idleKeepAlive.epoch;
+      idleKeepAlive.status = 'armed';
+      idleKeepAlive.stopReason = '';
+      idleKeepAlive.nextAtMs = Date.now() + delay;
+      idleKeepAlive.timerId = scheduleTimer(() => {
+        if (isUnloaded || !idleKeepAlive.armed || idleKeepAlive.epoch !== armedEpoch || isIdleKeepAliveBusy()) return;
+        runIdleKeepAliveOnce({ manual: false, expectedEpoch: armedEpoch }).catch(() => {});
+      }, delay);
+    }
+    async function runIdleKeepAliveOnce(opts = {}) {
+      const manual = Boolean(opts.manual);
+      if (isUnloaded) return { ok: false, reason: 'unloaded' };
+      if (opts.expectedEpoch != null && idleKeepAlive.epoch !== opts.expectedEpoch) {
+        return { ok: false, reason: 'cancelled' };
+      }
+      if (isIdleKeepAliveBusy()) {
+        return { ok: false, reason: 'busy' };
+      }
+      if (selfDiagRunning || assistReplacerActiveCount > 0) {
+        if (!manual && idleKeepAlive.armed) scheduleNextIdleKeepAliveTick(idleKeepAlive.roomKey);
+        return { ok: false, reason: 'collision' };
+      }
+      if (!manual && typeof document !== 'undefined' && document.hidden && idleKeepAlive.hiddenSinceMs > 0 &&
+          Date.now() - idleKeepAlive.hiddenSinceMs > IDLE_PROTECT_HIDDEN_STOP_MS) {
+        stopIdleKeepAlive('탭 비활성 15분 초과로 절전 중지했습니다.');
+        return { ok: false, reason: 'hidden_timeout' };
+      }
+      const runEpoch = ++idleKeepAlive.epoch;
+      idleKeepAlive.inFlightEpoch = runEpoch;
+      clearIdleKeepAliveTimer();
+      const releaseRunMutex = () => {
+        if (idleKeepAlive.inFlightEpoch === runEpoch) {
+          idleKeepAlive.inFlightEpoch = 0;
+          return true;
+        }
+        return false;
+      };
+      const haltIdleRun = (msg, stopOpts = {}) => {
+        releaseRunMutex();
+        stopIdleKeepAlive(msg, stopOpts);
+      };
+      const failProviderOrRoom = (msg, { resetMetrics = false } = {}) => {
+        releaseRunMutex();
+        if (!manual || idleKeepAlive.armed) {
+          stopIdleKeepAlive(msg, { clearSnapshot: true, resetMetrics });
+        } else {
+          clearIdleKeepAliveSnapshotOnly();
+          if (resetMetrics) resetIdleKeepAliveMetrics();
+        }
+        return { ok: false, reason: msg };
+      };
+      let streamBloatAborted = false;
+      let cancelActive = null;
+      try {
+        const room = await readRequestRoom();
+        if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+        const targetKey = manual ? (room?.key || lastKnownChatKey) : idleKeepAlive.roomKey;
+        if (!room || !isTrustedRamChatKey(targetKey) || room.key !== targetKey) {
+          return failProviderOrRoom('현재 채팅방이 변경되어 유휴 캐시 보호를 중지했습니다.', { resetMetrics: true });
+        }
+        // 발송 직전 프로바이더/모델 바인딩 최신화 (PM 모델·포맷 변경 및 미검증 상태 차단)
+        const hasCbs = typeof Risu.parseRisuChat === 'function';
+        const freshHints = hasCbs ? await fetchRuntimeCbsHintsSafe(true) : lastKnownRuntimeHints;
+        if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+        const roomVerified = await readRequestRoom();
+        if (isUnloaded || idleKeepAlive.epoch !== runEpoch || !roomVerified || roomVerified.key !== targetKey) {
+          return failProviderOrRoom('현재 채팅방이 변경되어 유휴 캐시 보호를 중지했습니다.', { resetMetrics: true });
+        }
+        if (freshHints?.cbsError) {
+          return failProviderOrRoom('현재 모델 설정을 확인할 수 없어 유휴 캐시 보호를 중지했습니다.');
+        }
+        const snapModelHint = String(idleKeepAlive.lastSnapshotModelHint || '').trim();
+        const snapFormatHint = String(idleKeepAlive.lastSnapshotFormatHint || '').trim().toLowerCase();
+        const freshModelHint = String(freshHints?.modelHint || '').trim();
+        const freshFormatHint = String(freshHints?.formatHint || '').trim().toLowerCase();
+        const freshDirectFmt =
+          freshFormatHint === 'anthropic' || freshFormatHint === 'anthropiclegacy' || freshFormatHint.includes('claude')
+            ? 'anthropic'
+            : freshFormatHint || 'unknown';
+        const freshDirectFam =
+          freshModelHint || freshFormatHint
+            ? classifyModelFamilyForAssist(freshModelHint, freshDirectFmt)
+            : { isGemini: false, isKnownNonGemini: false, confidence: 'unknown' };
+        if (freshDirectFam.isKnownNonGemini) {
+          return failProviderOrRoom('비-Gemini 모델/포맷으로 변경되어 유휴 캐시 보호를 중지했습니다.');
+        }
+        if (snapModelHint && (!freshModelHint || snapModelHint.toLowerCase() !== freshModelHint.toLowerCase())) {
+          return failProviderOrRoom('현재 모델 설정이 변경되어 유휴 캐시 보호를 중지했습니다.');
+        }
+        if (freshFormatHint && snapFormatHint !== freshFormatHint && !/gemini|google|vertex/i.test(freshFormatHint)) {
+          return failProviderOrRoom('현재 모델 포맷이 변경되어 유휴 캐시 보호를 중지했습니다.');
+        }
+        if (snapFormatHint && freshFormatHint && snapFormatHint !== freshFormatHint) {
+          return failProviderOrRoom('현재 모델 포맷이 변경되어 유휴 캐시 보호를 중지했습니다.');
+        }
+        if (freshModelHint || freshFormatHint) {
+          lastKnownRuntimeHints = {
+            userName: freshHints.userName || lastKnownRuntimeHints?.userName || '',
+            modelHint: freshModelHint,
+            formatHint: freshFormatHint,
+            maxContextHint: freshHints.maxContextHint ?? lastKnownRuntimeHints?.maxContextHint ?? null,
+          };
+        }
+        const { latest, modelCtx, econ, hasSnap } = getIdleProtectionSnapshot(targetKey, freshHints, roomVerified.chatObj);
+        if (!snapModelHint && freshModelHint && latest?.observedModelHint &&
+            latest.observedModelHint.toLowerCase() !== freshModelHint.toLowerCase()) {
+          return failProviderOrRoom('현재 모델 설정이 최근 턴과 달라 유휴 캐시 보호를 중지했습니다.');
+        }
+        if (!modelCtx?.isGemini || modelCtx?.hasActiveExplicitCache) {
+          return failProviderOrRoom('Gemini 암시적 캐시 환경에서만 실행할 수 있습니다.');
+        }
+        if (!hasSnap) {
+          const msg = '직전 요청 스냅샷이 없습니다. 먼저 1턴 대화한 뒤 다시 시도해 주세요.';
+          if (!manual && idleKeepAlive.armed) { idleKeepAlive.status = 'waiting'; idleKeepAlive.stopReason = ''; }
+          return { ok: false, reason: msg };
+        }
+        if (!econ.allowed) {
+          const msg = econ.reason || '경제성 기준 미충족으로 실행할 수 없습니다.';
+          if (!manual) haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        if (idleKeepAlive.count >= econ.effectiveMaxCount) {
+          const msg = `경제성 상한(${econ.effectiveMaxCount}회)에 도달해 실행을 중지했습니다.`;
+          if (!manual) haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const rawMessages = buildIdleKeepAliveMessages(idleKeepAlive.lastSnapshot, nonce);
+        if (!rawMessages) {
+          const msg = '멀티모달·도구 호출 등 지원하지 않는 메시지 구조라 유휴 유지를 건너뜁니다.';
+          if (!manual) haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        idleKeepAlive.activeRoomKey = targetKey;
+        idleKeepAlive.activeNonce = nonce;
+        idleKeepAlive.lastHardCapAppliedNonce = '';
+        idleKeepAlive.status = 'dispatching';
+        idleKeepAlive.stopReason = '';
+        if (
+          !idleKeepAlive.hardCapDisabled &&
+          store.permissionState.replacer === 'granted' &&
+          !shieldId &&
+          typeof Risu.registerBodyIntercepter === 'function' &&
+          typeof Risu.unregisterBodyIntercepter === 'function'
+        ) {
+          await registerShield({ skipModalHide: true });
+          if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+          const roomPreSend = await readRequestRoom();
+          if (isUnloaded || idleKeepAlive.epoch !== runEpoch || !roomPreSend || roomPreSend.key !== targetKey) {
+            return failProviderOrRoom('현재 채팅방이 변경되어 유휴 캐시 보호를 중지했습니다.', { resetMetrics: true });
+          }
+        }
+        if (isDashboardOpen) renderDashboard();
+        const runRes = await runSelfDiagLlm(Risu, '', {
+          mode: 'model',
+          rawMessages,
+          idleTimeoutMs: 30000,
+          maxTotalTimeoutMs: 45000,
+          shouldAbort: () => isUnloaded || idleKeepAlive.epoch !== runEpoch,
+          onCancelReady: (fn) => { cancelActive = fn; idleKeepAlive.inFlightCancel = fn; },
+          onPartial: (txt) => {
+            if (typeof txt === 'string' && txt.length > IDLE_PROTECT_MAX_PARTIAL_CHARS && !streamBloatAborted) {
+              streamBloatAborted = true;
+              try { cancelActive?.(); } catch {}
+            }
+          },
+        });
+        idleKeepAlive.inFlightCancel = null;
+        if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+        const hardCapApplied = idleKeepAlive.lastHardCapAppliedNonce === nonce;
+        if (streamBloatAborted) {
+          const msg = '유지 응답이 길어져(128자 초과) 비용 보호를 위해 즉시 중지했습니다.';
+          haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        if (!runRes?.ok) {
+          const errStr = String(runRes?.error || '오류');
+          let isCapRejected =
+            hardCapApplied &&
+            /\b(?:400|422)\b|invalid[_\s-]?arg|maxOutputTokens|max_tokens|max_completion_tokens|bad\s*request|unprocessable/i.test(errStr);
+          if (hardCapApplied && !isCapRejected && typeof Risu.getFetchLogs === 'function') {
+            const failNeedle = `[ANCHAN_KEEPALIVE_V1 #${nonce}]`;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              if (attempt > 0) await new Promise((r) => scheduleTimer(r, 300));
+              if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+              const rawLogs = await Risu.getFetchLogs();
+              if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+              if (Array.isArray(rawLogs)) {
+                let foundFailLog = false;
+                for (const lg of rawLogs) {
+                  const bStr = typeof lg?.body === 'string' ? lg.body : lg?.body ? JSON.stringify(lg.body) : '';
+                  if (!bStr.includes(failNeedle)) continue;
+                  foundFailLog = true;
+                  const st = Number(lg?.status ?? lg?.statusCode);
+                  if (st === 400 || st === 422) isCapRejected = true;
+                  break;
+                }
+                if (foundFailLog) break;
+              }
+            }
+          }
+          if (isCapRejected) {
+            idleKeepAlive.hardCapDisabled = true;
+            const msg = '출력 상한 주입이 이 경로에서 거절(HTTP 400/422)되어 하드캡을 해제하고 유휴 캐시 보호를 중지했습니다. 다시 시작하면 표준 안전 가드로 동작합니다.';
+            haltIdleRun(msg);
+            return { ok: false, reason: msg };
+          }
+          const msg = `유지 요청 실패(${safeSlice(errStr, 80)}) — 재시도 없이 자동 중지했습니다.`;
+          haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        idleKeepAlive.status = 'verifying';
+        if (isDashboardOpen) renderDashboard();
+        const markerNeedle = `[ANCHAN_KEEPALIVE_V1 #${nonce}]`;
+        let matchedLog = null;
+        let matchedUsage = null;
+        let matchedReq = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt > 0) await new Promise((r) => scheduleTimer(r, 900));
+          if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+          const rawLogs = typeof Risu.getFetchLogs === 'function' ? await Risu.getFetchLogs() : [];
+          if (isUnloaded || idleKeepAlive.epoch !== runEpoch) return { ok: false, reason: 'cancelled' };
+          if (Array.isArray(rawLogs)) {
+            for (const lg of rawLogs) {
+              const bStr = typeof lg?.body === 'string' ? lg.body : lg?.body ? JSON.stringify(lg.body) : '';
+              if (!bStr.includes(markerNeedle)) continue;
+              const cls = classifyFetchLogEntry(bStr, lg?.url || '', config.ignoredModels, config.laneOverrides);
+              const u = parseResponseUsage(lg?.response);
+              matchedLog = lg;
+              matchedReq = cls?.req || null;
+              matchedUsage = u;
+              if (u?.found && (hasMeasuredCacheRatio(u) || (u.outputTokens || 0) > 0)) break;
+            }
+          }
+          if (matchedLog && matchedUsage?.found && hasMeasuredCacheRatio(matchedUsage)) break;
+        }
+        idleKeepAlive.activeNonce = '';
+        const roomAfter = await readRequestRoom();
+        if (isUnloaded || idleKeepAlive.epoch !== runEpoch || !roomAfter || roomAfter.key !== targetKey) {
+          if (roomAfter && roomAfter.key !== targetKey) {
+            haltIdleRun('다른 채팅방으로 이동해 유휴 캐시 보호를 중지했습니다.', { clearSnapshot: true, resetMetrics: true });
+            return { ok: false, reason: 'room_changed' };
+          }
+          return { ok: false, reason: 'cancelled' };
+        }
+        if (!matchedLog || (typeof matchedLog.status === 'number' && matchedLog.status >= 400)) {
+          if (hardCapApplied && matchedLog && (matchedLog.status === 400 || matchedLog.status === 422)) {
+            idleKeepAlive.hardCapDisabled = true;
+            const msg = '출력 상한 주입이 이 경로에서 거절(HTTP 400/422)되어 하드캡을 해제하고 유휴 캐시 보호를 중지했습니다. 다시 시작하면 표준 안전 가드로 동작합니다.';
+            haltIdleRun(msg);
+            return { ok: false, reason: msg };
+          }
+          const msg = '유지 요청 로그 또는 HTTP 응답을 확인할 수 없어 자동 중지했습니다.';
+          haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        if (!matchedUsage?.found || !hasMeasuredCacheRatio(matchedUsage)) {
+          const msg = '유지 요청의 실측 캐시 카운터를 확인할 수 없어 자동 중지했습니다.';
+          haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        const pTok = Math.max(0, Number(matchedUsage.promptTokens) || 0);
+        const cTok = Math.min(pTok, Math.max(0, Number(matchedUsage.cachedTokens) || 0));
+        const oTok = Math.max(0, Number(matchedUsage.outputTokens) || 0);
+        const thTok = Math.max(0, Number(matchedUsage.thoughtTokens) || 0);
+        const hitPct = pTok > 0 ? (cTok / pTok) * 100 : 0;
+        const genTok = oTok + thTok;
+        const costNow = Date.now();
+        const costEntry = {
+          model: matchedReq?.model || latest?.model || 'gemini-4-carbon',
+          format: matchedReq?.format || latest?.format || 'gemini',
+          url: matchedLog?.url || latest?.url || '',
+          route: matchedReq?.route || latest?.route || '',
+          geminiWritePolicy: matchedReq?.geminiWritePolicy || latest?.geminiWritePolicy || '',
+          hasExplicitCache: Boolean(matchedReq?.hasExplicitCache),
+          usage: matchedUsage,
+          ts: costNow,
+        };
+        const costObj = estimateTurnCostMetrics(costEntry, costNow);
+        let actualCostUsd = Number.isFinite(costObj.totalCostUsd) ? costObj.totalCostUsd : 0;
+        if (
+          resolveGeminiCachePolicy(costEntry).effective &&
+          costEntry.geminiWritePolicy !== 'off' &&
+          !costEntry.hasExplicitCache &&
+          costObj.economics?.write?.tokens === null
+        ) {
+          const pRate = getPricingForModel(costEntry.model, costEntry.format, costNow, costEntry);
+          const uncachedP = Math.max(0, pTok - cTok);
+          if (pRate && Number.isFinite(pRate.in)) {
+            actualCostUsd += (uncachedP * pRate.in * 0.25) / 1e6;
+          }
+        }
+        idleKeepAlive.count += 1;
+        idleKeepAlive.cumulativeUsd += actualCostUsd;
+        idleKeepAlive.lastResult = {
+          ts: costNow, promptTokens: pTok, cachedTokens: cTok, hitPct,
+          outputTokens: oTok, thoughtTokens: thTok, costUsd: actualCostUsd,
+          hardCapApplied,
+        };
+        idleKeepAlive.lastResultRoom = targetKey;
+        if (cTok <= 0 || hitPct < 50) {
+          const msg = `유지 요청 캐시 미적중(${hitPct.toFixed(1)}%) — 프리픽스가 유지되지 않아 자동 중지했습니다.`;
+          haltIdleRun(msg);
+          return { ok: false, reason: msg, result: idleKeepAlive.lastResult };
+        }
+        if (genTok > IDLE_PROTECT_MAX_GEN_TOKENS) {
+          const msg = `출력·추론 토큰 초과(${genTok} tok) — 비용 보호를 위해 자동 중지했습니다.`;
+          haltIdleRun(msg);
+          return { ok: false, reason: msg, result: idleKeepAlive.lastResult };
+        }
+        if (econ.coldMissPenaltyUsd > 0 && (
+          actualCostUsd > 0.45 * econ.coldMissPenaltyUsd ||
+          idleKeepAlive.cumulativeUsd >= econ.coldMissPenaltyUsd ||
+          idleKeepAlive.cumulativeUsd + actualCostUsd >= econ.coldMissPenaltyUsd
+        )) {
+          const msg = '누적 유지 비용이 만료 재작성 손실에 도달해 자동 종료했습니다.';
+          haltIdleRun(msg);
+          return { ok: true, reason: msg, result: idleKeepAlive.lastResult };
+        }
+        releaseRunMutex();
+        idleKeepAlive.activeRoomKey = '';
+        idleKeepAlive.status = 'off';
+        if (idleKeepAlive.armed && idleKeepAlive.roomKey === targetKey) {
+          scheduleNextIdleKeepAliveTick(targetKey);
+        }
+        if (isDashboardOpen) renderDashboard();
+        return { ok: true, result: idleKeepAlive.lastResult };
+      } catch (err) {
+        if (idleKeepAlive.epoch === runEpoch) {
+          const msg = `유지 요청 예외(${safeSlice(String(err?.message || err || '오류'), 80)}) — 자동 중지했습니다.`;
+          haltIdleRun(msg);
+          return { ok: false, reason: msg };
+        }
+        return { ok: false, reason: 'cancelled' };
+      } finally {
+        const releasedMutex = releaseRunMutex();
+        if (idleKeepAlive.epoch === runEpoch) {
+          idleKeepAlive.inFlightCancel = null;
+          idleKeepAlive.activeNonce = '';
+          idleKeepAlive.activeRoomKey = '';
+          if (idleKeepAlive.status === 'dispatching' || idleKeepAlive.status === 'verifying') {
+            idleKeepAlive.status = idleKeepAlive.armed ? 'armed' : 'off';
+          }
+        }
+        if (releasedMutex && !isUnloaded && isDashboardOpen) {
+          renderDashboard();
+        }
+        if (!isUnloaded && !wantsBody210() && shieldId) {
+          unregisterShield().catch(() => {});
+        }
+      }
+    }
+    function renderIdleProtectionCard210() {
+      const { key, modelCtx, econ, hasSnap } = getIdleProtectionSnapshot(lastKnownChatKey);
+      if (!modelCtx?.isGemini) return '';
+      const activeHere = idleKeepAlive.armed && idleKeepAlive.roomKey === key;
+      const busy = isIdleKeepAliveBusy();
+      const statusText =
+        idleKeepAlive.status === 'dispatching' ? '유지 확인 전송 중' :
+        idleKeepAlive.status === 'verifying' ? '적중 결과 검증 중' :
+        activeHere && idleKeepAlive.status === 'armed' ? '보호 대기 중' :
+        activeHere && idleKeepAlive.status === 'waiting' ? '첫 턴 대기 중' :
+        idleKeepAlive.status === 'stopped' && (!idleKeepAlive.roomKey || idleKeepAlive.roomKey === key) ? '자동 중지됨' : '꺼짐';
+      const fmtUsd = (v) => (Number.isFinite(v) ? `$${v.toFixed(4)}` : '—');
+      const nextStr = activeHere && idleKeepAlive.nextAtMs > Date.now()
+        ? formatTimeLocal(idleKeepAlive.nextAtMs)
+        : '—';
+      const lr = idleKeepAlive.lastResult && idleKeepAlive.lastResultRoom === key ? idleKeepAlive.lastResult : null;
+      const shownCount = activeHere || idleKeepAlive.lastResultRoom === key ? idleKeepAlive.count : 0;
+      const shownUsd = activeHere || idleKeepAlive.lastResultRoom === key ? idleKeepAlive.cumulativeUsd : 0;
+      const lastResultHtml = lr
+        ? `<p class="ag-v1-hint">마지막 확인(${escapeHtml(formatTimeLocal(lr.ts))}): 적중 <strong>${escapeHtml(lr.hitPct.toFixed(1))}%</strong> (${escapeHtml(lr.cachedTokens.toLocaleString())}/${escapeHtml(lr.promptTokens.toLocaleString())} tok · 출력 ${escapeHtml(lr.outputTokens)}+추론 ${escapeHtml(lr.thoughtTokens)} tok · ~${escapeHtml(fmtUsd(lr.costUsd))}${lr.hardCapApplied ? ' · 출력 상한 24 tok' : ''})</p>`
+        : '';
+      const stopHtml = idleKeepAlive.stopReason && (!idleKeepAlive.roomKey || idleKeepAlive.roomKey === key)
+        ? `<p class="ag-v1-warn">${escapeHtml(idleKeepAlive.stopReason)}</p>`
+        : !econ.allowed && econ.reason
+          ? `<p class="ag-v1-hint">${escapeHtml(econ.reason)}</p>`
+          : '';
+      const onceDisabled = busy || !hasSnap || !econ.allowed || shownCount >= econ.effectiveMaxCount;
+        const canHardCap =
+          !idleKeepAlive.hardCapDisabled &&
+          typeof Risu.registerBodyIntercepter === 'function' &&
+          typeof Risu.unregisterBodyIntercepter === 'function';
+        return `<section class="ag-v1-card" id="ag-idle-protect-card">
+        <div class="ag-v1-row">
+          <h3>유휴 캐시 보호 (Gemini · 선택 기능)</h3>
+          <span class="ag-v1-badge" id="ag-idle-protect-status">${escapeHtml(statusText)}</span>
+        </div>
+        <div class="ag-v1-grid">
+          ${flagshipPair('보호 가능 프리픽스', econ.cachedTokens > 0 ? `${Math.round(econ.cachedTokens).toLocaleString()} tok` : '—')}
+          ${flagshipPair('1회 유지 예상비', fmtUsd(econ.refreshCostUsd))}
+          ${flagshipPair('만료 시 재작성 손실', fmtUsd(econ.coldMissPenaltyUsd))}
+          ${flagshipPair('경제성 최대 횟수', econ.allowed ? `${econ.effectiveMaxCount}회` : '0회 (보류)')}
+          ${flagshipPair('다음 예정 시각', nextStr)}
+          ${flagshipPair('세션 유지 횟수·비용', `${shownCount}회 · ${fmtUsd(shownUsd)}`)}
+        </div>
+        <div class="ag-v1-row" style="gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <select class="ag-select" id="ag-idle-protect-interval" aria-label="유휴 캐시 보호 간격" ${busy ? 'disabled' : ''}>
+            <option value="210000" ${config.keepAliveIntervalMs === 210000 ? 'selected' : ''}>간격 3분 30초</option>
+            <option value="270000" ${config.keepAliveIntervalMs === 270000 ? 'selected' : ''}>간격 4분 30초</option>
+            <option value="300000" ${config.keepAliveIntervalMs === 300000 ? 'selected' : ''}>간격 5분</option>
+          </select>
+          <select class="ag-select" id="ag-idle-protect-max" aria-label="유휴 캐시 보호 최대 횟수" ${busy ? 'disabled' : ''}>
+            <option value="3" ${config.keepAliveMaxCount === 3 ? 'selected' : ''}>상한 3회</option>
+            <option value="5" ${config.keepAliveMaxCount === 5 ? 'selected' : ''}>상한 5회</option>
+            <option value="8" ${config.keepAliveMaxCount === 8 ? 'selected' : ''}>상한 8회</option>
+          </select>
+          <button type="button" class="ag-btn ag-btn-sm" id="ag-idle-protect-toggle" ${busy ? 'disabled' : ''}>${activeHere ? '보호 중지' : '이 방에서 보호 시작'}</button>
+          <button type="button" class="ag-btn ag-btn-sm" id="ag-idle-protect-once" ${onceDisabled ? 'disabled' : ''}>지금 1회 유지 확인</button>
+        </div>
+        ${lastResultHtml}
+        ${stopHtml}
+        <p class="ag-v1-hint">기본 꺼짐 · 현재 방 전용. 손해 날 때는 실행하지 않으며, 응답은 최소 출력(${canHardCap ? '하드캡 24 tok 지원 · 128자 절단' : '표준 128자 절단'})으로 제한하고 미적중(&lt;50%)·추론 초과(512 tok)·방 이동·오류 시 즉시 멈춥니다. 메인 통계에는 섞이지 않습니다.</p>
+      </section>`;
+    }
 
     function scheduleTimer(fn, ms) {
       if (isUnloaded) return null;
@@ -24110,6 +25992,7 @@
           modalOutsideClickHandler = null;
         }
         abortActiveSelfDiag();
+        stopIdleKeepAlive('', { clearSnapshot: true, silent: true });
         stopTtlInterval();
         stopWidgetTtlTimer();
         cancelTtlPulse();
@@ -24180,7 +26063,7 @@
     function pruneLaneOverrides(rawMap) {
       if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
       const entries = Object.entries(rawMap)
-        .filter(([k, v]) => typeof k === 'string' && k && v && (v === 'main' || v === 'plugin' || v.role === 'main' || v.role === 'plugin'))
+        .filter(([k, v]) => typeof k === 'string' && k && k !== 'anchan_keepalive' && v && (v === 'main' || v === 'plugin' || v.role === 'main' || v.role === 'plugin'))
         .map(([k, v]) => {
           if (typeof v === 'string') {
             return [k, { role: v, modelHint: '', headerPreview: '', ts: 0 }];
@@ -24265,6 +26148,12 @@
               if (saved.laneOverrides && typeof saved.laneOverrides === 'object') {
                 config.laneOverrides = pruneLaneOverrides(saved.laneOverrides);
               }
+              if (Number.isFinite(saved.keepAliveIntervalMs)) {
+                config.keepAliveIntervalMs = normalizeKeepAliveIntervalMs(saved.keepAliveIntervalMs);
+              }
+              if (Number.isFinite(saved.keepAliveMaxCount)) {
+                config.keepAliveMaxCount = normalizeKeepAliveMaxCount(saved.keepAliveMaxCount);
+              }
             } else if (raw != null && raw !== '') {
               deviceStorageLoadFailed = true;
               if (!deviceStorageError) {
@@ -24331,6 +26220,8 @@
             posBottom: config.posBottom,
             ignoredModels: config.ignoredModels,
             laneOverrides: config.laneOverrides,
+            keepAliveIntervalMs: config.keepAliveIntervalMs,
+            keepAliveMaxCount: config.keepAliveMaxCount,
           })
         );
         if (written === false) return false;
@@ -24565,11 +26456,19 @@
         if (nextKey !== lastKnownChatKey) {
           lastKnownChatObj = null;
           lastKnownChatObjKey = '';
+          syncIdleKeepAliveRoomTransition(nextKey);
         }
         cachedChatIdxPair = hasStableCharId ? pair : '';
         lastKnownChatKey = nextKey;
         lastKnownChatKeyHasStableId = hasStableKey;
-        if (hasStableKey) noteGenericRoomVisit(nextKey);
+        if (hasStableKey) {
+          noteGenericRoomVisit(nextKey);
+          bindConsent210(nextKey);
+          if (awaitRoomConsent210 && pilotRoom===nextKey && !isUnloaded) {
+            awaitRoomConsent210 = false;
+            await registerAssistReplacer({interactive:false});
+          }
+        }
         if (!hasStableKey) {
           addEphemeralAssistChatKey(nextKey);
         } else {
@@ -24787,14 +26686,14 @@
     }
 
     async function fetchRuntimeCbsHintsSafe(requestLocal = false) {
-      const empty = { userName: '', modelHint: '', formatHint: '', maxContextHint: null };
+      const empty = { userName: '', modelHint: '', formatHint: '', maxContextHint: null, cbsError: false };
       if (typeof Risu.parseRisuChat !== 'function') return empty;
       try {
         const sep = '\x1e';
         const raw = await Risu.parseRisuChat(
           `{{user}}${sep}{{model}}${sep}{{metadata::modelname}}${sep}{{metadata::modelformat}}${sep}{{maxcontext}}`
         );
-        if (typeof raw !== 'string' || !raw.includes(sep)) return empty;
+        if (typeof raw !== 'string' || !raw.includes(sep)) return requestLocal ? { ...empty, cbsError: true } : empty;
         const cleanVal = (v) => {
           const t = String(v ?? '').trim();
           if (!t || /^\{\{[^}]+\}\}$/.test(t)) return '';
@@ -24816,11 +26715,12 @@
           modelHint: nameDefinitive ? modelName : idDefinitive ? modelId : modelName || modelId,
           formatHint,
           maxContextHint,
+          cbsError: false,
         };
         if (!requestLocal) lastKnownRuntimeHints = hints;
         return hints;
       } catch {
-        return requestLocal ? empty : lastKnownRuntimeHints || empty;
+        return requestLocal ? { ...empty, cbsError: true } : lastKnownRuntimeHints || empty;
       }
     }
 
@@ -25066,7 +26966,7 @@
     }
 
     async function promoteAssistReplacerToTail(reason, opts) {
-      if (isUnloaded || !assistConfig.enabled || !assistReplacerFn) {
+      if (isUnloaded || !activeAssist210(lastKnownChatKey) || !assistReplacerFn) {
         return { ok: false, reason: 'inactive' };
       }
       if (store.permissionState.replacer !== 'granted') {
@@ -25102,11 +27002,11 @@
         // 마이크로태스크 경계로 넘겨 priorityPromoteInFlight 할당이 첫 호스트 IPC보다 항상 선행되도록 보장
         await Promise.resolve();
         const fn = assistReplacerFn;
-        if (!fn || isUnloaded || !assistConfig.enabled || myEpoch !== assistToggleEpoch) {
+        if (!fn || isUnloaded || !activeAssist210(lastKnownChatKey) || myEpoch !== assistToggleEpoch) {
           return { ok: false, reason: 'aborted' };
         }
         let removedFromHost = false;
-        const isAborted = () => isUnloaded || !assistConfig.enabled || myEpoch !== assistToggleEpoch;
+        const isAborted = () => isUnloaded || !activeAssist210(lastKnownChatKey) || myEpoch !== assistToggleEpoch;
         const cleanupAbortedRegistration = async (resVal) => {
           if (resVal !== false && resVal !== null) {
             try {
@@ -25134,6 +27034,8 @@
           assistPriorityState.status = 'unavailable';
           assistPriorityState.lastDetail = detail;
           assistConfig.enabled = false;
+          assistConfig.v2.autopilot = false;
+          clearAutoPending210();
           clearPrioritySettleTimers();
           pendingInFlightYield = null;
           yieldGuards.clear();
@@ -25248,7 +27150,7 @@
 
     function scheduleStartupPrioritySettle() {
       clearPrioritySettleTimers();
-      if (isUnloaded || !assistConfig.enabled || !assistReplacerFn) return;
+      if (isUnloaded || !activeAssist210(lastKnownChatKey) || !assistReplacerFn) return;
       if (typeof Risu.removeRisuReplacer !== 'function') {
         assistPriorityState.status = 'unavailable';
         return;
@@ -25257,7 +27159,7 @@
       for (let i = 0; i < delays.length; i++) {
         const idx = i + 1;
         const tid = scheduleTimer(async () => {
-          if (isUnloaded || !assistConfig.enabled || !assistReplacerFn) return;
+          if (isUnloaded || !activeAssist210(lastKnownChatKey) || !assistReplacerFn) return;
           const res = await promoteAssistReplacerToTail(`startup_settle_${idx}`, { force: idx === 2 });
           if (res.ok) {
             assistPriorityState.lastDetail = `부팅 안정화 #${idx} 완료 — 다른 LTM 플러그인 뒤에 배치됨`;
@@ -25375,26 +27277,100 @@
       });
     }
 
-    function scoreOriginalTurn(key, nowMs) {
-      const pending = autoPending.get(key);
-      if (!pending || !pilotEnabled(key)) return;
-      const row = verifiedRoomRows(store.mainHistory,key).find(e => e.wireFidelity?.telemetryTs === pending.ts);
-      if (!row && store.mainHistory.some(e => e.chatKey === key && e.roomConfidence === 'matched' &&
-          e.status === 429 && e.ts >= pending.ts && e.ts - pending.ts <= 90000)) {
-        setLru(pilots,key,{ ...roomPilot(key),failure:'provider_miss' },8);
-        autoPending.delete(key);
-        return;
+    function scheduleAutoDeadline210() {
+      if (autoTimer !== null) {
+        clearTimeout(autoTimer);
+        pendingTimers.delete(autoTimer);
+        autoTimer = null;
       }
-      if (!row || !hasMeasuredCacheRatio(row.usage) || row.usageSuspicious) return;
-      autoPending.delete(key);
-      const event = { room:key, nowMs, turn:pending.turn, row, applied:pending.applied,
-        simulations:pending.simulations, config:assistConfig };
-      let state = advanceAutopilot(roomPilot(key),event);
-      if (state.phase === 'SIMULATE') state = advanceAutopilot(state,event);
-      setLru(pilots,key,state,8);
+      if (isUnloaded) return;
+      let deadline = Infinity;
+      for (const queue of autoPending.values()) for (const p of queue) {
+        deadline = Math.min(deadline, p.deadline, p.ts + 90001);
+      }
+      if (!Number.isFinite(deadline)) return;
+      autoTimer = scheduleTimer(() => {
+        autoTimer = null;
+        const now = Date.now();
+        for (const key of [...autoPending.keys()]) scoreOriginalTurn(key,now);
+        scheduleAutoDeadline210();
+      }, Math.max(0, deadline - Date.now()));
+    }
+
+    function clearAutoPending210(key) {
+      if (key) autoPending.delete(key);
+      else autoPending.clear();
+      scheduleAutoDeadline210();
+    }
+
+    function enqueueAuto210(key, emit, turn, pilot, tel) {
+      const queue = autoPending.get(key) || [];
+      const item = { emit, ts:emit.ts, deadline:emit.ts + USAGE_WAIT_MS, turn:fullHashWithLen(turn),
+        trial:pilot.trial, applied:pilot.trial ? tel.appliedModules.includes(pilot.trial) :
+          tel.appliedModules.some(k => pilot.overlay[k]), tail:tel.trailingPostEstTokens,
+        simulations:tel.simulations || [] };
+      setLru(autoPending,key,[...queue,item].slice(-4),8);
+      scheduleAutoDeadline210();
+    }
+
+    function scoreOriginalTurn(key, nowMs) {
+      const queue = autoPending.get(key);
+      if (!queue) return;
+      if (!pilotEnabled(key)) { autoPending.delete(key); return; }
+      const rows = verifiedRoomRows(store.mainHistory,key);
+      const remaining = [];
+      for (const p of queue) {
+        if (nowMs > p.ts + 90000) continue;
+        const row = rows.find(e => e.wireFidelity?.emitSeq === p.emit.emitSeq);
+        if (p.deadline <= nowMs) p.deadline = Infinity;
+        if (!row) {
+          if (queue.length === 1 && store.mainHistory.some(e => e.chatKey === key && e.roomConfidence === 'matched' &&
+              e.status === 429 && e.ts >= p.ts && e.ts - p.ts <= 90000)) {
+            setLru(pilots,key,{ ...roomPilot(key),failure:'provider_miss' },8);
+          } else remaining.push(p);
+          continue;
+        }
+        if (row.learningEligible===false || row.isReroll || row.usageSuspicious) continue;
+        const arrival = deriveUsageArrival(row,nowMs);
+        if (arrival.state !== 'measured') {
+          remaining.push(p);
+          if (p.structural) continue;
+          if (arrival.state === 'pending') { p.deadline = Math.max(p.ts + USAGE_WAIT_MS,arrival.until); continue; }
+          if (nowMs < p.ts + USAGE_WAIT_MS || !collectStructuralSample210(row,nowMs,p.tail)) continue;
+          p.structural = true;
+        }
+        const prior = roomPilot(key);
+        if (p.trial !== prior.trial && !prior.seen.includes(p.turn)) continue;
+        const event = { room:key, nowMs, turn:p.turn, row, applied:p.applied,
+          emitSeq:p.emit.emitSeq, trailingPostEstTokens:p.tail,
+          simulations:p.simulations, config:assistConfig, policy210:assistConfig.v2.policy210 };
+        let state = advanceAutopilot(prior,event);
+        if (state.phase === 'SIMULATE') state = advanceAutopilot(state,event);
+        setLru(pilots,key,state,8);
+        const bp = p.emit.blueprint;
+        if (bp && assistConfig.v2.policy210?.warm && bp.r===assistConfig.v2.policy210.room && row.learningEligible && row.wireFidelity.status === 'consistent' && state.phase === 'ACTIVE' &&
+            bp.a.every(i=>state.accepted.includes(SAFE_AUTO[i])) && !state.failure &&
+            !blueprintDB210.rooms.some(b=>b.r===bp.r && b.n>=bp.n)) storeBlueprint210(bp.r,bp);
+        if (state.phase === 'ROLLBACK' && assistConfig.v2.policy210?.warm) void invalidateBlueprint210(key);
+      }
+      if (remaining.length) autoPending.set(key,remaining);
+      else autoPending.delete(key);
     }
 
     function correlateShieldResults(logs, now) {
+      const flight = streamBreaker210.pending;
+      if (flight) {
+        const results = logs.filter(e => e?.requestId === flight.id &&
+          (!Number.isFinite(e.timestamp) || e.timestamp >= flight.ts-5000));
+        const status = Number(results[0]?.status ?? results[0]?.statusCode);
+        streamBreaker210 = advanceRouteBreaker210(streamBreaker210,{ts:now,uncertain:results.length>1,
+          requestId:status ? flight.id : null,status});
+        if (!streamBreaker210.pending && streamTimeout210 != null) {
+          clearTimeout(streamTimeout210);
+          pendingTimers.delete(streamTimeout210);
+          streamTimeout210 = null;
+        }
+      }
       if (!breaker.pending) return;
       const rows = logs.slice(0,64).filter(e => e?.requestId === breaker.pending.id &&
         (!Number.isFinite(e.timestamp) || e.timestamp >= breaker.pending.ts - 5000));
@@ -25403,6 +27379,97 @@
         if (status) breaker = advanceWriteShieldBreaker(breaker,{ ts:now, requestId:rows[0].requestId,status });
       }
       if (breaker.pending) breaker = advanceWriteShieldBreaker(breaker,{ ts:now, uncertain:rows.length > 1 });
+    }
+    function extractKeepAliveNonceFromBodyObj(obj) {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+      if (Array.isArray(obj.contents) && obj.contents.length > 0) {
+        const last = obj.contents[obj.contents.length - 1];
+        if (!last || (last.role && last.role !== 'user') || !Array.isArray(last.parts) || last.parts.length !== 1) return '';
+        const part = last.parts[0];
+        if (!part || typeof part.text !== 'string' || part.inlineData || part.fileData || part.functionCall || part.functionResponse) return '';
+        const m = part.text.match(KEEPALIVE_CONTROL_RE210);
+        return m ? String(m[1] || '') : '';
+      }
+      if (Array.isArray(obj.messages) && obj.messages.length > 0) {
+        const last = obj.messages[obj.messages.length - 1];
+        if (!last || last.role !== 'user') return '';
+        let txt = '';
+        if (typeof last.content === 'string') txt = last.content;
+        else if (Array.isArray(last.content) && last.content.length === 1 && last.content[0]?.type === 'text' && typeof last.content[0].text === 'string') {
+          txt = last.content[0].text;
+        } else return '';
+        const m = txt.match(KEEPALIVE_CONTROL_RE210);
+        return m ? String(m[1] || '') : '';
+      }
+      if (Array.isArray(obj.input) && obj.input.length > 0) {
+        const last = obj.input[obj.input.length - 1];
+        if (!last || last.role !== 'user') return '';
+        const txt = typeof last.content === 'string' ? last.content : typeof last.text === 'string' ? last.text : '';
+        const m = txt.match(KEEPALIVE_CONTROL_RE210);
+        return m ? String(m[1] || '') : '';
+      }
+      return '';
+    }
+    function applyIdleKeepAliveHardCap210(raw, type) {
+      try {
+        if (isUnloaded || !shieldId || idleKeepAlive.inFlightEpoch <= 0 || !idleKeepAlive.activeNonce ||
+            idleKeepAlive.hardCapDisabled || store.permissionState.replacer !== 'granted' || type === 'otherAx') {
+          return { matched: false, out: raw };
+        }
+        const isStr = typeof raw === 'string';
+        if (isStr && !raw.includes(idleKeepAlive.activeNonce)) return { matched: false, out: raw };
+        const obj = isStr ? safeJsonParse(raw) : (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { matched: false, out: raw };
+        if (obj.anthropic_version || (typeof obj.model === 'string' && /claude/i.test(obj.model))) {
+          return { matched: false, out: raw };
+        }
+        const bodyNonce = extractKeepAliveNonceFromBodyObj(obj);
+        if (!bodyNonce || bodyNonce !== idleKeepAlive.activeNonce) return { matched: false, out: raw };
+        let outObj = null;
+        if (Array.isArray(obj.contents)) {
+          const gc = obj.generationConfig;
+          if (gc != null && (typeof gc !== 'object' || Array.isArray(gc))) return { matched: true, out: raw };
+          outObj = { ...obj, generationConfig: { ...(gc || {}), maxOutputTokens: IDLE_PROTECT_HARD_CAP_TOKENS } };
+        } else if (Array.isArray(obj.messages)) {
+          const capKey = Object.prototype.hasOwnProperty.call(obj, 'max_completion_tokens')
+            ? 'max_completion_tokens'
+            : 'max_tokens';
+          outObj = { ...obj, [capKey]: IDLE_PROTECT_HARD_CAP_TOKENS };
+        } else if (Array.isArray(obj.input)) {
+          outObj = { ...obj, max_output_tokens: IDLE_PROTECT_HARD_CAP_TOKENS };
+        } else {
+          return { matched: true, out: raw };
+        }
+        // thinkingConfig 및 입력 턴 구조 무변경 보존 검증
+        if (extractKeepAliveNonceFromBodyObj(outObj) !== idleKeepAlive.activeNonce) return { matched: true, out: raw };
+        if (obj.generationConfig?.thinkingConfig !== outObj.generationConfig?.thinkingConfig) return { matched: true, out: raw };
+        idleKeepAlive.lastHardCapAppliedNonce = idleKeepAlive.activeNonce;
+        return { matched: true, out: isStr ? JSON.stringify(outObj) : outObj };
+      } catch {
+        return { matched: false, out: raw };
+      }
+    }
+    function dispatchBody(raw,type,proof) {
+      try {
+        const keepCap = applyIdleKeepAliveHardCap210(raw, type);
+        if (keepCap.matched) return keepCap.out;
+        if (isUnloaded || !shieldId || !wantsBody210() || store.permissionState.replacer !== 'granted' ||
+            !proof || proof.room !== lastKnownChatKey || proof.lane !== type) return raw;
+        if (!streamRoute210(proof)) return shieldBody(raw,type,proof);
+        const ts = Date.now();
+        const ctx = { ...proof, ts, streamUsage:assistConfig.v2.policy210?.streamUsage };
+        streamBreaker210 = advanceRouteBreaker210(streamBreaker210,{ts});
+        const out = planStreamingUsage210(raw,ctx,pendingWrites,streamBreaker210);
+        if (out !== raw) {
+          streamBreaker210 = advanceRouteBreaker210(streamBreaker210,{ts,requestId:proof.requestId,route:streamRoute210(proof),inject:true});
+          for (const p of pendingWrites) if (p.requestId === proof.requestId) p.fallback = true;
+          streamTimeout210 = scheduleTimer(() => {
+            streamTimeout210 = null;
+            streamBreaker210 = advanceRouteBreaker210(streamBreaker210,{ts:Date.now()});
+          },120000);
+        }
+        return out;
+      } catch { return raw; }
     }
     function shieldBody(raw, type, proof) {
       try {
@@ -25416,7 +27483,7 @@
         const out = planGeminiWriteOptOut(raw,ctx,pendingWrites,breaker);
         if (out !== raw) {
           breaker = advanceWriteShieldBreaker(breaker,{ inject:true,ts:now,requestId:ctx.requestId });
-          pendingWrites.length = 0;
+          for (let i=pendingWrites.length-1;i>=0;i--) if (!pendingWrites[i].route) pendingWrites.splice(i,1);
         }
         return out;
       } catch { return raw; }
@@ -25425,26 +27492,40 @@
       const id = shieldId;
       shieldId = null;
       pendingWrites.length = 0;
+      if (streamBreaker210.pending) streamBreaker210 = advanceRouteBreaker210(streamBreaker210,{uncertain:true});
+      if (streamTimeout210 != null) { clearTimeout(streamTimeout210); pendingTimers.delete(streamTimeout210); streamTimeout210 = null; }
       if (breaker.pending) breaker = advanceWriteShieldBreaker(breaker,{ uncertain:true });
       if (id) try { await Risu.unregisterBodyIntercepter(id); } catch {}
     }
-    async function registerShield() {
-      if (shieldId || isUnloaded || !assistConfig.v2.writeShield || store.permissionState.replacer !== 'granted' ||
+    let bodyRegistration210 = null;
+    async function registerShield(opts = {}) {
+      if (bodyRegistration210) return bodyRegistration210;
+      bodyRegistration210 = registerBodyOnce210(opts);
+      try { await bodyRegistration210; } finally { bodyRegistration210 = null; }
+    }
+    async function registerBodyOnce210(opts = {}) {
+      if (shieldId || isUnloaded || !wantsBody210() || store.permissionState.replacer !== 'granted' ||
           typeof Risu.registerBodyIntercepter !== 'function' || typeof Risu.unregisterBodyIntercepter !== 'function') return;
       try {
-        const reg = await withSafePermissionPrompt(() => Risu.registerBodyIntercepter(shieldBody));
+        const reg = opts?.skipModalHide
+          ? await Risu.registerBodyIntercepter(dispatchBody)
+          : await withSafePermissionPrompt(() => Risu.registerBodyIntercepter(dispatchBody));
         if (!reg?.id) return;
-        if (isUnloaded || !assistConfig.v2.writeShield || shieldId) await Risu.unregisterBodyIntercepter(reg.id);
+        if (isUnloaded || !wantsBody210() || shieldId) await Risu.unregisterBodyIntercepter(reg.id);
         else shieldId = reg.id;
       } catch {}
     }
     async function routeBeforeRequest(messages,type,proof) {
       try {
         if (isUnloaded || v2Registering) return messages;
+        const routeKeepAliveNonce = parseKeepAliveNonceFromMessages(messages);
+        if (routeKeepAliveNonce && idleKeepAlive.activeNonce && routeKeepAliveNonce === idleKeepAlive.activeNonce) {
+          return messages;
+        }
         const epoch = assistToggleEpoch;
         const out = await handleBeforeRequest(messages,type);
         if (isUnloaded || epoch !== assistToggleEpoch) return messages;
-        if (shieldId && assistConfig.v2.writeShield && typeof proof?.requestId === 'string' && proof.requestId.length <= 256 &&
+        if (shieldId && wantsBody210() && typeof proof?.requestId === 'string' && proof.requestId.length <= 256 &&
             typeof proof.model === 'string' && proof.model.length <= 160 && proof.lane === type &&
             isTrustedRamChatKey(proof.room) && proof.room === lastKnownChatKey && Array.isArray(out)) {
           const rows = verifiedRoomRows(store.mainHistory,proof.room).slice(0,6);
@@ -25457,8 +27538,13 @@
               for (const p of pendingWrites) if (p.requestId === proof.requestId) p.fallback = true;
               return out;
             }
-            pendingWrites.push(buildPendingWriteContext({ ...proof, ts:Date.now(), tail:text,
-              auxiliary:type === 'otherAx', intervals, resets }));
+            const receipt = buildPendingWriteContext({ ...proof, ts:Date.now(), tail:text, auxiliary:type === 'otherAx', intervals, resets });
+            if (assistConfig.v2.policy210?.streamUsage && streamRoute210(proof) &&
+                !detectAssistConflict(messages,{type}).passthrough && out.every(m=>typeof m?.content === 'string')) {
+              receipt.route = streamRoute210(proof);
+              receipt.signature = digest210('request',out.map(m=>[m.role,m.content]));
+            }
+            pendingWrites.push(receipt);
             if (pendingWrites.length > 16) pendingWrites.shift();
           }
         }
@@ -25471,6 +27557,10 @@
       if (isUnloaded || !needsReplacer() || type !== 'model' || !Array.isArray(messages) || messages.length === 0) {
         return messages;
       }
+      const inFlightKeepAliveNonce = parseKeepAliveNonceFromMessages(messages);
+      if (inFlightKeepAliveNonce && idleKeepAlive.activeNonce && inFlightKeepAliveNonce === idleKeepAlive.activeNonce) {
+        return messages;
+      }
       assistReplacerActiveCount++;
       let reqChatKey = lastKnownChatKey || 'default';
       let prevHadState = false;
@@ -25478,7 +27568,49 @@
       let stateCommitted = false;
       try {
         const room = await readRequestRoom();
-        if (!room || !isTrustedRamChatKey(room.key) || isUnloaded || !assistConfig.enabled && !pilotEnabled(room.key)) return messages;
+        if (!room || !isTrustedRamChatKey(room.key) || isUnloaded) return messages;
+        if (room.key !== lastKnownChatKey) {
+          syncIdleKeepAliveRoomTransition(room.key);
+        }
+        if (!assistConfig.enabled && !pilotEnabled(room.key)) {
+          const earlyConflict = detectAssistConflict(messages, { type });
+          if (assistReplacerFn && store.permissionState.replacer === 'granted' && !earlyConflict.passthrough) {
+            const roomCurrent = await isRequestRoomCurrent(room, false);
+            if (roomCurrent && room.chatObj?.message?.at(-1)?.role === 'user' &&
+                room.chatObj.message.at(-1).data === messages.at(-1)?.content && messages[0]?.role === 'system') {
+              const hash = fingerprintWireLayout(messages)?.hash;
+              const gemini = fingerprintWireLayout(messages,[],{geminiNonLeadSystemAsUser:true})?.hash;
+              if (hash) setLru(monitorReceipts210,room.key,[...(monitorReceipts210.get(room.key) || []),
+                { key:room.key, hash, gemini, ts:Date.now() }].slice(-2),8);
+            }
+            if (roomCurrent && !isUnloaded && requestEpoch === assistToggleEpoch) {
+              if (idleKeepAlive.armed && idleKeepAlive.roomKey === room.key) {
+                const cbsHints = typeof Risu.parseRisuChat === 'function'
+                  ? await fetchRuntimeCbsHintsSafe(true)
+                  : lastKnownRuntimeHints;
+                if (!isUnloaded && requestEpoch === assistToggleEpoch && await isRequestRoomCurrent(room, false)) {
+                  if (cbsHints?.cbsError) {
+                    stopIdleKeepAlive('현재 모델 설정을 확인할 수 없어 유휴 캐시 보호를 중지했습니다.', { clearSnapshot: true });
+                  } else {
+                    const mCtx = resolveAssistModelContext(store, room.key, room.chatObj, cbsHints);
+                    if (mCtx?.isGemini && !mCtx?.hasActiveExplicitCache) {
+                      clearIdleKeepAliveTimer();
+                      captureIdleKeepAliveSnapshot(room.key, messages, cbsHints);
+                    } else {
+                      stopIdleKeepAlive('Gemini 암시적 캐시 환경이 아니어서 유휴 캐시 보호를 중지했습니다.', { clearSnapshot: true });
+                    }
+                  }
+                }
+              } else {
+                const mCtx = resolveAssistModelContext(store, room.key, room.chatObj, lastKnownRuntimeHints);
+                if (!mCtx?.isKnownNonGemini && !mCtx?.hasActiveExplicitCache) {
+                  captureIdleKeepAliveSnapshot(room.key, messages, lastKnownRuntimeHints);
+                }
+              }
+            }
+          }
+          return messages;
+        }
         reqChatKey = room.key;
         // [선택 기능 · 실험적] 공식 RisuAI live Set 2-Pass 즉시 양보:
         // 다른 LTM 플러그인이 안쨩 뒤에 있으면 1회 remove->add로 맨 뒤로 양보해 같은 턴 Pass 2에서 후행 LTM 결과까지 처리!
@@ -25506,7 +27638,7 @@
             if (rejected) return messages;
             if (!assistPriorityState.hostSnapshotIteration) {
               // Pass 2 동일 턴 즉시 도착 -> live Set 2-Pass 동작 확인!
-              const changedBetweenPasses = messages.length !== prevYield.baseMessageCount || rawCharsNow !== prevYield.chars;
+              const changedBetweenPasses = messages.length !== prevYield.baseMessageCount || rawCharsNow !== prevYield.chars || identity.exactFp !== prevYield.exactFp;
               if (changedBetweenPasses) {
                 assistPriorityState.overtookOtherPlugins = true;
                 assistPriorityState.lastDetail = `2-Pass 양보 성공 — 후행 LTM 플러그인(+${Math.max(0, rawCharsNow - prevYield.chars)}자) 실행 후 보정 완료`;
@@ -25516,7 +27648,9 @@
               assistPriorityState.status = 'yield_verified';
             }
           } else if (
-            !earlyConflict.passthrough && assistConfig.inFlightTailYield &&
+            !earlyConflict.passthrough && (assistConfig.v2.policy210
+              ? assistConfig.v2.policy210.smartYield && yieldFailures210.get(room.key)===1
+              : assistConfig.inFlightTailYield) &&
             inFlightYieldArmed &&
             !assistPriorityState.hostSnapshotIteration &&
             assistReplacerFn &&
@@ -25526,7 +27660,7 @@
           ) {
             inFlightYieldArmed = false;
             const yRes = await promoteAssistReplacerToTail('inflight_tail_yield', { force: true });
-            if (isUnloaded || !assistConfig.enabled) return messages;
+            if (isUnloaded || !activeAssist210(room.key)) return messages;
             if (yRes.reRegistered) {
               lastAssistEmitSnapByChat.clear();
               const baselineMain = store.mainHistory.find((e) => e && hasRoomEvidence(e) &&
@@ -25589,9 +27723,16 @@
                 userName: cbsHints.userName || '',
               })
             : null;
-        if (drifted || isUnloaded || !assistConfig.enabled && !pilotEnabled(room.key) ||
-            (cbsEvalStats && !(await verifyRequestRoom(room))) || requestEpoch !== assistToggleEpoch) return messages;
+        if (drifted || isUnloaded || (cbsEvalStats && !(await verifyRequestRoom(room))) || requestEpoch !== assistToggleEpoch) return messages;
+        if (!assistConfig.enabled && !pilotEnabled(room.key)) {
+          if (idleKeepAlive.armed && idleKeepAlive.roomKey === room.key) {
+            clearIdleKeepAliveTimer();
+            captureIdleKeepAliveSnapshot(room.key, messages, cbsHints);
+          }
+          return messages;
+        }
 
+        syncIdleKeepAliveRoomTransition(reqChatKey);
         cachedChatIdxPair = room.pair;
         lastKnownChatKey = reqChatKey;
         lastKnownChatKeyHasStableId = true;
@@ -25605,13 +27746,28 @@
         const states = pilotOnly ? pilotOnlyStates : assistChatStates;
         prevHadState = states.has(reqChatKey);
         prevChatState = prevHadState ? states.get(reqChatKey) : createEmptyChatAssistState();
-        const pilot = roomPilot(reqChatKey);
+        let pilot = roomPilot(reqChatKey);
+        const warmContext = pilotOnly && assistConfig.v2.policy210?.warm && assistConfig.v2.policy210.room===roomDigest210(reqChatKey) ? {
+          room:reqChatKey, config:assistConfig, model:modelCtx, chat:chatObj, messages, lore:lorebookEntries, verified:true,
+        } : null;
+        const saved = warmContext && blueprintDB210.rooms.find(b=>b.r===assistConfig.v2.policy210.room);
+        let warmPlan = null;
+        if (saved && !pilot.trial && !['COOLDOWN','SUSPENDED','ROLLBACK'].includes(pilot.phase)) {
+          warmPlan = materializeWarmPlan210(saved,warmContext,Date.now());
+          if (!warmPlan) {
+            storeBlueprint210(saved.r,null);
+            setLru(warmStatus210,reqChatKey,'cold',8);
+          } else if (!prevHadState) pilot = layers210({...pilot,phase:'ACTIVE'},warmPlan.keys);
+          else if (!warmPlan.keys.every(k=>pilot.accepted?.includes(k))) warmPlan = null;
+        }
+        const proof210 = {};
         const effective = resolveEffectiveAssistConfig(assistConfig,pilot,{
-          room:reqChatKey, veto:!modelCtx?.isGemini || modelCtx?.hasActiveExplicitCache,
+          room:reqChatKey, policy210:assistConfig.v2.policy210, veto:!modelCtx?.isGemini || modelCtx?.hasActiveExplicitCache,
         });
         const res = applyImplicitCacheAssist(messages, {
           type,
           chatKey: reqChatKey,
+          warmPlan, proof210,
           roomVerified: true,
           assistConfig: effective,
           chatState: prevChatState,
@@ -25626,20 +27782,52 @@
           nowMs: Date.now(),
         });
 
+        if (warmPlan) {
+          const ok = res.modified && warmPlan.keys.every(k=>res.telemetry.appliedModules.includes(k));
+          setLru(warmStatus210,reqChatKey,ok ? 'warmPlan' : 'cold',8);
+          if (ok) {
+            setLru(pilots,reqChatKey,pilot,8);
+            res.telemetry.provenance = 'warmPlan';
+          } else storeBlueprint210(saved.r,null);
+        }
+        res.telemetry.emitSeq = ++emitSeq;
+        res.telemetry.treatment = effective.enabled && ['noop','applied'].includes(res.telemetry.status)
+          ? !pilotOnly ? 'manual' : res.telemetry.appliedModules.some(k => pilot.overlay[k]) ? 'overlay' : 'base'
+          : 'off';
+        if (pilotOnly && !effective.enabled && res.telemetry.reason === 'master_off') {
+          res.telemetry.label = modelCtx?.hasActiveExplicitCache
+            ? '자동 보정 대기 (Explicit 캐시 활성)'
+            : !modelCtx?.isGemini
+              ? `자동 보정 대기 (비-Gemini 또는 미확인 모델: ${safeSlice(String(modelCtx?.model || 'unknown'), 40)})`
+              : res.telemetry.label;
+        }
         if (pilotEnabled(reqChatKey)) {
-          const turn = chatObj?.message?.at(-1)?.chatId;
           const tel = res.telemetry;
           if (tel.reason === 'v2_conservation' || tel.reason === 'generic_validation_failed') {
             pilots.set(reqChatKey,rollbackAutopilotOverlay(pilot,Date.now(),'conservation'));
-            autoPending.delete(reqChatKey);
-          } else if (turn && v2Rooms.get(reqChatKey)?.history.turn === turn && ['noop','applied'].includes(tel.status)) {
-            setLru(autoPending,reqChatKey,{ ts:tel.ts,turn:fullHashWithLen(turn),
-              applied:tel.appliedModules.some(k => pilot.overlay[k]), simulations:tel.simulations || [] },8);
+            clearAutoPending210(reqChatKey);
+            await invalidateBlueprint210(reqChatKey);
+            if (isUnloaded || requestEpoch!==assistToggleEpoch) return messages;
           }
         }
         const finalMessages = res.modified ? res.messages : messages;
+        if (res.telemetry.reason !== 'aux_plugin_prompt') {
+          if (idleKeepAlive.armed && idleKeepAlive.roomKey === reqChatKey) {
+            clearIdleKeepAliveTimer();
+            if (modelCtx?.isGemini && !modelCtx?.hasActiveExplicitCache) {
+              captureIdleKeepAliveSnapshot(reqChatKey, finalMessages, cbsHints);
+            } else {
+              stopIdleKeepAlive('Gemini 암시적 캐시 환경이 아니어서 유휴 캐시 보호를 중지했습니다.', { clearSnapshot: true });
+            }
+          } else if (!modelCtx?.isKnownNonGemini && !modelCtx?.hasActiveExplicitCache) {
+            captureIdleKeepAliveSnapshot(reqChatKey, finalMessages, cbsHints);
+          }
+        }
+        let roomEmitSeq = null;
         // 보조 플러그인 프롬프트(aux_plugin_prompt)는 메인 텔레메트리·링 버퍼·화이트리스트 힌트를 오염시키지 않도록 완전 격리!
         if (res.telemetry.reason !== 'aux_plugin_prompt') {
+          roomEmitSeq = (roomEmitSeqByChat.get(reqChatKey) || 0) + 1;
+          setLru(roomEmitSeqByChat, reqChatKey, roomEmitSeq, MAX_ASSIST_CHATS);
           const promptCaps = deriveHostCaps({
             messages,
             hostContextCut:
@@ -25659,15 +27847,26 @@
           }
           const hintStr = cbsHints && typeof cbsHints.modelHint === 'string' ? cbsHints.modelHint.trim() : '';
           if (hintStr || emitSig) {
+            const hintNow = Date.now();
+            const prevHintRec = lastBeforeRequestHintByChat.get(reqChatKey);
+            const priorUnconsumedSigs =
+              prevHintRec && !prevHintRec.consumedSlotId && Number.isFinite(prevHintRec.ts) &&
+              hintNow - prevHintRec.ts >= 0 && hintNow - prevHintRec.ts < 90000
+                ? [prevHintRec.emitSig, ...(Array.isArray(prevHintRec.priorUnconsumedSigs) ? prevHintRec.priorUnconsumedSigs : [])]
+                    .filter(Boolean)
+                    .slice(0, 3)
+                : [];
             setLru(
               lastBeforeRequestHintByChat,
               reqChatKey,
               {
                 modelHint: hintStr,
                 formatHint: cbsHints?.formatHint || '',
-                ts: Date.now(),
+                ts: hintNow,
                 consumedSlotId: '',
                 emitSig,
+                emitSeq: res.telemetry.emitSeq,
+                priorUnconsumedSigs,
               },
               MAX_ASSIST_CHATS
             );
@@ -25682,14 +27881,32 @@
             storedUser: chatObj?.message?.at(-1),
             originalMessages: messages, modelCtx,
             telemetryTs: res.telemetry.ts,
+            emitSeq:res.telemetry.emitSeq, roomEmitSeq, treatment:res.telemetry.treatment,
             appliedModules: res.telemetry.appliedModules,
             promptCaps: getScopedAssistTelemetry(reqChatKey)?.promptCaps,
             customRules: assistConfig.customLtmRules,
           });
           const priorEmit = lastAssistEmitSnapByChat.get(reqChatKey);
-          emitSnap.ambiguous = Boolean(priorEmit && !store.pairedEmits?.has(priorEmit) &&
-            priorEmit.originalUserHash === emitSnap.originalUserHash && emitSnap.ts - priorEmit.ts < 90000);
+          if (assistConfig.v2.policy210 && finalMessages.every(m=>typeof m.content==='string')) {
+            const estimate = emittedPrefix210(finalMessages,priorEmit?.parts210);
+            emitSnap.parts210 = estimate.parts;
+            emitSnap.expectedPrefix = estimate.pct;
+          }
+          const priorQueuedEmits = (autoPending.get(reqChatKey) || []).map((p) => p?.emit).filter(Boolean);
+          const dupPeers = [priorEmit, ...priorQueuedEmits].filter((e) =>
+            e && !store.pairedEmits?.has(e) && e.originalUserHash === emitSnap.originalUserHash &&
+            emitSnap.ts - e.ts < 90000
+          );
+          emitSnap.ambiguous = dupPeers.length > 0;
+          for (const peer of dupPeers) peer.ambiguous = true;
           setLru(lastAssistEmitSnapByChat, reqChatKey, emitSnap, 4);
+          if (warmContext && proof210.moves?.length) {
+            emitSnap.blueprint = projectRoomBlueprint210(warmContext,proof210.moves,emitSnap.ts);
+            if (warmPlan && emitSnap.blueprint) emitSnap.blueprint.savedAt = saved.savedAt;
+          }
+          const turn = chatObj?.message?.at(-1)?.chatId;
+          if (pilotEnabled(reqChatKey) && effective.v2.autopilot && turn &&
+              v2Rooms.get(reqChatKey)?.history.turn === turn) enqueueAuto210(reqChatKey,emitSnap,turn,pilot,res.telemetry);
           const stateChanged = !prevHadState || hasAssistStateChanged(prevChatState, res.nextChatState);
           setLru(states, reqChatKey, res.nextChatState, pilotOnly ? 8 : MAX_ASSIST_CHATS);
           stateCommitted = !pilotOnly;
@@ -25702,6 +27919,11 @@
             }
           }
         } else if (res.telemetry.reason !== 'aux_plugin_prompt') {
+          const prevSnap = lastAssistEmitSnapByChat.get(reqChatKey);
+          if (prevSnap && !store.pairedEmits?.has(prevSnap)) prevSnap.supersededBySkip = true;
+          for (const p of autoPending.get(reqChatKey) || []) {
+            if (p?.emit && !store.pairedEmits?.has(p.emit)) p.emit.supersededBySkip = true;
+          }
           lastAssistEmitSnapByChat.delete(reqChatKey);
         }
         return finalMessages;
@@ -25865,13 +28087,17 @@
       invalidateOriginalLearning();
       assistConfig.enabled = false;
       assistConfig.v2.autopilot = false;
+      const revokedRoom = pilotRoom || lastKnownChatKey;
+      const revokedConsent = assistConfig.v2.policy210?.room;
       pilotRoom = '';
-      autoPending.clear();
+      if (assistConfig.v2.policy210) assistConfig.v2.policy210.room = '';
+      clearAutoPending210();
       pilotOnlyStates.clear();
       const vetoNow = Date.now();
       for (const [k, st] of [...pilots.entries()]) {
         setLru(pilots, k, advanceAutopilot(st, { room: k, nowMs: vetoNow, manualOverride: true }), 8);
       }
+      await invalidateBlueprint210(revokedRoom,revokedConsent);
       if (!needsReplacer()) await unregisterAssistReplacer();
       await saveAssistStorage();
       renderDashboard();
@@ -26722,7 +28948,7 @@
     // -----------------------------------------------------------------------
 
     let scanInFlight = false;
-    let scanQueued = false;
+    let scanQueued = null;
 
     async function readHostLogs() {
       const caps = deriveHostCaps({ hasFetchLogs: typeof Risu.getFetchLogs === 'function',
@@ -26749,7 +28975,7 @@
     async function scanFetchLogsNow(opts) {
       if (isUnloaded) return { ok: false, reason: 'unloaded' };
       if (scanInFlight) {
-        scanQueued = true;
+        scanQueued = mergeScan210(scanQueued,opts);
         return { ok: true, queued: true };
       }
       scanInFlight = true;
@@ -26831,9 +29057,12 @@
           observedModelHint: fallbackObservedModelHint,
           observedModelHintRec,
           observedModelHintRecMap: lastBeforeRequestHintByChat,
+          chatObj: scanChatObj, receipts210:[...monitorReceipts210.values()].flat(),
           chatDialogueSig,
           sharedWindow: true,
           assistEmit: lastAssistEmitSnapByChat.get(chatKey),
+          assistEmits: autoPending.get(chatKey)?.map(p => p.emit),
+          assistTreatment: activeAssist210(chatKey) ? 'unknown' : 'off',
           assistConfig,
           authorized: true,
           monotonicMs,
@@ -26845,7 +29074,13 @@
           nowMs: nowScanMs,
         });
 
-        if (pilotEnabled(chatKey)) scoreOriginalTurn(chatKey,nowScanMs);
+        if (autoPending.has(chatKey)) {
+          scoreOriginalTurn(chatKey,nowScanMs);
+          scheduleAutoDeadline210();
+        }
+        if (res.addedMain > 0 && idleKeepAlive.armed && idleKeepAlive.roomKey === chatKey && !isIdleKeepAliveBusy()) {
+          scheduleNextIdleKeepAliveTick(chatKey);
+        }
         let slotHintsChanged = Boolean(res.slotModelHintsDirty);
         if ((res.addedMain > 0 || res.updated > 0) && Array.isArray(store.mainHistory)) {
           for (let i = 0; i < Math.min(store.mainHistory.length, 4); i++) {
@@ -26861,7 +29096,7 @@
 
         // 폐루프 플러그인 실행 순서(우선순위) 검증:
         // beforeRequest 직후 실제 HTTP 요청(fetchLogs)에 다른 LTM이 후행 주입되었으면 자동으로 맨 뒤 재배치!
-        if (res.added > 0 && assistConfig.enabled) {
+        if (res.added > 0 && activeAssist210(chatKey)) {
           const latestMain = store.mainHistory.find((e) => e && e._seq > previousSeq && e.isLikelyMain &&
             e.chatKey === chatKey && hasRoomEvidence(e) && e.laneKind !== 'plugin' && !e.isError);
           if (
@@ -26885,10 +29120,16 @@
                 ? lastAssistEmitSnapByChat.get(latestMain.chatKey) || null
                 : lastAssistEmitSnapByChat.get('default') || null;
             if (emitSnap && latestMain.id && latestMain.id !== lastDriftCheckedEntryId &&
-                latestMain.wireFidelity?.status !== 'incomparable' && latestMain.wireFidelity?.emitTs === emitSnap.ts) {
+                latestMain.wireFidelity?.status !== 'incomparable' && latestMain.wireFidelity?.emitSeq === emitSnap.emitSeq) {
               lastDriftCheckedEntryId = latestMain.id;
               const drift = detectPostAssistOrderDrift(emitSnap, latestMain, assistConfig.customLtmRules);
-              if (drift.drifted) {
+              const smart = assistConfig.v2.policy210;
+              const failures = yieldFailures210.get(chatKey) || 0;
+              const clean = latestMain.wireFidelity.status==='consistent' && !latestMain.isReroll;
+              if (smart && clean && failures===1) yieldFailures210.delete(chatKey);
+              const trigger = smart ? !clean && !latestMain.isReroll && latestMain.chatKey===chatKey &&
+                evaluateTrailingInterference210(store.mainHistory,chatKey).trigger && failures<2 : drift.drifted;
+              if (trigger) {
                 // 비-LTM 미확인 system 성장(+320자)은 실제 성공한 프로모션 1회만 허용 (비-LTM bodyIntercepter 과프로모션 방지)
                 if (drift.reason === 'system_grew_after_anchan' && assistPriorityState.unconfirmedGrowthPromotions >= 1) {
                   assistPriorityState.lastDetail = `${drift.detail} (1회 재배치 후에도 유지됨 — LTM이 아닌 후처리 플러그인일 수 있어 추가 재배치 생략)`;
@@ -26896,7 +29137,7 @@
                   assistPriorityState.driftCount += 1;
                   assistPriorityState.lastDetectedLabel = drift.detectedLabel || '';
                   assistPriorityState.lastDetail = drift.detail;
-                  if (assistConfig.inFlightTailYield && !assistPriorityState.hostSnapshotIteration && !pendingInFlightYield) {
+                  if (!smart && assistConfig.inFlightTailYield && !assistPriorityState.hostSnapshotIteration && !pendingInFlightYield) {
                     inFlightYieldArmed = true;
                   }
                   const promo = await promoteAssistReplacerToTail('fetchlog_drift');
@@ -26908,6 +29149,11 @@
                     promo.reason === 'request_in_flight' ||
                     promo.reason === 'aborted' ||
                     promo.reason === 'busy';
+                  if (smart && !transientFail) {
+                    const repeated = failures+1;
+                    setLru(yieldFailures210,chatKey,repeated,8);
+                    inFlightYieldArmed = !!smart.smartYield && repeated<2 && !assistPriorityState.hostSnapshotIteration && !pendingInFlightYield;
+                  }
                   if (!promo.ok && !transientFail && assistPriorityState.driftCount >= 2) {
                     assistPriorityState.status = 'persistent_conflict';
                     assistPriorityState.lastDetail = `${drift.detail} (다른 플러그인이 bodyIntercepter 또는 매 턴 재등록을 사용 중일 수 있음)`;
@@ -26958,18 +29204,15 @@
         }
         if (isUnloaded) return { ok: false, reason: 'unloaded' };
 
-        const hasRecentOpaque = logs.slice(0, 2).some((l) => l && isOpaqueStreamMarker(l.response));
+        const hasRecentOpaque = store.diagnostics.coverage210?.unresolvedChatSlots > 0;
         if (!isUnloaded && opts && opts.retryIfOpaque && hasRecentOpaque) {
           scheduleTimer(() => scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 1 }), 450);
           scheduleTimer(() => scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 1 }), 1100);
         }
 
-        // Wave 3(+11s)에서도 미완료 스트리밍(status == null + opaque)이 남아있을 때만 조건부 Wave 4(+22s) 1회 예약
+        // Wave 3 이후에도 미완료 채팅 슬롯이 남아 있으면 1회만 추가 수집한다.
         if (!isUnloaded && wave === 3) {
-          const hasUnsettledOpaque = logs
-            .slice(0, 6)
-            .some((l) => l && l.status == null && isOpaqueStreamMarker(l.response));
-          if (hasUnsettledOpaque) {
+          if (hasRecentOpaque) {
             const w4 = scheduleTimer(() => scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 4 }), 11000);
             if (w4 != null) postTurnSweepTimers.push(w4);
           }
@@ -26986,9 +29229,10 @@
       } finally {
         scanInFlight = false;
         if (scanQueued) {
-          scanQueued = false;
+          const queued = scanQueued;
+          scanQueued = null;
           if (!isUnloaded) {
-            scheduleTimer(() => scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 0 }), 120);
+            scheduleTimer(() => scanFetchLogsNow(queued), 120);
           }
         }
       }
@@ -27048,6 +29292,14 @@
         '대화 앞단의 대형 정적 블록을 systemInstruction으로 승격해 2,049토큰 초과 시에도 앞단 캐시를 방어합니다. Gemini 전용 선택 기능이며 변동이 감지되면 자동 원복됩니다.',
       selfDiagMode:
         '내 AI로 바로 분석 버튼을 눌렀을 때 호출할 RisuAI 모델 슬롯을 고릅니다. 자동 호출은 없으며 클릭 시 마스킹된 진단 요약만 1회 전송합니다.',
+      profile210:
+        '현재 방 자동 보정의 적용 강도를 고릅니다. 안전은 저위험 보정부터 보수적으로, 균형은 표준 순서로, 최대적중은 허용된 보정을 넓게 검증하며 실측 회귀 시 즉시 되돌립니다.',
+      warm210:
+        '이 방에서 검증이 끝난 보정 구성을 이 기기의 로컬 저장소에 기억해 다음 방문 시 빠르게 이어갑니다. 프롬프트 원문이나 방 이름은 저장하지 않는 기본 꺼짐 선택 기능입니다.',
+      streamUsage210:
+        'OpenAI 호환 스트리밍 요청에 사용량 집계 옵션을 보강해 누락된 캐시 카운터를 확인합니다. 오류가 나면 해당 경로에서 즉시 중단하는 기본 꺼짐 선택 기능입니다.',
+      smartYield210:
+        '다른 후행 플러그인이 요청을 덮어쓰는 충돌이 반복될 때 2단계 양보로 재정렬을 시도합니다. 2회 연속 실패하면 핑퐁 방지를 위해 자동으로 멈추는 기본 꺼짐 선택 기능입니다.',
     });
 
     function renderHelpControl(key, labelText) {
@@ -27098,7 +29350,7 @@
     function findPairedRoomTelemetry(row, chatKey) {
       if (!row || !chatKey || !Number.isFinite(row.wireFidelity?.telemetryTs)) return null;
       const hist = getScopedAssistTelemetryHistory(chatKey);
-      const matches = hist.filter((e) => e && e.chatKey === chatKey && e.ts === row.wireFidelity.telemetryTs);
+      const matches = hist.filter((e) => e && e.chatKey === chatKey && matchesTelemetry210(e,row.wireFidelity));
       return matches.length === 1 ? matches[0] : null;
     }
 
@@ -27716,17 +29968,20 @@
           }
 
           const watchModelCtx = resolveAssistModelContext(store, lastKnownChatKey, getScopedChatObj(), lastKnownRuntimeHints);
-          const watchElig = evaluateAssistEligibility(assistConfig, lastKnownChatKey, watchModelCtx);
+          const watchConfig = resolveEffectiveAssistConfig(assistConfig,roomPilot(lastKnownChatKey),{
+            room:lastKnownChatKey, policy210:assistConfig.v2.policy210, veto:!watchModelCtx.assistEligible,
+          });
+          const watchElig = evaluateAssistEligibility(watchConfig, lastKnownChatKey, watchModelCtx);
           const watchTel = getScopedAssistTelemetry(lastKnownChatKey);
           let assistValText = '보정 OFF';
           let assistValColor = 'var(--ag-text-muted)';
           let assistSubText = '[캐시 보정] 탭에서 Gemini 보정 가능';
-          if (assistConfig.enabled && watchElig.active) {
+          if (watchConfig.enabled && watchElig.active) {
             assistValText = '보정 활성';
             assistValColor = 'var(--ag-text-good)';
             assistSubText =
               watchTel?.status === 'applied' ? '최근 턴 보정 적용됨 · 프리픽스 보호' : '현재 방 보정 적용 대기';
-          } else if (assistConfig.enabled) {
+          } else if (watchConfig.enabled) {
             assistValText = '대기';
             assistValColor = 'var(--ag-text-warn)';
             assistSubText = watchElig.label || '현재 방 적용 대상 외';
@@ -28063,7 +30318,7 @@
                         </div>
                         <div style="display:flex;gap:6px;flex-wrap:wrap;">
                           ${
-                            item.templateKey
+                            item.templateKey && item.templateKey !== 'anchan_keepalive' && item.auxReason !== 'anchan_keepalive'
                               ? `<button type="button" class="ag-btn ag-btn-sm ag-btn-accent ag-lane-override-btn" data-template-key="${escapeHtml(item.templateKey)}" data-target-role="${targetRole}" data-model="${escapeHtml(item.model)}" data-header="${escapeHtml(safeOverrideHeader)}">${overrideBtnLabel}</button>`
                               : ''
                           }
@@ -28146,7 +30401,7 @@
                       })()}
                       ${renderSegmentMapHtml(d.segmentMap)}
                       ${(() => {
-                        if (!d.firstDiff) return '';
+                        if (!d.firstDiff || item.roomConfidence==='conflicting') return '';
                         const hl = highlightDiffPair(d.firstDiff.prevSnippet, d.firstDiff.currSnippet);
                         return `
                             <div style="font-size:11.5px;color:var(--ag-text-muted);">
@@ -28191,7 +30446,8 @@
           }
 
           const flagshipHtml = !isPluginSubLaneView ? renderFlagshipHtml(ctx.flagshipView, 'logs') : '';
-          return `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${flagshipHtml}${sparkHtml}${filterBar}${listHtml}`;
+          const idleProtectHtml = !isPluginSubLaneView ? renderIdleProtectionCard210() : '';
+          return `${laneSwitcherHtml}${bannersHtml}${cardsHtml}${flagshipHtml}${idleProtectHtml}${sparkHtml}${filterBar}${listHtml}`;
         }
     }
 
@@ -29138,6 +31394,86 @@
         expandedEntryId = null;
         renderDashboard();
       });
+      document.getElementById('ag-idle-protect-interval')?.addEventListener('change', async (e) => {
+        if (isIdleKeepAliveBusy()) {
+          renderDashboard();
+          return;
+        }
+        config.keepAliveIntervalMs = normalizeKeepAliveIntervalMs(e.target.value);
+        await saveDeviceState();
+        if (idleKeepAlive.armed && idleKeepAlive.roomKey === lastKnownChatKey && !isIdleKeepAliveBusy()) {
+          scheduleNextIdleKeepAliveTick(lastKnownChatKey);
+        }
+        renderDashboard();
+      });
+      document.getElementById('ag-idle-protect-max')?.addEventListener('change', async (e) => {
+        if (isIdleKeepAliveBusy()) {
+          renderDashboard();
+          return;
+        }
+        config.keepAliveMaxCount = normalizeKeepAliveMaxCount(e.target.value);
+        await saveDeviceState();
+        if (idleKeepAlive.armed && idleKeepAlive.roomKey === lastKnownChatKey && !isIdleKeepAliveBusy()) {
+          scheduleNextIdleKeepAliveTick(lastKnownChatKey);
+        }
+        renderDashboard();
+      });
+      document.getElementById('ag-idle-protect-toggle')?.addEventListener('click', async () => {
+        if (isIdleKeepAliveBusy()) {
+          renderDashboard();
+          return;
+        }
+        const key = lastKnownChatKey;
+        if (idleKeepAlive.armed && idleKeepAlive.roomKey === key) {
+          stopIdleKeepAlive('');
+          showTempToast('유휴 캐시 보호를 중지했습니다.');
+          renderDashboard();
+          return;
+        }
+        if (!isTrustedRamChatKey(key)) {
+          showTempToast('현재 채팅방을 먼저 확인해 주세요.');
+          return;
+        }
+        const armEpoch = ++idleKeepAlive.epoch;
+        idleKeepAlive.armed = true;
+        idleKeepAlive.roomKey = key;
+        resetIdleKeepAliveMetrics();
+        idleKeepAlive.stopReason = '';
+        idleKeepAlive.status = 'waiting';
+        if (!assistReplacerFn) {
+          const reg = await registerAssistReplacer({ interactive: true });
+          if (isUnloaded || idleKeepAlive.epoch !== armEpoch || lastKnownChatKey !== key) return;
+          if (!reg.ok) {
+            stopIdleKeepAlive('beforeRequest 권한이 없어 유휴 캐시 보호를 시작할 수 없습니다.');
+            showTempToast('권한이 거부되어 유휴 캐시 보호를 시작하지 못했습니다.');
+            renderDashboard();
+            return;
+          }
+        }
+        if (isIdleKeepAliveBusy()) return;
+        scheduleNextIdleKeepAliveTick(key);
+        showTempToast(
+          idleKeepAlive.status === 'armed'
+            ? '이 방에서 유휴 캐시 보호를 시작했습니다.'
+            : idleKeepAlive.status === 'waiting'
+              ? '다음 1턴 대화 후 유휴 캐시 보호가 시작됩니다.'
+              : idleKeepAlive.stopReason || '유휴 캐시 보호를 대기 상태로 두었습니다.'
+        );
+        renderDashboard();
+      });
+      document.getElementById('ag-idle-protect-once')?.addEventListener('click', async () => {
+        if (isIdleKeepAliveBusy()) {
+          renderDashboard();
+          return;
+        }
+        const res = await runIdleKeepAliveOnce({ manual: true });
+        if (res?.ok && res.result) {
+          showTempToast(`1회 유지 확인 완료: 적중 ${res.result.hitPct.toFixed(1)}% (출력 ${res.result.outputTokens}+추론 ${res.result.thoughtTokens} tok)`);
+        } else {
+          showTempToast(res?.reason || '유휴 캐시 유지 확인을 실행하지 못했습니다.');
+        }
+        renderDashboard();
+      });
       const { activeMainModels } = ctx;
       const tabButtons = Array.from(document.querySelectorAll('.ag-tab'));
       const activateTab = async (nextTab) => {
@@ -29303,7 +31639,7 @@
           const role = btn.getAttribute('data-target-role');
           const modelHint = btn.getAttribute('data-model') || '';
           const headerPreview = btn.getAttribute('data-header') || '';
-          if (!tk || (role !== 'main' && role !== 'plugin')) return;
+          if (!tk || tk === 'anchan_keepalive' || (role !== 'main' && role !== 'plugin')) return;
           config.laneOverrides = pruneLaneOverrides({
             ...(config.laneOverrides || {}),
             [tk]: { role, modelHint, headerPreview, ts: Date.now() },
@@ -29502,6 +31838,112 @@
       });
     }
 
+    // UI boundary. Snapshots, messages, room IDs and receipt material stay private to this closure.
+    let undo210 = null;
+    function dashboardProjection210() {
+      const key = lastKnownChatKey, now = Date.now(), policy = assistConfig.v2.policy210;
+      const rows = verifiedRoomRows(store.mainHistory,key).filter(r=>!r.isReroll);
+      const head = rows[0], tel = getScopedAssistTelemetry(key);
+      const chat = getScopedChatObj(), ctx = resolveAssistModelContext(store,key,chat,lastKnownRuntimeHints);
+      const modelRows = head ? rows.filter(r=>r.model===head.model && r.format===head.format) : [];
+      const growth = modelRows.slice(0,6).map((r,i)=>r.usage?.promptTokens-modelRows[i+1]?.usage?.promptTokens)
+        .filter(n=>n>0).sort((a,b)=>a-b);
+      const room = roomDigest210(key);
+      const configRevision = digest210('revision',[assistToggleEpoch,assistConfig]);
+      const evidenceDigest = digest210('evidence',[room,modelRows.slice(0,6).map(r=>[r._seq,r._usageRevision,r.treatment,
+        r.boundaryEvent,r.diff?.prefixMatchPct,r.wireFidelity?.status,r.usageSuspicious]),tel?.emitSeq,ctx?.model,ctx?.format]);
+      const session = store.session210;
+      let card = null;
+      if (session && session.key===key && now-session.at<=90000 && session.card) {
+        try { card = JSON.parse(JSON.stringify(session.card)); } catch { /* Ignore malformed session data. */ }
+      }
+      const state = roomPilot(key);
+      const score = megaReports.get(key)?.compatibility210;
+      const prescription = currentFlagshipView()?.tuner?.changes?.[0] || null;
+      return { configRevision,evidenceDigest,profile:policy?.profile || 'balanced',warm:!!policy?.warm,
+        streamUsage:!!policy?.streamUsage,smartYield:!!policy?.smartYield,
+        warmStatus:policy?.warm && warmStatus210.get(key) || 'cold',ramOnly:blueprintLocked210,
+        coverage:{...store.diagnostics.coverage210}, visibility:classifyUsageVisibility210(head,now,head?.windowSaturated),
+        session:card,
+        phase:state.phase,accepted:[...(state.accepted || [])],trial:state.trial || null,channel:state.channel || null,
+        measured:state.measured?.length || 0,structural:state.structural?.length || 0,
+        treatment:head?.treatment || 'unknown',health:buildRoomHealth210(rows,key),
+        interference:evaluateTrailingInterference210(rows,key),yieldStopped:(yieldFailures210.get(key)||0)>=2,
+        streamPending:!!streamBreaker210.pending,streamStates:[...streamBreaker210.routes.values()],
+        compatibility:score ? JSON.parse(JSON.stringify(score)) : null, prescription,
+        canUndo:!!undo210 && room===undo210.room && configRevision===undo210.configRevision && evidenceDigest===undo210.evidenceDigest,
+        forecast:forecastQuantizedWindow210({ model:head?.model,format:head?.format,route:head?.route,
+          L:assistConfig.windowMaxTokens || ctx?.detectedMaxContext, g:growth[Math.floor(growth.length/2)],
+          messages:chat?.message?.length, protectedTokens:chat?.message?.slice(-4).reduce((n,m)=>n+estimateTokens(m.data || ''),0),
+          externalLtm:head?.bardWiki || tel?.bardWiki || tel?.externalLtm || tel?.windowSkippedLtmCut || tel?.autoDetectedLtmCount>0 ||
+            !!tel?.ltmSplitStatus || tel?.lastUserLtmRelocatedCount>0 || head?.wireFidelity?.reason==='ltm_like',
+          hostCut:tel?.hostContextCut || head?.diff?.shiftedFront, rewind:head?.boundaryEvent || tel?.rewind }) };
+    }
+    async function dashboardAction210(action, token, value) {
+      if (!token || typeof token!=='object' || isUnloaded || assistPatchBusy || v2Busy || assistStorageLoadFailed) return false;
+      const key = lastKnownChatKey;
+      const valid = () => {
+        const current = dashboardProjection210();
+        return !isUnloaded && key===lastKnownChatKey && token.configRevision===current.configRevision &&
+          token.evidenceDigest===current.evidenceDigest;
+      };
+      if (!isTrustedRamChatKey(key) || !valid()) return false;
+      assistPatchBusy = true;
+      try {
+        const room = await readRequestRoom();
+        if (room?.key!==key || !valid()) return false;
+        const view = dashboardProjection210();
+        const snapshot = JSON.parse(JSON.stringify(assistConfig));
+        let candidate = normalizeAssistConfig(snapshot);
+        if (action==='apply') {
+          if (!view.prescription) return false;
+          const result = applyAssistRecommendation(candidate,{changes:[view.prescription]});
+          if (!result.changed) return false;
+          candidate = result.config;
+        } else if (action==='undo') {
+          if (!view.canUndo) return false;
+          candidate = normalizeAssistConfig(undo210.snapshot);
+        } else {
+          const p = candidate.v2.policy210 ||= {v:1,room:'',profile:'balanced',warm:false,streamUsage:false,smartYield:false};
+          if (action==='profile' && ['safe','balanced','max'].includes(value)) p.profile = value;
+          else if (['warm','streamUsage','smartYield'].includes(action) && typeof value==='boolean') p[action] = value;
+          else return false;
+          if (action==='warm' && value && !assistConfig.v2.policy210?.warm) {
+            await loadBlueprint210();
+            const rd = roomDigest210(key);
+            if (blueprintLocked210) return false;
+            if (blueprintDB210.rooms.some(b=>b.r===rd) && !await storeBlueprint210(rd,null)) return false;
+          }
+          if (p.streamUsage && !assistReplacerFn) {
+            v2Registering = true;
+            if (!(await registerAssistReplacer({interactive:true})).ok) return false;
+          }
+        }
+        if (!await isRequestRoomCurrent(room,false) || !valid()) return false;
+        if (!await saveAssistStorage({candidateConfig:candidate,activeChatKey:key})) return false;
+        if (isUnloaded || key!==lastKnownChatKey) return false;
+        assistConfig = candidate;
+        assistToggleEpoch++;
+        if (action==='profile' || action==='apply' || action==='undo') {
+          invalidateOriginalLearning();
+        }
+        if (pilots.has(key)) pilots.set(key,{...pilots.get(key),
+          policy210:assistConfig.v2.policy210 && {...assistConfig.v2.policy210}});
+        const after = dashboardProjection210();
+        undo210 = action==='apply' ? {snapshot,room:roomDigest210(key),configRevision:after.configRevision,
+          evidenceDigest:after.evidenceDigest} : null;
+        try {
+          if (wantsBody210()) await registerShield();
+          else await unregisterShield();
+        } catch { /* The settings commit already succeeded. */ }
+        return true;
+      } finally {
+        v2Registering = false;
+        assistPatchBusy = false;
+        if (!needsReplacer() && assistReplacerFn) await unregisterAssistReplacer();
+      }
+    }
+
     function currentFlagshipView() {
       return buildFlagshipViewModel({
         history: store.mainHistory, chatKey: lastKnownChatKey, roomVerified: lastKnownChatKeyHasStableId,
@@ -29513,10 +31955,12 @@
     }
 
     function invalidateOriginalLearning() {
-      autoPending.clear();
+      clearAutoPending210();
       pilotOnlyStates.clear();
       for (const [key,state] of pilots) {
-        if (Object.keys(state.overlay).length) pilots.set(key,rollbackAutopilotOverlay(state,Date.now(),'manual'));
+        if (state.policy210) {
+          pilots.set(key,resetEvidence210(layers210({ ...state,phase:'OBSERVE' },[])));
+        } else if (Object.keys(state.overlay).length) pilots.set(key,rollbackAutopilotOverlay(state,Date.now(),'manual'));
         else if (state.phase === 'OBSERVE') pilots.set(key,{ ...state,observations:[] });
       }
       genericOriginalRooms.clear();
@@ -29533,9 +31977,13 @@
     async function saveReviewedConfig(candidate, chatKey) {
       const saved = await saveAssistStorage({ candidateConfig: candidate, activeChatKey: chatKey });
       if (!saved || isUnloaded) return false;
+      const overlayOnly = candidate.v2?.policy210 && JSON.stringify(originalModules210(assistConfig)) ===
+        JSON.stringify(originalModules210(candidate)) && (candidate.modules.genericTailStrip !== assistConfig.modules.genericTailStrip ||
+          candidate.modules.genericSmartSplit !== assistConfig.modules.genericSmartSplit);
       assistConfig = candidate;
       assistToggleEpoch++;
-      invalidateOriginalLearning();
+      if (overlayOnly) clearAutoPending210();
+      else invalidateOriginalLearning();
       return true;
     }
 
@@ -29605,6 +32053,8 @@
         return;
       }
       resetGenericRoomLearning(key);
+      clearAutoPending210(key);
+      const inv = await invalidateBlueprint210(key);
       const tel = getScopedAssistTelemetry(key);
       if (tel) {
         tel.genericPre = { reason: 'room_reset', changes: 0 };
@@ -29612,7 +32062,13 @@
         tel.simulations = [];
       }
       renderDashboard();
-      showTempToast('이 방의 데이터 보정 학습만 초기화했습니다. 로어북 앵커와 청크 기준은 그대로입니다.');
+      showTempToast(
+        !inv.ok
+          ? '현재 세션 학습만 초기화했으나 저장소 영구 무효화에 실패했습니다.'
+          : inv.durableVia === 'config_warm_off'
+            ? '이 방의 데이터 보정 학습을 초기화하고, 로컬 웜 저장소 쓰기 실패에 대비해 로컬 웜 스타트를 OFF로 저장했습니다.'
+            : '이 방의 데이터 보정 학습만 초기화했습니다. 로어북 앵커와 청크 기준은 그대로입니다.'
+      );
     }
 
     function bindDashboardAssistTabEvents(view) {
@@ -29672,6 +32128,10 @@
         observedAlwaysLoreRamCache.delete(ck);
         genericWireBySession.get(store)?.delete(ck);
         resetGenericRoomLearning(ck);
+        clearAutoPending210(ck);
+        pilotOnlyStates.delete(ck);
+        pilots.delete(ck);
+        await invalidateBlueprint210(ck);
         assistLastTelemetryByChat.delete(ck);
         assistTelemetryHistoryByChat.delete(ck);
         lastAssistEmitSnapByChat.delete(ck);
@@ -29805,7 +32265,7 @@
       });
 
       document.getElementById('ag-assist-promote-tail')?.addEventListener('click', async () => {
-        if (!assistConfig.enabled || !assistReplacerFn) {
+        if (!activeAssist210(lastKnownChatKey) || !assistReplacerFn) {
           showTempToast('먼저 캐시 보정 마스터 스위치를 켜 주세요.');
           return;
         }
@@ -29965,6 +32425,11 @@
               previous.roomOverrides[roomKey]?.mode === 'force_off') throw Error('room');
         }
         const candidate = normalizeAssistConfig({ ...previous, v2: { ...previous.v2, [key]: value } });
+        if (key === 'autopilot') {
+          candidate.v2.policy210 = { v:1, profile:'balanced', warm:false, streamUsage:false, smartYield:false,
+            ...previous.v2.policy210, room:value ? roomDigest210(roomKey) : '' };
+          candidate.v2.autopilotScope = 'room';
+        }
         if (value && ['autopilot', 'writeShield'].includes(key) && !assistReplacerFn) {
           v2Registering = true;
           const registration = await registerAssistReplacer({ interactive: true });
@@ -29981,13 +32446,16 @@
           }
           openHelpId = '';
         } else if (key === 'autopilot') {
+          awaitRoomConsent210 = false;
           pilotRoom = value ? roomKey : '';
           pilotOnlyStates.clear();
-          autoPending.clear();
+          clearAutoPending210();
           if (value) {
             const prior = pilots.get(roomKey);
-            const state = prior?.cooldownUntil ? { ...prior, phase: 'COOLDOWN', overlay: {} } :
-              { ...createAutopilotState(roomKey, true), turns: prior?.turns || 0, applications: prior?.applications || [] };
+            const state = { ...createAutopilotState(roomKey,true,candidate.v2.policy210),
+              turns:prior?.turns || 0, applications:prior?.applications || [] };
+            if (prior?.cooldownUntil) Object.assign(state,{ phase:'COOLDOWN',
+              cooldownTurn:prior.cooldownTurn, cooldownUntil:prior.cooldownUntil });
             setLru(pilots, roomKey, state, 8);
           }
           resetGenericRoomLearning(roomKey);
@@ -29995,7 +32463,8 @@
             ? '이 방에서 자동 보정을 켰습니다.'
             : '자동 보정을 껐습니다. 수동 설정은 유지됩니다.';
         } else if (V2_MODULES.includes(key) || key === 'storedStatusProtection') {
-          invalidateOriginalLearning();
+          if (candidate.v2.policy210 && V2_MODULES.includes(key)) clearAutoPending210();
+          else invalidateOriginalLearning();
           successToast = `${v2Labels[key]}: ${value ? 'ON' : 'OFF'}`;
         } else if (key === 'writeShield') {
           successToast = value
@@ -30007,7 +32476,7 @@
         if (key !== 'view') assistToggleEpoch++;
         v2Registering = false;
         if (key === 'writeShield') {
-          if (value) await registerShield();
+          if (wantsBody210()) await registerShield();
           else await unregisterShield();
         }
         if (!needsReplacer()) await unregisterAssistReplacer();
@@ -30034,8 +32503,43 @@
         }
       }
     }
+    let lastProj210Token = null;
+    const v210ProfileLabels = { safe: '안전', balanced: '균형', max: '최대적중' };
+    const v210LayerLabels = {
+      multiSection: '복수 상태 영역 분리',
+      loreOrderStabilization: '로어북 순서 안정화',
+      historyProtection: '과거 대화 상태 분리',
+      largeReferencePromotion: '대형 정적 자료 승격',
+      genericTailStrip: '일반 변동 꼬리 정리',
+      genericSmartSplit: '일반 스마트 분할',
+    };
+    const v210TunerKeyLabels = {
+      quantizedWindow: '청크 윈도우 (M4)',
+      ltmStrategy: '장기기억 전략',
+      tailRelocation: '꼬리 재배치 (M2)',
+      systemFreeze: '시스템 동결 (M3)',
+    };
+    const v210DeductLabels = {
+      rolling: '과거 대화 변경 스크립트',
+      editRequest: '요청 편집 스크립트',
+      npcFilter: 'NPC 필터 스크립트',
+      rolls: '주사위 매크로',
+      duplicateBuckets: '로어북 순서 중복',
+      largeStatic: '대형 정적 자료',
+      phiChars: '대형 후행 지시문',
+    };
+    function formatV210TunerVal(v) {
+      if (v === true) return 'ON';
+      if (v === false) return 'OFF';
+      if (v === 'auto') return '스마트 자동';
+      if (v === 'tail') return '전체 꼬리';
+      if (v === 'split') return '프리픽스+델타 분할';
+      return String(v);
+    }
     function renderV2Panels() {
       const key = lastKnownChatKey, v = assistConfig.v2;
+      const proj = dashboardProjection210();
+      lastProj210Token = { configRevision: proj.configRevision, evidenceDigest: proj.evidenceDigest };
       const row = verifiedRoomRows(store.mainHistory, key)[0];
       const state = roomPilot(key);
       const paired = findPairedRoomTelemetry(row, key);
@@ -30055,6 +32559,35 @@
         : '';
       const tailDisplay = model.tailNote || model.tail;
       const tailCls = model.tailLevel === 'risk' ? 'ag-v2-note ag-v2-note-risk' : model.tailLevel === 'reduced' ? 'ag-v2-note ag-v2-note-warn' : 'ag-v2-note';
+      const visCode = proj.visibility?.code || 'response_absent';
+      const visLabel = proj.visibility?.label || '요청 기록에 응답이 없습니다.';
+      const visBadgeCls = visCode === 'measured'
+        ? 'ag-badge-ok'
+        : (visCode === 'measured_zero' || visCode === 'invalid_counter')
+          ? 'ag-badge-warn'
+          : (visCode === 'pending' || visCode === 'response_absent')
+            ? 'ag-badge-dim'
+            : 'ag-badge-amber';
+      const warmLabel = proj.ramOnly ? 'RAM 전용' : (proj.warmStatus === 'warmPlan' ? '웜 스타트' : '콜드 관측');
+      const warmBadgeCls = proj.ramOnly ? 'ag-badge-amber' : (proj.warmStatus === 'warmPlan' ? 'ag-badge-ok' : 'ag-badge-dim');
+      const channelBadgeHtml = proj.channel === 'structural'
+        ? '<span class="ag-badge ag-badge-amber" id="ag-v210-channel-badge">프리픽스 구조 검증(추정)</span>'
+        : proj.channel === 'measured'
+          ? '<span class="ag-badge ag-badge-ok" id="ag-v210-channel-badge">실측 검증</span>'
+          : '';
+      const overlaySummary = `누적 보정 ${proj.accepted.length}종` +
+        (proj.trial ? ` · 후보 ${v210LayerLabels[proj.trial] || proj.trial}` : '');
+      const sessionCardHtml = proj.session
+        ? `<div class="ag-v210-session" id="ag-v210-session-card">
+            <div><strong>세션 연결 추정</strong> · ${escapeHtml(proj.session.label)}</div>
+            <div class="ag-v210-session-grid">
+              <div class="ag-v210-kv"><span>입력 토큰</span><strong>${proj.session.promptTokens != null ? proj.session.promptTokens.toLocaleString() + ' tok' : '집계 없음'}</strong></div>
+              <div class="ag-v210-kv"><span>실측 적중률</span><strong>${proj.session.hitPct != null ? proj.session.hitPct.toFixed(1) + '%' : '미확인'}</strong></div>
+              <div class="ag-v210-kv"><span>프리픽스 일치(추정)</span><strong>${proj.session.prefixMatchPct != null ? proj.session.prefixMatchPct.toFixed(1) + '%' : '미확인'}</strong></div>
+              <div class="ag-v210-kv"><span>추정 토큰</span><strong>${proj.session.estTokens != null ? proj.session.estTokens.toLocaleString() + ' tok' : '미확인'}</strong></div>
+            </div>
+          </div>`
+        : '';
       const simple = `<section class="ag-simple" aria-label="현재 방 캐시 요약">
         ${storageWarn}
         ${model.onboardingNote ? `<div class="ag-v2-onboard" id="ag-v2-onboard">${escapeHtml(model.onboardingNote)}</div>` : ''}
@@ -30071,6 +32604,28 @@
           ${model.writeNote ? `<div class="ag-v2-note" id="ag-v2-write-note">${escapeHtml(model.writeNote)}</div>` : ''}
           ${tailDisplay ? `<div class="${tailCls}" id="ag-v2-tail-note">${escapeHtml(tailDisplay)}</div>` : ''}
         </div>
+        <div class="ag-v210-profile-row">
+          <label for="ag-v210-profile">보정 강도 프로파일</label>
+          <div class="ag-v210-profile-ctrl">
+            <select id="ag-v210-profile" class="ag-select ag-v210-select">
+              <option value="safe" ${proj.profile === 'safe' ? 'selected' : ''}>안전</option>
+              <option value="balanced" ${proj.profile === 'balanced' ? 'selected' : ''}>균형</option>
+              <option value="max" ${proj.profile === 'max' ? 'selected' : ''}>최대적중</option>
+            </select>
+            ${renderHelpControl('profile210', '보정 강도 프로파일')}
+          </div>
+          ${renderHelpPanel('profile210')}
+        </div>
+        <div class="ag-v210-summary" id="ag-v210-summary">
+          <div class="ag-v210-chip-row">
+            <span class="ag-badge ${visBadgeCls}" id="ag-v210-vis-badge">${escapeHtml(visCode === 'host_opaque' ? '호스트 스트리밍 미제공' : visCode === 'read_counter_absent' || visCode === 'sse_usage_absent' ? '카운터 미제공' : visCode === 'measured' ? '실측 확인' : visCode === 'measured_zero' ? '실측 0%' : visCode === 'partial_window' ? '수집 창 불완전' : visCode === 'invalid_counter' ? '카운터 이상' : visCode === 'pending' ? '집계 대기' : '응답 없음')}</span>
+            ${channelBadgeHtml}
+            <span class="ag-badge ag-badge-info" id="ag-v210-overlay-badge">${escapeHtml(overlaySummary)}</span>
+            <span class="ag-badge ${warmBadgeCls}" id="ag-v210-warm-badge">${escapeHtml(warmLabel)}</span>
+          </div>
+          <div class="ag-v210-vis-line" id="ag-v210-vis-line">${escapeHtml(visLabel)}</div>
+        </div>
+        ${sessionCardHtml}
         <div class="ag-v2-actions">
           <button type="button" class="ag-btn ag-btn-primary" id="ag-v2-auto">자동 보정 ${on ? '끄기' : '켜기'}</button>
           ${renderHelpControl('autopilot', '자동 보정')}
@@ -30098,6 +32653,112 @@
           ${renderHelpControl(k, label)}
         </div>${renderHelpPanel(k)}`;
       };
+      const streamStates = Array.isArray(proj.streamStates) ? proj.streamStates : [];
+      const openRoutes = streamStates.filter(s => s === 'OPEN').length;
+      const suspRoutes = streamStates.filter(s => s === 'SUSPENDED').length;
+      const closedRoutes = streamStates.filter(s => s === 'CLOSED').length;
+      const streamBreakerText = proj.streamPending
+        ? '스트리밍 카운터 보강: 요청 결과 확인 대기 중'
+        : openRoutes > 0
+          ? `스트리밍 카운터 보강 브레이커: 열림 ${openRoutes}개 경로 (HTTP 400/422 감지로 자동 중단)`
+          : suspRoutes > 0
+            ? `스트리밍 카운터 보강 브레이커: 일시 보류 ${suspRoutes}개 경로`
+            : closedRoutes > 0
+              ? `스트리밍 카운터 보강 브레이커: 정상 (확인 경로 ${closedRoutes}개)`
+              : '스트리밍 카운터 보강 브레이커: 대기 중 (직접 OpenAI 스트리밍 경로 확인 시 작동)';
+      const cov = proj.coverage || {};
+      const covRaw = Number.isFinite(cov.rawSlots) ? cov.rawSlots : 0;
+      const covChat = Number.isFinite(cov.chatSlots) ? cov.chatSlots : 0;
+      const covNonChat = Number.isFinite(cov.nonChatSlots) ? cov.nonChatSlots : 0;
+      const covFlagParts = [];
+      if (cov.saturated) covFlagParts.push('창 포화');
+      if (cov.possibleMissingLogs) covFlagParts.push('누락 가능');
+      const covBadgeCls = (cov.saturated || cov.possibleMissingLogs) ? 'ag-badge-amber' : 'ag-badge-info';
+      const covBadgeHtml = `<div class="ag-v210-chip-row" id="ag-v210-coverage">
+        <span class="ag-badge ${covBadgeCls}">수집 창 ${covRaw}/20슬롯 · 대화 ${covChat} · 비대화 ${covNonChat}${covFlagParts.length ? ' · ' + covFlagParts.join(' · ') : ''}</span>
+      </div>`;
+      const interf = proj.interference || { samples: 0, hits: 0, trigger: false };
+      const interfWarn = Boolean(interf.trigger || proj.yieldStopped);
+      const d1Html = `<div class="ag-v210-card${interfWarn ? ' ag-v210-card-warn' : ''}" id="ag-v210-interference">
+        <div class="ag-v210-card-head">
+          <span class="ag-v210-card-title">D1 · 후행 플러그인 간섭 감시</span>
+          <span class="ag-badge ${interfWarn ? 'ag-badge-warn' : 'ag-badge-ok'}">${interf.trigger ? `충돌 감지 ${interf.hits}/${interf.samples}회` : `정상 (표본 ${interf.samples}회)`}</span>
+        </div>
+        ${interf.trigger
+          ? '<div>전송 직전 다른 플러그인이 프롬프트를 변경하는 패턴이 반복되었습니다. 지연 승격 또는 스마트 2-Pass 양보를 검토해 주세요.</div>'
+          : '<div class="ag-v210-muted">최근 송출 표본에서 후행 플러그인 역습 징후가 감지되지 않았습니다.</div>'}
+        ${proj.yieldStopped
+          ? '<div class="ag-v210-chip-row"><span class="ag-badge ag-badge-warn" id="ag-v210-yield-stopped">핑퐁 방지 중단</span><span>스마트 양보 2회 연속 실패로 자동 양보를 중단했습니다.</span></div>'
+          : ''}
+      </div>`;
+      const presc = proj.prescription;
+      const prescLine = presc
+        ? `최우선 처방: ${v210TunerKeyLabels[presc.key] || presc.key} (${formatV210TunerVal(presc.before)} → ${formatV210TunerVal(presc.after)})`
+        : '현재 누적 근거 기준 추천 처방이 없습니다.';
+      const hBefore = proj.health?.before || { measured: 0, hitPct: null, prefixPct: null, reportedUsd: null };
+      const hAfter = proj.health?.after || { measured: 0, hitPct: null, prefixPct: null, reportedUsd: null };
+      const deltaStr = proj.health?.deltaPp != null
+        ? ` (${proj.health.deltaPp >= 0 ? '+' : ''}${proj.health.deltaPp.toFixed(1)}%p)`
+        : '';
+      const usdLine = (hBefore.reportedUsd != null || hAfter.reportedUsd != null)
+        ? `<div class="ag-v210-muted">실측 보고 비용($): 이전 ${hBefore.reportedUsd != null ? '$' + hBefore.reportedUsd.toFixed(5) : '미집계'} → 현재 ${hAfter.reportedUsd != null ? '$' + hAfter.reportedUsd.toFixed(5) : '미집계'}</div>`
+        : '';
+      const d2Html = `<div class="ag-v210-card" id="ag-v210-health">
+        <div class="ag-v210-card-head">
+          <span class="ag-v210-card-title">D2 · 최우선 처방 &amp; 누적 건강도 리포트</span>
+          <div class="ag-v210-actions">
+            ${presc ? '<button type="button" class="ag-btn ag-btn-primary ag-btn-sm" id="ag-v210-apply">처방 1클릭 적용</button>' : ''}
+            ${proj.canUndo ? '<button type="button" class="ag-btn ag-btn-sm" id="ag-v210-undo">방금 처방 되돌리기</button>' : ''}
+          </div>
+        </div>
+        <div>${escapeHtml(prescLine)}</div>
+        <div class="ag-v210-kv-grid">
+          <div class="ag-v210-kv">
+            <span>실측 적중률 (토큰 가중)</span>
+            <strong>${hBefore.hitPct != null ? hBefore.hitPct.toFixed(1) + '%' : `표본 부족(${hBefore.measured}/3)`} → ${hAfter.hitPct != null ? hAfter.hitPct.toFixed(1) + '%' : `표본 부족(${hAfter.measured}/3)`}${escapeHtml(deltaStr)}</strong>
+          </div>
+          <div class="ag-v210-kv">
+            <span>프리픽스 일치율 (추정 · 비과금)</span>
+            <strong>${hBefore.prefixPct != null ? hBefore.prefixPct.toFixed(1) + '%' : '표본 부족'} → ${hAfter.prefixPct != null ? hAfter.prefixPct.toFixed(1) + '%' : '표본 부족'}</strong>
+          </div>
+        </div>
+        ${usdLine}
+      </div>`;
+      const fc = proj.forecast || { available: false };
+      const d3Html = `<div class="ag-v210-card" id="ag-v210-forecast">
+        <div class="ag-v210-card-head">
+          <span class="ag-v210-card-title">D3 · M4 장기 RP 최적 청크 예측</span>
+          <span class="ag-badge ${fc.available ? 'ag-badge-ok' : 'ag-badge-dim'}">${fc.available ? `추천 청크 ${fc.recommendedPct}%` : '표본 대기'}</span>
+        </div>
+        ${fc.available
+          ? `<div class="ag-v210-muted">직접 Gemini 4 ${fc.turns}턴 시뮬레이션 참고치 (이론 기준 약 ${Math.round(fc.reference).toLocaleString()} tok · 자동 변경 없음)</div>
+             <div class="ag-v210-forecast-grid">
+               ${(fc.choices || []).map(c => `<div class="ag-v210-forecast-item${c.pct === fc.recommendedPct ? ' is-rec' : ''}">
+                 <strong>청크 ${c.pct}%${c.pct === fc.recommendedPct ? ' · 추천' : ''}</strong>
+                 <span>재구축 ${c.cuts}회</span>
+                 <span>비용 지수 ${Math.round(c.cost).toLocaleString()}</span>
+               </div>`).join('')}
+             </div>`
+          : '<div class="ag-v210-muted">직접 Gemini 4 경로, 외부 LTM·호스트 절단·되감기 없음, 충분한 턴 증가량 표본이 모이면 15/20/25/30% 청크 비교를 계산합니다.</div>'}
+      </div>`;
+      const comp = proj.compatibility;
+      const compBadgeCls = !comp ? 'ag-badge-dim' : comp.score >= 80 ? 'ag-badge-ok' : comp.score >= 60 ? 'ag-badge-amber' : 'ag-badge-warn';
+      const d4Html = `<div class="ag-v210-card" id="ag-v210-scorecard">
+        <div class="ag-v210-card-head">
+          <span class="ag-v210-card-title">D4 · 봇·모듈 캐시 호환성 등급표</span>
+          ${comp ? `<span class="ag-badge ${compBadgeCls}">${escapeHtml(comp.grade)}등급 · ${comp.score}/100 · ${escapeHtml(comp.label)}</span>` : '<span class="ag-badge ag-badge-dim">미검사</span>'}
+        </div>
+        ${comp
+          ? `<div class="ag-v210-muted">${comp.moduleLoreVerified ? '외부 모듈 로어북 확인 · 외부 모듈 스크립트 미검사' : '현재 캐릭터 기준 · 외부 모듈 스크립트 미검사'}</div>
+             ${comp.deductions.length
+               ? `<ul class="ag-v210-deduct-list">${comp.deductions.map(d => `<li>${escapeHtml(v210DeductLabels[d.key] || d.key)} (-${d.points}점)</li>`).join('')}</ul>`
+               : '<div>주요 감점 요인이 감지되지 않았습니다.</div>'}
+             <div class="ag-v210-actions">
+               <span>추천 강도: <strong>${escapeHtml(comp.recommendation)}</strong></span>
+               <button type="button" class="ag-btn ag-btn-sm" id="ag-v210-apply-rec-profile" data-rec-profile="${escapeHtml(comp.profile)}">추천 강도 적용 (${escapeHtml(comp.recommendation)})</button>
+             </div>`
+          : '<div class="ag-v210-muted">아래 [대형 봇 사전 검사]를 실행하면 0~100 호환성 점수와 A~F 등급, 추천 강도를 계산합니다.</div>'}
+      </div>`;
       const expert = `<section class="ag-v2-options">
         <b>대형 봇 보호 · 선택 기능</b>
         <div>수동 분리와 정리는 캐시 보정을 켠 뒤 적용됩니다. 쓰기 보호는 별도로 허용해 주세요.</div>
@@ -30122,6 +32783,38 @@
                   : ''}
           </div>
         </details>
+        <details class="ag-group-details" id="ag-v210-group-controls" open>
+          <summary>v2.1 스마트 제어 · 수집 창 (3종)</summary>
+          <div class="ag-group-body">
+            <div class="ag-v2-checks">
+              <div class="ag-v2-check-item">
+                <label><input type="checkbox" id="ag-v210-warm" ${proj.warm ? 'checked' : ''} /> <span>로컬 웜 스타트</span></label>
+                ${renderHelpControl('warm210', '로컬 웜 스타트')}
+              </div>${renderHelpPanel('warm210')}
+              <div class="ag-v2-check-item">
+                <label><input type="checkbox" id="ag-v210-stream-usage" ${proj.streamUsage ? 'checked' : ''} /> <span>OpenAI 스트리밍 카운터 보강</span></label>
+                ${renderHelpControl('streamUsage210', 'OpenAI 스트리밍 카운터 보강')}
+              </div>${renderHelpPanel('streamUsage210')}
+              <div class="ag-v2-check-item">
+                <label><input type="checkbox" id="ag-v210-smart-yield" ${proj.smartYield ? 'checked' : ''} /> <span>스마트 2-Pass 양보</span></label>
+                ${renderHelpControl('smartYield210', '스마트 2-Pass 양보')}
+              </div>${renderHelpPanel('smartYield210')}
+            </div>
+            <div class="ag-v210-muted" id="ag-v210-stream-breaker">${escapeHtml(streamBreakerText)}</div>
+            ${covBadgeHtml}
+          </div>
+        </details>
+        <details class="ag-group-details" id="ag-v210-group-diagnostics" open>
+          <summary>v2.1 진단 · 처방 · 장기 RP 예측 · 호환성 등급</summary>
+          <div class="ag-group-body">
+            <div class="ag-v210-cards">
+              ${d1Html}
+              ${d2Html}
+              ${d3Html}
+              ${d4Html}
+            </div>
+          </div>
+        </details>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <button type="button" class="ag-btn" id="ag-v2-scan" ${v2ScanBusy ? 'disabled' : ''}>${v2ScanBusy ? '검사 중…' : '대형 봇 사전 검사'}</button>
           ${renderHelpControl('preflight', '대형 봇 사전 검사')}
@@ -30131,23 +32824,76 @@
       </section>`;
       return { simple, expert };
     }
+    async function runDashboardAction210Ui(action, value, okToast, failToast) {
+      const myOpenEpoch = dashboardOpenEpoch;
+      const token = lastProj210Token;
+      if (assistStorageLoadFailed) {
+        if (isDashboardOpen && !isUnloaded && myOpenEpoch === dashboardOpenEpoch) {
+          renderDashboard();
+          showTempToast('저장소 보호 중입니다. 전문가 모드에서 확인해 주세요.');
+        }
+        return false;
+      }
+      const ok = await dashboardAction210(action, token, value);
+      if (isUnloaded || !isDashboardOpen || myOpenEpoch !== dashboardOpenEpoch) return ok;
+      renderDashboard();
+      showTempToast(ok ? okToast : (failToast || '설정을 적용하지 못했습니다. 현재 방과 상태를 확인해 주세요.'));
+      return ok;
+    }
     function bindV2Controls() {
       const bind = (key, event, fn) => document.getElementById('ag-v2-' + key)?.addEventListener(event, fn);
+      const bind210 = (key, event, fn) => document.getElementById('ag-v210-' + key)?.addEventListener(event, fn);
       bind('view', 'click', () => updateV2('view', assistConfig.v2.view === 'simple' ? 'expert' : 'simple'));
       bind('open-expert-assist', 'click', () => updateV2('view', 'expert', { nextTab: 'assist' }));
       bind('auto', 'click', () => updateV2('autopilot', !pilotEnabled(lastKnownChatKey)));
-      bind('rollback', 'click', () => {
+      bind('rollback', 'click', async () => {
         const key = lastKnownChatKey;
         if (!pilotEnabled(key)) return;
         assistToggleEpoch++;
-        autoPending.delete(key);
+        clearAutoPending210(key);
         pilotOnlyStates.delete(key);
         setLru(pilots, key, rollbackAutopilotOverlay(roomPilot(key), Date.now()), 8);
         resetGenericRoomLearning(key);
+        const inv = await invalidateBlueprint210(key);
+        if (isUnloaded || key!==lastKnownChatKey) return;
         renderDashboard();
-        showTempToast('자동 보정 오버레이만 되돌렸습니다. 수동 설정은 유지됩니다.');
+        showTempToast(
+          !inv.ok
+            ? '현재 세션 오버레이만 되돌렸으나 저장소 영구 무효화에 실패했습니다. 새로고침 시 이전 학습이 복원될 수 있습니다.'
+            : inv.durableVia === 'config_warm_off'
+              ? '자동 보정 오버레이를 되돌렸습니다. 로컬 웜 저장소 삭제에 실패해 재시작 복원을 막도록 로컬 웜 스타트를 OFF로 저장했습니다.'
+              : '자동 보정 오버레이만 되돌렸습니다. 수동 설정은 유지됩니다.'
+        );
       });
       for (const k of Object.keys(v2Labels)) bind(k, 'change', e => updateV2(k, e.target.checked === true));
+      bind210('profile', 'change', e => {
+        const val = String(e.target?.value || '');
+        const label = v210ProfileLabels[val] || val;
+        runDashboardAction210Ui('profile', val, `보정 강도를 ${label} 프로파일로 저장했습니다.`);
+      });
+      bind210('warm', 'change', e => {
+        const checked = e.target?.checked === true;
+        runDashboardAction210Ui('warm', checked, `로컬 웜 스타트: ${checked ? 'ON' : 'OFF'}`);
+      });
+      bind210('stream-usage', 'change', e => {
+        const checked = e.target?.checked === true;
+        runDashboardAction210Ui('streamUsage', checked, `OpenAI 스트리밍 카운터 보강: ${checked ? 'ON' : 'OFF'}`, '권한 또는 저장소 확인에 실패해 스트리밍 카운터 보강을 변경하지 못했습니다.');
+      });
+      bind210('smart-yield', 'change', e => {
+        const checked = e.target?.checked === true;
+        runDashboardAction210Ui('smartYield', checked, `스마트 2-Pass 양보: ${checked ? 'ON' : 'OFF'}`);
+      });
+      bind210('apply', 'click', () => {
+        runDashboardAction210Ui('apply', undefined, '최우선 처방을 적용했습니다. 방금 처방 되돌리기로 복구할 수 있습니다.');
+      });
+      bind210('undo', 'click', () => {
+        runDashboardAction210Ui('undo', undefined, '방금 적용한 처방을 이전 스냅샷으로 되돌렸습니다.');
+      });
+      bind210('apply-rec-profile', 'click', e => {
+        const val = e.currentTarget?.getAttribute?.('data-rec-profile') || e.target?.getAttribute?.('data-rec-profile') || '';
+        const label = v210ProfileLabels[val] || val;
+        runDashboardAction210Ui('profile', val, `추천 보정 강도(${label})를 적용했습니다.`);
+      });
       bind('scan', 'click', async () => {
         if (v2ScanBusy || isUnloaded) return;
         const key = lastKnownChatKey;
@@ -30174,7 +32920,8 @@
             return;
           }
           const report = scanMegaBotPreflight({
-            entries,
+            entries, policy210:true, moduleLoreVerified:Array.isArray(entries) &&
+              entries.length > (room.globalLore?.length || 0)+(room.localLore?.length || 0) && !!(room.globalLore || room.localLore),
             customscript: ch.customscript,
             triggerscript: ch.triggerscript,
             postHistoryInstructions: ch.postHistoryInstructions,
@@ -30736,6 +33483,12 @@
 
     await loadAssistStorage();
     if (isUnloaded) return;
+    if (assistConfig.v2.policy210?.warm) await loadBlueprint210();
+    if (assistConfig.v2.autopilot && assistConfig.v2.policy210?.room) {
+      bindConsent210(await getCurrentChatKey({forceRefresh:true}));
+      awaitRoomConsent210 = !pilotRoom && !needsReplacer();
+    }
+    if (isUnloaded) return;
     if (needsReplacer()) {
       const regBoot = await registerAssistReplacer({ interactive: false });
       if (isUnloaded) {
@@ -30837,7 +33590,9 @@
             const chatKey = await getCurrentChatKey();
             if (isUnloaded) return;
             if (isTrustedRamChatKey(chatKey) && lastKnownChatKeyHasStableId) {
-              store.inputAnchor = { chatKey, ts: inputTs };
+              const old = store.inputAnchor;
+              store.inputAnchor = { chatKey, ts:inputTs, input:typeof content === 'string' && content ? fullHashWithLen(content) : '',
+                multiple:old?.chatKey === chatKey && inputTs-old.ts < 15000 };
             }
             await scanFetchLogsNow({ silent: true, retryIfOpaque: false, wave: 0 });
           }, 0);
@@ -30903,8 +33658,14 @@
           interruptLogObservation(store, 'hidden');
           stopWidgetTtlTimer();
           cancelTtlPulse();
+          if (idleKeepAlive.armed) idleKeepAlive.hiddenSinceMs = Date.now();
           return;
         }
+        if (idleKeepAlive.armed && idleKeepAlive.hiddenSinceMs > 0 &&
+            Date.now() - idleKeepAlive.hiddenSinceMs > IDLE_PROTECT_HIDDEN_STOP_MS) {
+          stopIdleKeepAlive('탭 비활성 15분 초과로 절전 중지했습니다.');
+        }
+        idleKeepAlive.hiddenSinceMs = 0;
         const nowMs = Date.now();
         if (focusOnly && lastRecoveryAt != null && Math.abs(nowMs - lastRecoveryAt) < 1000) return;
         lastRecoveryAt = nowMs;

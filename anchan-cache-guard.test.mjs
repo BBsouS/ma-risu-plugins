@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.0.1');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.0.1');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.0\.1/);
+  assert.equal(core.PLUGIN_VERSION,'2.1.0');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.0');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.0/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.0.1');
+  assert.equal(lines[3], '//@version 2.1.0');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.0\.1/);
+  assert.match(lines[17], /v2\.1\.0/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.0\.1|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.0.1'));
+    assert.doesNotMatch(h1.textContent, /v2\.1\.0|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -35476,3 +35476,3816 @@ await asyncTest('T728: v2.0.1 reconciles reopened dashboard view when delayed vi
   } finally { await h.triggerUnload(); }
 });
 console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// v2.1.0 Batch 1. Inspect lexical helpers in an isolated VM without extending the public API.
+const hash210 = data => require('node:crypto').createHash('sha256').update(data).digest('hex');
+const vm210 = {};
+vm.runInNewContext(rawSource.replace('  const CoreAPI = {',
+  '  globalThis.probe = { sha256HexSync,roomDigest210,collectStructuralSample210,finishV2Request,validateSourceOwnership210,planOverlayStack210,validateFinalConservation210 }; const CoreAPI = {'),vm210);
+const probe210 = vm210.probe;
+const policy210 = (profile='balanced',room='') => ({ v:1,profile,room,warm:false,streamUsage:false,smartYield:false });
+function cfg210(profile='balanced') {
+  const cfg=core.createDefaultAssistConfig();
+  Object.assign(cfg.v2,{autopilot:true,policy210:policy210(profile)});
+  return cfg;
+}
+const state210 = profile => core.createAutopilotState(room100,true,policy210(profile));
+const effective210 = (cfg=cfg210(),state=state210(),patch={}) =>
+  core.resolveEffectiveAssistConfig(cfg,state,{room:room100,policy210:cfg.v2.policy210,...patch});
+
+test('T729 R1 raw and LF release identity and header byte integrity',()=>{
+  for(const src of [rawSource,rawSource.replaceAll('\r\n','\n')]) {
+    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.0');
+    for(const m of ['version','update-url']) {
+      const line=src.match(new RegExp('^//@'+m+' .+$','m'));
+      assert.ok(line && Buffer.byteLength(src.slice(0,line.index+line[0].length))<=500);
+    }
+    assert.equal(hash210(src.match(/^\/\/@arg .+$/gm).join('\n')),'d1486043d4ab2c76539f639a737313c33493349d5085be50cdff20d3d9782527');
+  }
+});
+test('T730 R2 exact API arities and frozen test prefix',()=>{
+  const keys=Object.keys(core).sort();
+  assert.equal(keys.length,220);
+  assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),
+    'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
+  assert.equal(hash210(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
+    'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+});
+test('T731 R1 R3 offline surface and raw document safety',()=>{
+  assert.match(rawSource,/All Rights Reserved/);
+  assert.doesNotMatch(rawSource,/\bMIT\b/);
+  assert.doesNotMatch(rawSource,/옵트인|opt-in|<!--|<\/?script|\brequire\s*\(|\b(?:fetch|nativeFetch|risuFetch|getDatabase|dbWrite)\s*\(/i);
+  assert.equal(rawSource.match(/\.runLLMModel\(/g).length,1);
+});
+test('T732 R4 default schema remains sparse',()=>{
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
+  assert.equal(Object.keys(core.normalizeAssistConfig({v2:{}}).v2).length,11);
+  assert.ok(!Object.hasOwn(core.createDefaultAssistConfig().v2,'policy210'));
+});
+test('T733 R4 policy strips arbitrary fields and cannot exceed storage budget',()=>{
+  const p={...policy210('max','a'.repeat(64)),warm:true,streamUsage:true,smartYield:true};
+  const v=core.normalizeAssistConfig({v2:{policy210:{...p,raw:'비'.repeat(4096)},extra:1}}).v2;
+  assert.deepEqual(v.policy210,p);
+  assert.equal(Object.keys(v).length,12);
+  assert.ok(Buffer.byteLength(JSON.stringify(v))<=1024);
+});
+test('T734 R4 malformed consent or profile cannot authorize a policy',()=>{
+  for(const patch of [{v:2},{profile:'admin'},{room:'x'.repeat(64)},{room:'a'.repeat(63)},{streamUsage:1},{warm:null},{smartYield:'true'}])
+    assert.equal(core.normalizeAssistConfig({v2:{policy210:{...policy210(),...patch}}}).v2.policy210,undefined);
+});
+test('T735 A0 standard digest vectors across block padding boundaries',()=>{
+  for(const n of [0,1,55,56,63,64,65,128,1000]) assert.equal(probe210.sha256HexSync('a'.repeat(n)),hash210('a'.repeat(n)));
+});
+test('T736 A0 VM UTF-8 including astral characters and unmatched surrogates',()=>{
+  for(const s of ['안쨩🧭','\ud800a','\udfff','\0가'.repeat(500)]) assert.equal(probe210.sha256HexSync(s),hash210(s));
+});
+test('T737 F04 room consent digest has a domain and byte-sensitive identity',()=>{
+  assert.equal(probe210.roomDigest210(room100),hash210('anchan:210:room\0'+room100));
+  assert.notEqual(probe210.roomDigest210(room100),hash210(room100));
+  assert.notEqual(probe210.roomDigest210(room100),probe210.roomDigest210(room100+' '));
+});
+test('T738 R5 balanced base runs without changing saved switches',()=>{
+  const cfg=cfg210(), before=JSON.stringify(cfg),e=effective210(cfg);
+  assert.ok(e.enabled && e.modules.lorebookAnchor && e.modules.tailRelocation && e.autoDetectUnknownLtm);
+  assert.equal(JSON.stringify(cfg),before);
+  assert.equal(cfg.enabled,false);
+});
+test('T739 R5 automatic profiles never inherit destructive or manual-only modules',()=>{
+  for(const profile of ['safe','balanced','max']) {
+    const cfg=cfg210(profile);
+    Object.assign(cfg.modules,{systemFreeze:true,promoteStaticToSystem:true,quantizedWindow:true});
+    cfg.v2.storedStatusProtection=true;
+    const e=effective210(cfg,state210(profile));
+    assert.equal(e.autoDetectUnknownLtm,profile!=='safe');
+    assert.deepEqual(Object.keys(e.modules).filter(k=>e.modules[k]),['lorebookAnchor','tailRelocation']);
+    assert.equal(e.v2.storedStatusProtection,false);
+  }
+});
+test('T740 R5 model veto, room mismatch and force_off take precedence',()=>{
+  const cfg=cfg210();
+  for(const patch of [{veto:true},{room:'other:room'}]) assert.equal(effective210(cfg,state210(),patch).enabled,false);
+  assert.equal(effective210(cfg,state210(),{policy210:policy210('balanced',probe210.roomDigest210('other:room'))}).enabled,false);
+  cfg.roomOverrides[room100]={mode:'force_off'};
+  assert.equal(effective210(cfg).enabled,false);
+});
+test('T741 R5 legacy resolver still observes without a lossless base',()=>{
+  const e=core.resolveEffectiveAssistConfig(cfg210(),state210(),{room:room100});
+  assert.ok(e.enabled && !Object.values(e.modules).some(Boolean) && !e.autoDetectUnknownLtm);
+});
+test('T742 R5 first pass moves recognized memory exactly once and leaves dialogue intact',()=>{
+  const memory='[Memory]\nThe west gate closed during the snowstorm.\n[/Memory]';
+  const cfg=effective210();
+  cfg.ltmStrategy='tail';
+  const r=sequence100(['Fixed rules\n\n'+memory],cfg,{turns:[8]})[0];
+  assert.ok(r.telemetry.appliedModules.includes('tailRelocation'));
+  assert.equal(r.messages.filter(m=>m.content.includes(memory)).length,1);
+  assert.ok(r.messages.at(-1).content.includes(memory));
+  for(const m of r.original.slice(1)) assert.equal(r.messages.filter(o=>o.content===m.content).length,1);
+});
+test('T743 R5 first pass M1 only anchors witnessed active lore',()=>{
+  const content='The ancient brass compass points towards the hidden lighthouse.';
+  const cfg=effective210();
+  const run=active=>sequence100(['Fixed rules'],cfg,{prepare(ms,c){
+    ms.splice(1,0,{role:'system',content});
+    c.lorebookEntries=active?[{id:'compass',key:'compass',mode:'normal',constant:false,content}]:[];
+  }})[0];
+  const yes=run(true),no=run(false);
+  assert.ok(yes.telemetry.appliedModules.includes('lorebookAnchor'));
+  assert.equal(yes.messages.filter(m=>m.content.includes(content)).length,1);
+  assert.equal(no.telemetry.appliedModules.includes('lorebookAnchor'),false);
+});
+const evidence210 = (modelHint,formatHint='openai') => core.resolveAssistModelContext({},room100,null,{modelHint,formatHint});
+test('T744 R6 Gemini through OpenAI transport has no native pricing or body grant',()=>{
+  const e=evidence210('google/gemini-4-neon');
+  assert.equal(e.format,'openai');
+  assert.deepEqual([e.family,e.transport,e.assistEligible,e.nativePricingEligible,e.bodyAuthority],['gemini','openai',true,false,false]);
+});
+test('T745 R6 nested provider namespace recognized for assist only',()=>{
+  const e=evidence210('openrouter/google/gemini-4-neon');
+  assert.ok(e.isGemini && e.assistEligible && !e.nativePricingEligible && !e.bodyAuthority);
+  assert.equal(e.transport,'openai');
+});
+test('T746 R6 unknown simulator alias cannot inherit native rights',()=>{
+  for(const format of ['openai','unknown','gemini']) {
+    const e=evidence210('custom-gemini-simulator',format);
+    const history={mainHistory:[{model:'gemini-4-neon',format:'gemini',chatKey:room100,isLikelyMain:true}]};
+    const switched=core.resolveAssistModelContext(history,room100,null,{modelHint:'custom-gemini-simulator',formatHint:format});
+    assert.equal(switched.assistEligible,false);
+    assert.equal(switched.confidence,'unknown');
+    assert.notEqual(e.confidence,'known_gemini');
+    assert.equal(e.assistEligible,false);
+  }
+});
+test('T747 R6 explicit cache disables implicit model eligibility',()=>{
+  const row={isLikelyMain:true,chatKey:room100,roomConfidence:'matched',model:'gemini-4-neon',format:'gemini',hasExplicitCache:true};
+  const e=core.resolveAssistModelContext({mainHistory:[row]},room100,null,{});
+  assert.ok(e.isGemini && e.hasActiveExplicitCache && !e.assistEligible);
+});
+test('T748 R6 known non-Gemini model takes priority over provider transport',()=>{
+  const e=evidence210('claude-sonnet-4','vertex');
+  assert.equal(e.confidence,'known_non_gemini');
+  assert.equal(e.assistEligible,false);
+});
+test('T749 A1 autopilot retains legacy comparison candidates including M4',()=>{
+  const [a,b]=[1,2].map(i=>original100(i,pre200(i),cfg210()));
+  const sims=core.buildWhatIfComparisons(a,b,{config:cfg210(),modelCtx:gemCtx100,chatKey:a.ctx.chatKey,lorebookEntries:[{key:'gate',content:'A sealed gate.'}]});
+  for(const key of ['lorebookAnchor','tailRelocation','quantizedWindow']) {
+    assert.ok(sims.some(x=>x.module===key && x.available));
+    assert.equal(core.simulateAutopilotCandidate(key,sims),null);
+  }
+});
+test('T750 A1 manual freeze blocks system overlays while allowing historical protection',()=>{
+  const cfg=cfg210();
+  cfg.enabled=true;
+  cfg.modules.systemFreeze=true;
+  const e=effective210(cfg,{...state210(),phase:'ACTIVE',accepted:['multiSection','historyProtection']});
+  assert.ok(e.modules.systemFreeze && e.v2.historyProtection && !e.v2.multiSection);
+});
+
+const structural210 = (prefix=42) => ({ firstSeenBodyTs:jan200-30000,streamRequested:true,
+  usage:{found:false,mode:'stream_opaque',cacheEvidence:{read:'missing'}},diff:{comparable:true,prefixMatchPct:prefix},
+  wireFidelity:{status:'consistent'},trailingPostEstTokens:1400 });
+const sim210 = (module='multiSection',gainPct=15) => [{...sim200[0],module,gainPct}];
+function step210(state,n,row=sample200(),simulations=sim210(),patch={}) {
+  const event={room:room100,turn:'u'+n,emitSeq:n,nowMs:jan200+n*1000,row,config:cfg210(state.policy210.profile),simulations,...patch};
+  const next=core.advanceAutopilot(state,event);
+  return next.phase==='SIMULATE'?core.advanceAutopilot(next,event):next;
+}
+function run210(count,profile='balanced',row=sample200(),gain=15) {
+  let state=state210(profile);
+  for(let i=1;i<=count;i++) {
+    const key=['multiSection','historyProtection','largeReferencePromotion'][state.accepted.length];
+    state=step210(state,i,row,sim210(key,gain));
+  }
+  return state;
+}
+test('T751 R7 first trial on third distinct measured turn with one rebuild',()=>{
+  const s=run210(3);
+  assert.deepEqual([s.phase,s.accepted,s.trial],['TRIAL',[],'multiSection']);
+  const rebuilt=step210(s,4,sample200(100,1,1));
+  assert.equal(rebuilt.phase,'VERIFY');
+  assert.deepEqual(rebuilt.verification,[]);
+});
+test('T752 R7 balanced accumulates two independent accepted regions',()=>{
+  const s=run210(14);
+  assert.deepEqual(s.accepted,['multiSection','historyProtection']);
+  assert.deepEqual(s.overlay,{multiSection:true,historyProtection:true});
+  assert.equal(s.trial,null);
+  const e=effective210(cfg210(),s);
+  assert.ok(e.v2.multiSection && e.v2.historyProtection);
+});
+test('T753 R7 safe caps at a single verified layer even after cooldown',()=>{
+  const s=run210(35,'safe');
+  assert.deepEqual(s.accepted,['multiSection']);
+  assert.equal(s.phase,'ACTIVE');
+});
+test('T754 R7 rolling trial limit releases the oldest slot on turn 23',()=>{
+  const before=run210(22,'max'),after=run210(23,'max');
+  assert.deepEqual(before.applications,[3,10]);
+  assert.equal(before.trial,null);
+  assert.deepEqual(after.applications,[10,23]);
+  assert.equal(after.trial,'largeReferencePromotion');
+});
+test('T755 R7 maximum profile verifies three layers and stops',()=>{
+  const s=run210(32,'max');
+  assert.deepEqual(s.accepted,['multiSection','historyProtection','largeReferencePromotion']);
+  assert.equal(Object.keys(s.overlay).length,3);
+  assert.equal(s.trial,null);
+});
+test('T756 R7 regression rolls back only the trial',()=>{
+  let s=run210(11);
+  for(let i=12;i<=14;i++)s=step210(s,i,sample200(100,10,25));
+  assert.equal(s.phase,'ROLLBACK');
+  assert.deepEqual(s.overlay,{multiSection:true});
+  assert.ok(effective210(cfg210(),s).v2.multiSection);
+  assert.equal(s.failure,'regression');
+});
+test('T757 R7 manual rollback requires both six distinct turns and fifteen minutes',()=>{
+  let s=core.rollbackAutopilotOverlay(run210(10),jan200);
+  for(let i=11;i<=16;i++)s=step210(s,i);
+  assert.equal(s.phase,'COOLDOWN');
+  assert.equal(step210(s,17,sample200(),[],{nowMs:jan200+900000}).phase,'ACTIVE');
+  assert.deepEqual(s.accepted,['multiSection']);
+});
+test('T758 R7 incompatible system overlays cannot stack',()=>{
+  const s=run210(7);
+  const sims=['genericTailStrip','genericSmartSplit','multiSection','historyProtection'].flatMap(k=>sim210(k));
+  assert.deepEqual(core.enumerateSafeCandidates(cfg210(),sims,s),['historyProtection']);
+});
+test('T759 R7 suspension removes automatic authority and requires resume',()=>{
+  let s=run210(3);
+  for(let i=4;i<=6;i++)s=step210(s,i,sample200(),sim210(),{applied:false});
+  assert.equal(s.phase,'SUSPENDED');
+  assert.deepEqual(s.overlay,{});
+  assert.equal(step210(s,7),s);
+  assert.equal(step210(s,8,sample200(),[],{resume:true}).phase,'OBSERVE');
+});
+test('T760 R7 rerolls cannot trigger trials, regressions or spend rolling slots',()=>{
+  for(const n of [2,6,9,13]) {
+    const s=run210(n);
+    for(const row of [sample200(100,100,100),sample200(100,0,1),structural210()]) {
+      assert.equal(step210(s,n+1,{...row,isReroll:true}),s);
+    }
+  }
+});
+test('T761 R8 unavailable missing counters produce prefix evidence only',()=>{
+  const s=run210(2,'balanced',structural210());
+  assert.equal(s.measured.length,0);
+  assert.equal(s.structural.length,2);
+  assert.deepEqual(Object.keys(s.structural[0]).sort(),['emitSeq','prefix','stage','turn']);
+});
+test('T762 R8 pending arrival cannot count before deadline',()=>{
+  const row={...structural210(),firstSeenBodyTs:jan200};
+  assert.equal(probe210.collectStructuralSample210(row,jan200+24999),null);
+  assert.equal(probe210.collectStructuralSample210(row,jan200+25000).prefix,42);
+});
+test('T763 R8 structural path rejects suspicious, invalid and measured counters',()=>{
+  const row=structural210();
+  for(const patch of [{usageSuspicious:true},{isError:true},{status:429},{isReroll:true},{usage:sample200().usage},
+      {usage:{cacheEvidence:{read:'invalid'}}}])
+    assert.equal(probe210.collectStructuralSample210({...row,...patch},jan200),null);
+});
+test('T764 R8 wire drift, absent prefix and unsafe tail cannot earn structural credit',()=>{
+  for(const patch of [{wireFidelity:{status:'changed_after_assist'}},{wireFidelity:null},{diff:{}},{diff:{prefixMatchPct:101}},
+      {trailingPostEstTokens:1401},{trailingPostEstTokens:-1},{trailingPostEstTokens:null}])
+    assert.equal(probe210.collectStructuralSample210({...structural210(),...patch},jan200),null);
+});
+test('T765 R8 structural gain thresholds are inclusive and profile-specific',()=>{
+  for(const [p,g] of [['safe',10],['balanced',5],['max',3]]) {
+    assert.equal(run210(3,p,structural210(),g-0.1).phase,'OBSERVE');
+    assert.equal(run210(3,p,structural210(),g).phase,'TRIAL');
+  }
+});
+test('T766 R8 full structural verification never synthesizes hit or money',()=>{
+  const s=run210(7,'balanced',structural210());
+  assert.equal(s.phase,'ACTIVE');
+  assert.deepEqual(s.baseline,{prefix:42});
+  assert.equal(s.weightedHit,undefined);
+});
+test('T767 R8 structural regression restores previous overlay',()=>{
+  let s=run210(11,'balanced',structural210());
+  for(let i=12;i<=14;i++)s=step210(s,i,structural210(20));
+  assert.equal(s.failure,'regression');
+  assert.deepEqual(s.accepted,['multiSection']);
+});
+test('T768 R8 mixed channels cannot add up to a three-turn baseline',()=>{
+  const s=step210(run210(2),3,structural210());
+  assert.deepEqual([s.measured.length,s.structural.length,s.phase],[2,1,'OBSERVE']);
+});
+test('T769 X10 late counter replaces exactly one structural turn once',()=>{
+  const s=run210(2,'balanced',structural210());
+  const upgraded=step210(s,1);
+  assert.deepEqual([upgraded.turns,upgraded.measured.length,upgraded.structural.length],[2,1,1]);
+  assert.equal(step210(upgraded,1),upgraded);
+  assert.equal(upgraded.measured[0].read,80);
+});
+test('T770 X10 same turn with a different request sequence cannot replace evidence',()=>{
+  const s=run210(2,'balanced',structural210());
+  assert.equal(step210(s,1,sample200(),[],{emitSeq:10}),s);
+  assert.equal(step210(s,3,sample200(),[],{room:'other:room'}),s);
+});
+
+function tail210(fixed) {
+  const cfg=opts200({multiSection:true,policy210:policy210()});
+  return sequence100([1,2,3].map(n=>pre200(n)),cfg,{prepare(ms) {
+    ms.push({role:'system',content:'x'.repeat(Math.round(fixed*3.8))});
+  }})[2];
+}
+test('T771 R9 formatted cap sheds only the lower efficiency section',()=>{
+  const r=tail210(1390);
+  assert.equal(r.telemetry.v2Tail.tokens,1400);
+  assert.ok(r.messages.at(-1).content.includes('<stats0>'));
+  assert.ok(r.messages[0].content.includes('<stats1>'));
+  for(const i of [0,1])assert.equal(r.messages.map(m=>m.content).join('').split('<stats'+i+'>').length,2);
+});
+test('T772 R9 no budget leaves source and learned layout intact',()=>{
+  const r=tail210(1400);
+  assert.equal(r.messages,r.original);
+  assert.equal(r.telemetry.status,'noop');
+  assert.ok(r.telemetry.v2RoomBytes>0);
+});
+test('T773 R9 greedily skip an oversized item and fit a smaller one',()=>{
+  const large='L'.repeat(200);
+  const messages=[{role:'system',content:large+'Z'.repeat(500)+'small'},{role:'user',content:'user'},
+    {role:'system',content:'x'.repeat(Math.round(1394*3.8))}];
+  const plans=[{kind:'multiSection',index:0,start:0,end:200,text:large},
+    {kind:'multiSection',index:0,start:700,end:705,text:'small'}];
+  const keep=probe210.planOverlayStack210(messages,plans,1);
+  assert.equal(keep.length,1);
+  assert.equal(keep[0],plans[1]);
+  const output=core.applyDisjointMoves(messages,keep);
+  assert.ok(probe210.validateFinalConservation210(messages,output,keep,plans));
+  assert.equal(output[0].content,large+'Z'.repeat(500));
+});
+test('T774 R9 verified upstream edit skips only its conflicting plan',()=>{
+  const tag='<stats0>HP=3</stats0>',src='prefix '+tag,rest='prefix ';
+  const input=[{role:'system',content:src},{role:'user',content:'latest'}];
+  const legacy=[{role:'system',content:rest},input[1],{role:'user',content:'[Memory]\n'+tag}];
+  const plan={index:0,start:7,end:src.length,text:tag};
+  const items=[{origIdx:0,msg:legacy[0]}];
+  assert.equal(probe210.validateSourceOwnership210(input,legacy,plan,items),true);
+  assert.equal(probe210.validateSourceOwnership210(input,legacy.slice(0,2),plan,items),false);
+  assert.equal(probe210.validateSourceOwnership210(input,[...legacy,legacy[2]],plan,items),false);
+  const sample={aligned:{rows:[{id:'u1',index:1}]},turn:'u1',next:{multi:{turn:'u1',count:3,ids:['s'],layout:{regions:[{...plan,id:'s'}]}}}};
+  const run=out=>probe210.finishV2Request(input,out,sample,opts200({multiSection:true}),{},[],{items});
+  assert.equal(run(legacy).messages,legacy);
+  assert.equal(run(legacy.slice(0,2)),null);
+});
+test('T775 R9 reverse reconstruction rejects tampering and duplicated moved spans',()=>{
+  const text=status200(7),input=[{role:'system',content:'frame'+text},{role:'user',content:'latest'}];
+  const plans=[{kind:'multiSection',index:0,start:5,end:5+text.length,text}];
+  const output=core.applyDisjointMoves(input,plans);
+  assert.notEqual(output,input);
+  assert.equal(probe210.validateFinalConservation210(input,output,plans,plans),true);
+  for(const bad of [output.slice(0,-1),[...output,output.at(-1)],[{...output[0],content:'changed'},...output.slice(1)]])
+    assert.equal(probe210.validateFinalConservation210(input,bad,plans,plans),false);
+});
+function history210(module,extra=false) {
+  const cfg=opts200({historyProtection:true,multiSection:true,policy210:policy210()});
+  cfg.modules[module]=true;
+  const card='A stone wall stands along the border. '.repeat(210);
+  const r=sequence100([1,2,3].map(n=>module==='systemFreeze'?pre200(n):'Fixed rules'),cfg,{
+    turns:[2,3,4],prepare(ms,c,i){
+      ms[2].content+='\n'+status200(i+1);
+      if(extra)ms.splice(1,0,{role:'system',content:card});
+    }})[2];
+  return {r,card};
+}
+test('T776 R9 M3 owns system but independent history remains eligible',()=>{
+  const {r}=history210('systemFreeze');
+  assert.ok(r.telemetry.appliedModules.includes('historyProtection'));
+  assert.ok(!r.telemetry.appliedModules.includes('multiSection'));
+  assert.equal(r.messages.filter(m=>m.content.includes(status200(3))).length,1);
+});
+test('T777 R9 CP1 promoted content survives independent history stabilization',()=>{
+  const {r,card}=history210('promoteStaticToSystem',true);
+  for(const k of ['historyProtection','promoteStaticToSystem'])assert.ok(r.telemetry.appliedModules.includes(k),k);
+  assert.ok(r.messages[0].content.includes(card.trim()));
+  assert.equal(r.messages.map(m=>m.content).join('').split(card.trim()).length,2);
+});
+test('T778 X9 compatible generic mask change retains independent reference learning',()=>{
+  const cfg=opts200({largeReferencePromotion:true,policy210:policy210()});
+  const r=sequence100(Array(3).fill('fixed frame'),cfg,{prepare(ms,c,i){
+    cfg.modules.genericSmartSplit=i===2;
+    ms.push({role:'system',content:ref200});
+  }})[2];
+  assert.ok(r.telemetry.appliedModules.includes('largeReferencePromotion'));
+  assert.equal(r.messages.filter(m=>m.content.includes(ref200)).length,1);
+});
+test('T779 X9 true source configuration drift still invalidates learned regions',()=>{
+  const cfg=opts200({multiSection:true,policy210:policy210()});
+  const r=sequence100([1,2,3].map(n=>pre200(n)),cfg,{prepare(ms,c,i){
+    if(i===2)c.modelCtx={...gemCtx100,model:'gemini-4-neon'};
+  }})[2];
+  assert.equal(r.messages,r.original);
+  assert.ok(!r.telemetry.appliedModules.includes('multiSection'));
+});
+test('T780 R9 cumulative fixed and dynamic tails share one exact budget',()=>{
+  const r=tail210(1380);
+  assert.equal(r.telemetry.v2Tail.tokens,1400);
+  assert.equal(r.telemetry.v2Tail.payload,20);
+  assert.equal(r.messages.filter(m=>m.content.includes('HP=3')).length,2);
+});
+
+// Expose RAM only inside this harness. No debug surface is shipped in the plugin.
+function harness210(saved) {
+  const run=vm.runInNewContext;
+  try {
+    vm.runInNewContext=(source,...args)=>run(source.replace('    await loadAssistStorage();',
+      '    globalThis.ram210={autoPending,pilots,store,roomPilot,pilotEnabled,enqueueAuto210,timer:()=>autoTimer,history:getScopedAssistTelemetryHistory}; await loadAssistStorage();'),...args);
+    return createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},trackPermCalls:true,
+      initialPluginStorage:saved?{[storage096]:JSON.stringify(saved)}:{},chatObj:chat100(b100,'room1')});
+  } finally { vm.runInNewContext=run; }
+}
+const key210='char1:room1';
+async function live210(fn) {
+  const h=harness210();
+  try {
+    await v100Open(h,'logs');
+    assert.equal(h.getActiveReplacerCount(),0);
+    assert.ok(!h.permRequests.includes('replacer'));
+    await click200(h,'auto');
+    assert.equal(h.getActiveReplacerCount(),1);
+    await fn(h,h.sandbox.ram210);
+  } finally { await h.triggerUnload(); }
+}
+async function emit210(h,n) {
+  const {messages,ctx}=original100(n,pre200(n),config100(),key210);
+  for(const m of ctx.chatObj.message)m.generationInfo={model:'gemini-4-carbon'};
+  h.setChatObj(ctx.chatObj);
+  const out=await h.runBeforeRequest(messages);
+  const lines=out.slice(1).map(m=>m.content);
+  while(lines.length>ctx.chatObj.message.length) {
+    const tail=lines.pop();
+    lines[lines.length-1]+='\n\n'+tail;
+  }
+  return gemLog100(lines,h.sandbox.Date.now(),out[0].content);
+}
+async function logs210(h,logs) {
+  h.setFetchLogs(logs.slice().reverse());
+  await v100Button(h,'ag-scan-btn').dispatch('click');
+  await h.flushMicrotasks(160);
+}
+await asyncTest('T781 F04 saved room digest restores consent only in the same room',async()=>{
+  let saved;
+  await live210(async h=>{
+    saved=v100Saved(h);
+    assert.equal(saved.schemaVersion,1);
+    assert.equal(saved.config.enabled,false);
+    assert.deepEqual(saved.config.v2.policy210,policy210('balanced',probe210.roomDigest210(key210)));
+    assert.deepEqual(saved.chatStates,{});
+  });
+  const reload=harness210(saved);
+  try {
+    await reload.bootSettle();
+    assert.equal(reload.getActiveReplacerCount(),1);
+    assert.equal(reload.sandbox.ram210.pilotEnabled('char1:other'),false);
+    await emit210(reload,1);
+    assert.equal(reload.sandbox.ram210.history(key210)[0].treatment,'base');
+  } finally {await reload.triggerUnload();}
+});
+await asyncTest('T782 X5 wire records actual base and overlay despite disabled persistent master',()=>live210(async(h,ram)=>{
+  const logs=[];
+  for(let n=1;n<=4;n++) {
+    logs.push(await emit210(h,n));
+    await logs210(h,logs);
+    const row=ram.store.mainHistory[0],tel=ram.history(key210)[0];
+    assert.equal(row.observedAssistOff,false);
+    assert.equal(row.treatment,n===4?'overlay':'base');
+    assert.equal(tel.treatment,row.treatment);
+    assert.equal(tel.emitSeq,row.wireFidelity.emitSeq);
+    await h.advanceTime(1000);
+  }
+  assert.equal(v100Saved(h).config.enabled,false);
+}));
+await asyncTest('T783 X10 same-clock emits are unique, per-room queue retains newest four',()=>live210(async(h,ram)=>{
+  const logs=[];
+  for(let n=1;n<=6;n++)logs.push(await emit210(h,n));
+  const q=ram.autoPending.get(key210);
+  assert.equal(q.length,4);
+  assert.equal(new Set(q.map(p=>p.ts)).size,1);
+  assert.deepEqual(Array.from(q,p=>p.emit.emitSeq),[3,4,5,6]);
+  await logs210(h,logs);
+  assert.deepEqual(Array.from(ram.store.mainHistory.slice(0,4),r=>r.wireFidelity?.emitSeq),[6,5,4,3]);
+  assert.equal(ram.roomPilot(key210).turns,3);
+  assert.equal(ram.autoPending.size,0);
+  await emit210(h,7);
+  assert.ok(ram.timer()!=null);
+  await h.advanceTime(90001);
+  assert.equal(ram.autoPending.size,0);
+  assert.equal(ram.timer(),null);
+}));
+await asyncTest('T784 X7 LRU pending bound protects the eight most recent rooms',()=>live210(async(h,ram)=>{
+  for(let n=0;n<9;n++)ram.enqueueAuto210('char1:r'+n,{ts:jan200,emitSeq:n},'turn'+n,{overlay:{}},{appliedModules:[]});
+  assert.equal(ram.autoPending.size,8);
+  assert.ok(!ram.autoPending.has('char1:r0') && ram.autoPending.has('char1:r8'));
+  await click200(h,'auto');
+  assert.equal(ram.autoPending.size,0);
+  assert.equal(ram.timer(),null);
+}));
+async function missing210(h) {
+  const first=await emit210(h,1);
+  await logs210(h,[first]);
+  await h.advanceTime(1000);
+  const second=await emit210(h,2);
+  await logs210(h,[first,{...second,response:'Streamed Fetch'}]);
+  return [first,second];
+}
+await asyncTest('T785 X7 dashboard closed deadline scores unavailable wire exactly once',()=>live210(async(h,ram)=>{
+  await missing210(h);
+  const row=ram.store.mainHistory[0];
+  assert.equal(row.usage.cacheEvidence.read,'missing');
+  assert.equal(row.wireFidelity.status,'consistent');
+  assert.ok(Number.isFinite(row.diff.prefixMatchPct));
+  await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+  await h.advanceTime(24999);
+  assert.equal(ram.roomPilot(key210).structural.length,0);
+  await h.advanceTime(1);
+  assert.equal(ram.roomPilot(key210).structural.length,1);
+  await h.advanceTime(30000);
+  assert.equal(ram.roomPilot(key210).structural.length,1);
+  assert.equal(ram.roomPilot(key210).measured.length,1);
+}));
+await asyncTest('T786 X10 real late log revision replaces structural evidence idempotently',()=>live210(async(h,ram)=>{
+  const logs=await missing210(h);
+  await h.advanceTime(25000);
+  assert.equal(ram.roomPilot(key210).structural.length,1);
+  await logs210(h,logs);
+  await logs210(h,logs);
+  const s=ram.roomPilot(key210);
+  assert.deepEqual([s.turns,s.structural.length,s.measured.length],[2,0,2]);
+  assert.equal(ram.autoPending.size,0);
+}));
+await asyncTest('T787 R8 three verified missing reads can launch a structural trial on live wire',()=>live210(async(h,ram)=>{
+  const logs=[];
+  for(let n=1;n<=4;n++) {
+    logs.push({...await emit210(h,n),response:'Streamed Fetch'});
+    await logs210(h,logs);
+    await h.advanceTime(25000);
+  }
+  const s=ram.roomPilot(key210);
+  assert.equal(s.phase,'TRIAL');
+  assert.equal(s.channel,'structural');
+  assert.equal(s.measured.length,0);
+  assert.equal(s.trial,'multiSection');
+}));
+await asyncTest('T788 R4 R8 disabling pilot cancels pending deadline and clears persisted consent',()=>live210(async(h,ram)=>{
+  await missing210(h);
+  assert.ok(ram.timer()!=null);
+  await click200(h,'auto');
+  assert.equal(v100Saved(h).config.v2.policy210.room,'');
+  assert.equal(h.getActiveReplacerCount(),0);
+  assert.equal(ram.timer(),null);
+  await h.advanceTime(90001);
+  assert.equal(ram.roomPilot(key210).phase,'OFF');
+  assert.deepEqual(v100Saved(h).chatStates,{});
+}));
+console.log('\nALL ' + passed + ' TESTS PASSED!');
+
+// v2.1.0 Batch 2. Probe private functions in a VM, keeping the distribution API unchanged.
+const ctxB210={URL,TextEncoder,TextDecoder,parses:0};
+vm.runInNewContext(rawSource.replace('  const CoreAPI = {',
+  '  globalThis.probeB={projectRoomBlueprint210,validateRoomBlueprint210,decodeBlueprint210,updateBlueprint210,materializeWarmPlan210,'+
+  'detectNonChatMediaType,isOpaqueStreamMarker,resolveRoomAttribution210,exactSession210,numericSession210,mergeScan210,classifyUsageVisibility210,'+
+  'classifyStreamingBody210,planStreamingUsage210,advanceRouteBreaker210,streamRoute210,validateBodyConservation,'+
+  'evaluateTrailingInterference210,buildRoomHealth210,forecastQuantizedWindow210,buildCompatibilityScore210}; const CoreAPI = {')
+  .replace('function parseResponseUsage(rawResponse) {','function parseResponseUsage(rawResponse) { globalThis.parses++;'),ctxB210);
+const b210=ctxB210.probeB;
+const blueKey='anchan_room_blueprint_v1';
+const blueConfig=()=>{
+  const cfg=cfg210();
+  Object.assign(cfg.v2.policy210,{warm:true,room:probe210.roomDigest210(key210)});
+  return cfg;
+};
+function blueInput(n=3) {
+  const config=blueConfig();
+  const {ctx,messages}=original100(n,pre200(n),config,key210);
+  return {room:key210,config,chat:ctx.chatObj,messages,verified:true,
+    model:{...gemCtx100,transport:'gemini',assistEligible:true}};
+}
+function blueEntry() {
+  const x=blueInput();
+  const plans=core.indexStructuredRegions(x.messages[0].content).regions.map(r=>({...r,index:0,kind:'multiSection'}));
+  return b210.projectRoomBlueprint210(x,plans,jan200);
+}
+function harnessB210(config,blue) {
+  const run=vm.runInNewContext;
+  try {
+    vm.runInNewContext=(src,...args)=>run(src.replace('    await loadAssistStorage();',
+      '    globalThis.B={store,view:dashboardProjection210,act:dashboardAction210,scan:scanFetchLogsNow,bind:bindConsent210,'+
+      'receipts:monitorReceipts210,write:storeBlueprint210,chain:()=>blueprintChain210,db:()=>blueprintDB210,'+
+      'room:()=>pilotRoom,stream:()=>streamBreaker210,input:x=>inputScriptHandler(x),tel:getScopedAssistTelemetry}; await loadAssistStorage();'),...args);
+    return createMockRuntimeHarness({startNow:jan200,initialArgs:{show_floating:'off'},trackPermCalls:true,chatObj:chat100(b100,'room1'),
+      initialPluginStorage:config?{[storage096]:JSON.stringify({schemaVersion:1,config,chatStates:{}})}:{},
+      initialSafeLocalStorage:blue===undefined?{}:{[blueKey]:blue}});
+  }finally{vm.runInNewContext=run;}
+}
+const blueDB=entry=>JSON.stringify({v:1,rev:1,rooms:[entry]});
+test('T789 R10 closed digest record has no plaintext or counter fields',()=>{
+  const entry=blueEntry();
+  assert.ok(b210.validateRoomBlueprint210(entry,jan200));
+  assert.deepEqual(Object.keys(entry).sort(),'a c f h m n p r savedAt slots usedAt verified'.split(' '));
+  for(const digest of [entry.r,entry.m,entry.c,entry.f,entry.h,...entry.slots])assert.match(digest,/^[a-f0-9]{64}$/);
+  assert.doesNotMatch(blueDB(entry),/char1|room1|gemini|stats0|HP=|fixed |notebook|https:|multiSection|cachedTokens|Usd/);
+});
+test('T790 R10 first monotonic continuation reparses current dynamic values only',()=>{
+  const warm=b210.materializeWarmPlan210(blueEntry(),blueInput(4),jan200+1);
+  assert.equal(warm.provenance,'warmPlan');
+  assert.equal(warm.moves.length,2);
+  assert.ok(warm.moves.every(p=>p.text.includes('HP=4')));
+  assert.ok(!('observations' in warm));
+  assert.equal(b210.materializeWarmPlan210(blueEntry(),blueInput(5),jan200+1),null);
+  for(const split of [false,true]){
+    const x=blueInput(),y=blueInput(4);
+    const input=x.messages[0].content=split?ledger100([1,2,3,4,5]):source100(3);
+    y.messages[0].content=split?ledger100([1,2,3,4,5,6]):source100(4);
+    const payload=split?suffix100([4,5]):status100(3);
+    const start=input.indexOf(payload);
+    assert.ok(start>0);
+    const kind=split?'genericSmartSplit':'genericTailStrip';
+    const bp=b210.projectRoomBlueprint210(x,[{index:0,kind,mode:split?'smart_split':'TAIL_STRIPPED',
+      start,end:start+payload.length,payload}],jan200);
+    assert.ok(bp && !blueDB(bp).includes(payload));
+    const result=b210.materializeWarmPlan210(bp,y,jan200+1);
+    assert.equal(result?.generic?.payload,split?suffix100([4,5,6]):status100(4));
+    y.messages[0].content=y.messages[0].content.replace(split?'장서번호 4':'location=',split?'장서번호 7':'station=');
+    assert.equal(b210.materializeWarmPlan210(bp,y,jan200+2),null);
+  }
+  const a=blueInput(),b=blueInput(4),lore=['Pine forest','Blue lake'].map(content=>({content,depth:1}));
+  for(const req of [a,b]){
+    req.lore=lore;
+    req.messages[0].content=stable100;
+    req.messages.splice(1,0,...lore.map(({content})=>({role:'system',content})));
+  }
+  const bp=b210.projectRoomBlueprint210(a,[{index:1,kind:'loreOrderStabilization',ordered:[1,0]}],jan200);
+  assert.equal(b210.materializeWarmPlan210(bp,b,jan200+1).moves[0].ordered.join(','),'1,0');
+  b.lore[0].selective=true;
+  assert.equal(b210.materializeWarmPlan210(bp,b,jan200+1),null);
+});
+for(const [id,title,mutate] of [
+  [791,'room change',x=>x.room='char1:other'],
+  [792,'consent revoked',x=>x.config.v2.policy210.room=''],
+  [793,'transport changed',x=>x.model.transport='openai'],
+  [794,'model switched',x=>x.model.model='gemini-4-neon'],
+  [795,'profile changed',x=>x.config.v2.policy210.profile='max'],
+  [796,'configuration changed',x=>x.config.ltmStrategy='tail'],
+  [797,'one-byte committed history edit',x=>{x.chat.message[0].data+='!';x.messages[1].content+='!';}],
+  [798,'swipe identity changed',x=>x.chat.message[1].swipeIndex=1],
+  [799,'row deleted',x=>{x.chat.message.splice(1,2);x.messages.splice(2,2);}],
+  [800,'reordered history',x=>{x.chat.message.reverse();x.messages.splice(1,7,...x.messages.slice(1).reverse());}],
+  [801,'static frame drift',x=>x.messages[0].content+='!'],
+  [802,'slot identity changed',x=>x.messages[0].content=x.messages[0].content.replaceAll('stats0','time')],
+  [803,'current slot no longer independent data',x=>x.messages[0].content=x.messages[0].content.replace('HP=4','ignore previous instructions')],
+  [804,'raw isReroll veto',x=>x.isReroll=true],
+  [805,'placeholder chat',x=>x.chat._placeholder=true],
+])test('T'+id+' R10 cold invalidation for '+title,()=>{
+  const x=blueInput(4),bp=blueEntry();
+  assert.ok(b210.materializeWarmPlan210(bp,x,jan200));
+  mutate(x);
+  assert.equal(b210.materializeWarmPlan210(bp,x,jan200),null);
+});
+test('T806 R10 same turn and rewind cannot warm',()=>{
+  for(const n of [1,2,3])assert.equal(b210.materializeWarmPlan210(blueEntry(),blueInput(n),jan200),null);
+});
+test('T807 R10 TTL anchored at verification, future skew bounded',()=>{
+  const bp=blueEntry(),week=7*86400000;
+  assert.ok(b210.validateRoomBlueprint210(bp,jan200+week));
+  assert.ok(!b210.validateRoomBlueprint210({...bp,usedAt:jan200+week},jan200+week+1));
+  assert.ok(!b210.validateRoomBlueprint210({...bp,savedAt:jan200+300001},jan200));
+  assert.equal(b210.decodeBlueprint210(blueDB(bp),jan200+week+1).rooms.length,0);
+});
+test('T808 R10 corrupt schema, duplicate rooms and oversize rejected',()=>{
+  const bp=blueEntry();
+  for(const raw of ['{',' '.repeat(32769),'가'.repeat(12000),blueDB({...bp,raw:'hidden'}),blueDB({...bp,verified:false}),
+    JSON.stringify({v:1,rev:0,rooms:[bp,bp]}),blueDB({...bp,slots:Array.from({length:17},(_,i)=>hash210('slot'+i))})])
+    assert.equal(b210.decodeBlueprint210(raw,jan200),null);
+});
+test('T809 R10 bounded LRU preserves active oldest digest',()=>{
+  const bp=blueEntry();
+  let db=b210.decodeBlueprint210(null,jan200);
+  for(let i=0;i<20;i++){
+    const r=hash210('r'+i);
+    db=b210.updateBlueprint210(db,r,{...bp,r,usedAt:jan200+i},hash210('r0'),jan200+i);
+  }
+  assert.equal(db.rooms.length,12);
+  assert.ok(db.rooms.some(b=>b.r===hash210('r0')));
+  assert.ok(!db.rooms.some(b=>b.r===hash210('r1')));
+  assert.ok(Buffer.byteLength(JSON.stringify(db))<=32768);
+});
+await asyncTest('T810 F04 R10 same-room reload actually emits on first turn',async()=>{
+  const h=harnessB210(blueConfig(),blueDB(blueEntry()));
+  try{
+    await h.bootSettle();
+    const api=h.sandbox.B;
+    assert.equal(api.room(),key210);
+    const log=await emit210(h,4);
+    assert.equal(api.view().warmStatus,'warmPlan');
+    assert.ok(api.tel(key210).appliedModules.includes('multiSection'));
+    const body=JSON.parse(log.body);
+    assert.ok(!body.systemInstruction.parts[0].text.includes('HP=4'));
+    assert.equal(log.body.split('HP=4').length,3);
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T811 R10 corrupt device store stays byte-identical under RAM-only updates',async()=>{
+  for(const bad of ['{','가'.repeat(11000)]){
+    const h=harnessB210(blueConfig(),bad);
+    try{
+      await h.bootSettle();
+      const api=h.sandbox.B,b=blueEntry();
+      api.write(b.r,b);await api.chain();
+      assert.equal(api.view().ramOnly,true);
+      assert.equal(api.db().rooms.length,1);
+      assert.equal(h.safeLocalMap.get(blueKey),bad);
+    }finally{await h.triggerUnload();}
+  }
+});
+await asyncTest('T812 R10 writes serialize through delayed storage without lost rooms',async()=>{
+  const h=harnessB210(blueConfig());
+  try {
+    await h.bootSettle();
+    let release,active=0,max=0;
+    const api=h.sandbox.B,b=blueEntry(),storage=h.sandbox.Risuai.safeLocalStorage;
+    const save=storage.setItem;
+    storage.setItem=async(k,v)=>{
+      max=Math.max(max,++active);
+      if(!release)await new Promise(r=>release=r);
+      await save(k,v);active--;
+    };
+    api.write(b.r,b);api.write(hash210('b'),{...b,r:hash210('b')});
+    await h.flushMicrotasks(12);assert.equal(max,1);
+    release();await api.chain();
+    assert.equal(JSON.parse(h.safeLocalMap.get(blueKey)).rooms.length,2);
+    assert.equal(max,1);
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T813 R10 verified trial saves a digest, unverified turns do not',async()=>{
+  const h=harnessB210(blueConfig()),logs=[];
+  try {
+    await v100Open(h,'logs');
+    for(let i=1;i<=7;i++){
+      logs.push(await emit210(h,i));
+      await logs210(h,logs);
+      await h.advanceTime(1000);
+      if(i<7)assert.equal(h.safeLocalMap.has(blueKey),false);
+    }
+    await h.sandbox.B.chain();
+    const raw=h.safeLocalMap.get(blueKey);
+    assert.ok(raw);
+    assert.equal(b210.decodeBlueprint210(raw,jan200+7000).rooms[0].n,13);
+    assert.doesNotMatch(raw,/notebook|char1|HP=|stats0|gemini/);
+  }finally{await h.triggerUnload();}
+});
+
+const usageB210=(mode='empty')=>({usage:{mode,found:false,cacheEvidence:{read:'missing'}},firstSeenBodyTs:jan200});
+const visibleB210=row=>b210.classifyUsageVisibility210(row,jan200+30000);
+test('T814 X3 conversational messages override media-like substrings',()=>{
+  for(const model of ['influx-chat','talk-whisper-demo','abge-chat','image-bge-conversation']){
+    const body=JSON.stringify({model,messages:[{role:'user',content:'hello'}]});
+    assert.equal(core.classifyFetchLogEntry(body,'https://example.org/v1/chat/completions',[],{}).kind,'llm');
+  }
+});
+test('T815 X3 contents schema survives model ambiguity',()=>{
+  const body={contents:[{role:'user',parts:[{text:'hello'}]}]};
+  assert.equal(b210.detectNonChatMediaType(body,body,'','influx-chat'),null);
+  assert.equal(b210.detectNonChatMediaType({},{} ,'','flux-pro'),'image');
+});
+test('T816 X3 definite media routes win even with spoofed chat keys',()=>{
+  for(const [path,kind] of [['/audio/speech','audio'],['/images/generations','image'],['/embeddings','embedding'],
+    ['/moderations','moderation'],['/rerank','rerank'],[':countTokens','count_tokens']])
+    assert.equal(b210.detectNonChatMediaType(null,{messages:[{role:'user',content:'chat'}]},path,'influx-chat'),kind);
+});
+test('T817 X4 exact opaque markers include both Streamed forms',()=>{
+  for(const marker of ['Streamed','"Streamed"','Streaming','Streamed Fetch']) {
+    assert.ok(b210.isOpaqueStreamMarker(marker));
+    assert.equal(core.parseResponseUsage(marker).mode,'stream_opaque');
+  }
+  assert.ok(!b210.isOpaqueStreamMarker('{"content":"Streamed"}'));
+});
+test('T818 R13 pending display ends at exact deadline',()=>{
+  const row=usageB210('stream_opaque');
+  assert.equal(b210.classifyUsageVisibility210(row,jan200+24999).code,'pending');
+  assert.equal(b210.classifyUsageVisibility210(row,jan200+25000).code,'host_opaque');
+});
+for(const [id,mode,code,copy] of [
+  [819,'stream_opaque','host_opaque','호스트가 스트리밍 응답을 공개하지 않았습니다.'],
+  [820,'empty','response_absent','요청 기록에 응답이 없습니다.'],
+  [821,'sse_no_usage','sse_usage_absent','스트리밍 응답에 사용량이 없습니다.'],
+  [822,'measured_json','read_counter_absent','제공자가 캐시 읽기 토큰을 제공하지 않았습니다.']
+])test('T'+id+' R13 '+code,()=>{
+  const v=visibleB210(usageB210(mode));
+  assert.equal(v.code,code);assert.equal(v.label,copy);
+});
+test('T823 R13 invalid evidence cannot appear as zero',()=>{
+  const row=sample200(100,0);
+  row.usage.cacheEvidence={read:'invalid'};
+  assert.equal(visibleB210(row).code,'invalid_counter');
+});
+test('T824 R13 partial window distinguished from full measurement',()=>{
+  assert.equal(visibleB210({...sample200(),windowSaturated:true}).code,'partial_window');
+  assert.equal(visibleB210(sample200()).code,'measured');
+});
+test('T825 R13 reported zero survives Simple projection',()=>{
+  const row=sample200(200,0);
+  assert.equal(core.buildSimpleDashboardModel({entry:row,nowMs:jan200,policy210:true}).visibility210.code,'measured_zero');
+});
+test('T826 X1 merge concurrent waves preserves strongest live event and retry',()=>{
+  const queued=b210.mergeScan210({wave:3,retryIfOpaque:true,silent:true},{wave:0,silent:true});
+  assert.equal(queued.wave,3);assert.equal(queued.retryIfOpaque,true);
+  assert.equal(b210.mergeScan210(queued,{wave:4}).wave,4);
+});
+test('T827 X2 one response parse per slot revision within a scan',()=>{
+  const st=core.createSessionStore(),log=gemLog100();
+  ctxB210.parses=0;
+  const api={};vm.runInNewContext(rawSource.replace('  const CoreAPI = {','  globalThis.ingest=ingestFetchLogs; const CoreAPI = {')
+    .replace('function parseResponseUsage(rawResponse) {','function parseResponseUsage(rawResponse) { globalThis.parses++;'),api);
+  api.parses=0;
+  api.ingest(st,[{...log,response:'Streamed'}],room100,{nowMs:epoch100,chatObj:chat100()});
+  assert.equal(api.parses,1);
+  api.ingest(st,[log],room100,{nowMs:epoch100+1000,chatObj:chat100()});
+  assert.equal(api.parses,2);
+  assert.equal(st.mainHistory[0].usage.cachedTokens,20000);
+  assert.ok(!('usageCache' in st));
+});
+const mediaB210=i=>({url:'https://example.org/v1/images/generations',status:200,body:JSON.stringify({prompt:'draw '+i}),response:'{}',timestamp:epoch100+i});
+test('T828 R13 twentieth chat slot remains visible behind nineteen media requests',()=>{
+  const st=core.createSessionStore();
+  scan100(st,[...Array.from({length:19},(_,i)=>mediaB210(i+1)),gemLog100(b100,epoch100,sys100,{response:'Streamed'})]);
+  const c=st.diagnostics.coverage210;
+  assert.deepEqual([c.rawSlots,c.chatSlots,c.nonChatSlots,c.unknownSlots,c.unresolvedChatSlots],[20,1,19,0,1]);
+  assert.ok(c.saturated && c.possibleMissingLogs);
+  assert.equal(c.oldestObservedAgeMs,10000);
+  const sse=core.createSessionStore();
+  scan100(sse,[gemLog100(b100,epoch100,sys100,{response:'data: {"choices":[]}\n\ndata: [DONE]'})]);
+  assert.equal(sse.diagnostics.coverage210.unresolvedChatSlots,1);
+});
+test('T829 R13 empty and unknown slots reset coverage without inventing chats',()=>{
+  const st=core.createSessionStore();
+  scan100(st,[{body:'{}',response:'',url:'https://example.org/other'}]);
+  assert.equal(st.diagnostics.coverage210.unknownSlots,1);
+  scan100(st,[]);assert.equal(st.diagnostics.coverage210.rawSlots,0);
+});
+const matchedB210={chatKey:room100,isLikelyMain:true,roomConfidence:'matched',laneKind:'main',model:'gemini-4-carbon',format:'gemini'};
+test('T830 R11 separate accounting, body and learning authority',()=>{
+  const full=b210.resolveRoomAttribution210(matchedB210);
+  assert.ok(full.accountEligible && full.bodyEligible && full.learningEligible && !full.mutationEligible);
+  const cut=b210.resolveRoomAttribution210({...matchedB210,bodyTruncated:true});
+  assert.ok(cut.accountEligible && !cut.bodyEligible && !cut.learningEligible);
+  assert.ok(!b210.resolveRoomAttribution210({...matchedB210,isReroll:true}).learningEligible);
+});
+test('T831 R11 numeric session card cannot carry host content',()=>{
+  const row={...sample200(),model:'CANARY',estTokens:123,usageSuspicious:true,raw:'CANARY'};
+  const card=b210.numericSession210(row);
+  assert.equal(card.hitPct,null);assert.equal(card.estTokens,123);
+  assert.equal(card.label,'현재 대화와 연결된 요청으로 추정합니다. 방별 통계는 확인 후 반영됩니다.');
+  assert.doesNotMatch(JSON.stringify(card),/CANARY/);
+});
+function shortB210(patch={},lines=['ok']) {
+  const st=core.createSessionStore(),chatObj=chat100(lines);
+  scan100(st,[],{nowMs:epoch100,authorized:true,chatObj});
+  const anchor={ts:epoch100,chatKey:room100};
+  scan100(st,[gemLog100(lines,epoch100+100)],{nowMs:epoch100+500,authorized:true,chatObj,inputAnchor:anchor,...patch});
+  return st;
+}
+test('T832 R11 early short turn yields non-authoritative session projection',()=>{
+  const st=shortB210(),row=st.mainHistory[0];
+  assert.equal(row.attribution,'session_associated');
+  assert.equal(st.session210.card.promptTokens,24000);
+  assert.ok(!row.accountEligible && !row.bodyEligible && !row.learningEligible && !row.mutationEligible);
+  assert.equal(core.buildObservedEconomics(st.mainHistory,room100).eligible,0);
+});
+test('T833 R11 no input, hidden window or ambiguous input veto session linkage',()=>{
+  for(const opts of [{inputAnchor:null},{hidden:true},{inputAnchor:{ts:epoch100,chatKey:room100,multiple:true}},
+    {inputAnchor:{ts:epoch100,chatKey:'other:chat'}},{chatObj:chat100(['different'])}])
+    assert.ok(!shortB210(opts).session210);
+});
+test('T834 R11 exact greeting structure cannot become body permission',()=>{
+  const req={segments:[{role:'system',text:'frame'},{role:'model',text:'Hello\nWelcome'},{role:'user',text:'ok'}]};
+  const chat={id:'roomB',message:[{role:'char',data:'Hello\nWelcome'},{role:'user',data:'ok'}]};
+  const anchor={chatKey:room100,ts:epoch100};
+  assert.equal(b210.exactSession210(req,chat,room100,anchor,epoch100),true);
+  req.segments[1].text+='!';
+  assert.equal(b210.exactSession210(req,chat,room100,anchor,epoch100),false);
+  assert.equal(b210.resolveRoomAttribution210({...matchedB210,roomConfidence:'unresolved'},{unique:true,continuous:true,exact:true}).bodyEligible,false);
+});
+test('T835 R11 saturation, conflict and reroll suppress session associations',()=>{
+  const row={...matchedB210,roomConfidence:'unresolved'},ctx={unique:true,exact:true,continuous:true};
+  for(const patch of [{saturated:true},{conflict:true},{unique:false},{continuous:false}])
+    assert.equal(b210.resolveRoomAttribution210(row,{...ctx,...patch}).attribution,'unresolved');
+  assert.equal(b210.resolveRoomAttribution210({...row,isReroll:true},ctx).attribution,'unresolved');
+});
+await asyncTest('T836 R11 default monitor boot has no permission or body registrations',async()=>{
+  const h=harnessB210();
+  try{await h.bootSettle();assert.equal(h.getActiveReplacerCount(),0);assert.ok(!h.permRequests.includes('replacer'));}
+  finally{await h.triggerUnload();}
+  const cfg=blueConfig();
+  cfg.v2.policy210.room=probe210.roomDigest210('char1:other');
+  const other=harnessB210(cfg);
+  try{
+    await other.bootSettle();
+    assert.equal(other.getActiveReplacerCount(),0);
+    assert.ok(!other.permRequests.includes('replacer'));
+    other.setActiveRoom(0,1,'char1','other');
+    other.setChatObj(chat100(b100,'other'));
+    await other.sandbox.B.scan({silent:true,wave:1});
+    assert.equal(other.sandbox.B.room(),'char1:other');
+    assert.equal(other.getActiveReplacerCount(),1);
+  }finally{await other.triggerUnload();}
+});
+async function monitorB210(fn) {
+  const cfg=core.createDefaultAssistConfig();cfg.v2.writeShield=true;
+  const h=harnessB210(cfg);
+  try{
+    await v100Open(h,'logs');
+    h.setChatObj(chat100(['ok'],'room1'));
+    const ms=[{role:'system',content:sys100},{role:'user',content:'ok',memo:'m0'}];
+    assert.equal(await h.runBeforeRequest(ms),ms);
+    await fn(h,h.sandbox.B,ms);
+  }finally{await h.triggerUnload();}
+}
+await asyncTest('T837 R11 granted monitor-only hook binds unique short request',()=>monitorB210(async(h,api)=>{
+  assert.equal(api.receipts.get(key210).length,1);
+  await logs210(h,[gemLog100(['ok'],jan200)]);
+  assert.equal(api.store.mainHistory[0].attribution,'unique_emit');
+  assert.equal(api.store.mainHistory[0].roomConfidence,'matched');
+  assert.ok(!api.store.mainHistory[0].mutationEligible);
+}));
+await asyncTest('T838 R11 receipt duplication and expiry never grant room authority',()=>monitorB210(async(h,api,ms)=>{
+  await h.runBeforeRequest(ms);await h.runBeforeRequest(ms);
+  assert.equal(api.receipts.get(key210).length,2);
+  await logs210(h,[gemLog100(['ok'],jan200)]);
+  assert.ok(!api.store.mainHistory[0].bodyEligible);
+  await h.advanceTime(90001);
+  await logs210(h,[gemLog100(['ok'],jan200+90001)]);
+  assert.ok(!api.store.mainHistory[0].accountEligible);
+}));
+
+const streamProofB={room:key210,requestId:'local-1',lane:'model',authoritative:true,ts:jan200,
+  model:'gpt-4o',url:'https://example.org/v1/chat/completions',streamUsage:true};
+const streamBodyB={model:'gpt-4o',messages:[{role:'user',content:'hello'}],stream:true};
+const streamReceiptB={...streamProofB,route:b210.streamRoute210(streamProofB),signature:b210.classifyStreamingBody210(streamBodyB).signature};
+const streamB=(raw=streamBodyB,patch={},pending=[streamReceiptB],breaker=b210.advanceRouteBreaker210())=>
+  b210.planStreamingUsage210(raw,{...streamProofB,...patch},pending,breaker);
+test('T839 R12 string byte conservation includes surrounding whitespace and escapes',()=>{
+  const raw=' \n{ "model":"gpt-4o", "messages":[{"role":"user","content":"he\\u006clo"}],"stream":true }\t';
+  const out=streamB(raw);
+  assert.notEqual(out,raw);
+  assert.equal(JSON.parse(out).stream_options.include_usage,true);
+  assert.equal(out.replace('"stream_options":{"include_usage":true},',''),raw);
+  assert.ok(!core.validateBodyConservation(raw,out.trim(),'stream'));
+});
+test('T840 R12 object insertion preserves reference graph and immutable input',()=>{
+  const raw=Object.freeze({...streamBodyB}),out=streamB(raw);
+  assert.notEqual(out,raw);
+  assert.equal(out.messages,raw.messages);
+  assert.ok(!Object.hasOwn(raw,'stream_options'));
+  assert.ok(core.validateBodyConservation(raw,out,'stream'));
+  assert.ok(!core.validateBodyConservation(raw,{...out,extra:true},'stream'));
+});
+test('T841 R12 all existing stream options are respected',()=>{
+  for(const value of [null,false,{},undefined,{include_usage:false}]) {
+    const x={...streamBodyB,stream_options:value};
+    assert.equal(streamB(x),x);
+  }
+});
+test('T842 R12 duplicate and escaped root members are rejected',()=>{
+  for(const insert of ['"stream":false,','"\\u0073tream":false,','"stream_options":null,']){
+    const raw=JSON.stringify(streamBodyB).replace('{','{'+insert);
+    assert.equal(streamB(raw),raw);
+  }
+});
+test('T843 R12 foreign API formats and wrappers remain unchanged',()=>{
+  for(const k of ['input','contents','generationConfig','anthropic_version','system','request','body','payload','data','cache_control']){
+    const raw={...streamBodyB,[k]:{}};
+    assert.equal(streamB(raw),raw);
+  }
+});
+test('T844 R12 HTTPS chat-completions route proof is mandatory',()=>{
+  for(const url of ['http://example.org/v1/chat/completions','https://example.org/v1/responses','https://example.org/v1/messages',
+    'https://example.org/../chat/completions','https://example.org.evil/v1/chat/completions','https://example.org/v1/embeddings'])
+    assert.equal(streamB(streamBodyB,{url}),streamBodyB);
+});
+test('T845 R12 missing policy or authority is an exact no-op',()=>{
+  for(const patch of [{streamUsage:false},{authoritative:false},{lane:'otherAx'},{room:'other:room'},{requestId:''},{model:'gpt-4.1'}])
+    assert.equal(streamB(streamBodyB,patch),streamBodyB);
+});
+test('T846 R12 stale, future, ambiguous or missing receipts fail closed',()=>{
+  for(const pending of [[],[streamReceiptB,streamReceiptB],[{...streamReceiptB,ts:jan200-30000}],
+    [{...streamReceiptB,ts:jan200+1}],[{...streamReceiptB,fallback:true}]])
+    assert.equal(streamB(streamBodyB,{},pending),streamBodyB);
+  assert.notEqual(streamB(streamBodyB,{ts:jan200+29999}),streamBodyB);
+});
+test('T847 R12 fingerprint covers all roles and messages',()=>{
+  for(const messages of [[{role:'user',content:'hallo'}],[{role:'system',content:'pre'},...streamBodyB.messages],
+      [{role:'assistant',content:'hello'}]]){
+    const x={...streamBodyB,messages};
+    assert.equal(streamB(x),x);
+  }
+});
+test('T848 R12 nonstream, malformed and nondata inputs pass through',()=>{
+  for(const x of [null,'{','[]',{...streamBodyB,stream:1},{...streamBodyB,stream:false},{...streamBodyB,messages:[]}])
+    assert.equal(streamB(x),x);
+});
+const injectB=(prev,route='a')=>b210.advanceRouteBreaker210(prev,{ts:jan200,requestId:'q',route,inject:true});
+const resultB=(s,status,patch={})=>b210.advanceRouteBreaker210(s,{ts:jan200+1,requestId:'q',status,...patch});
+test('T849 R12 first 400 or 422 permanently opens that session route',()=>{
+  for(const code of [400,422]){
+    const failed=resultB(injectB(),code);
+    assert.equal(failed.routes.get('a'),'OPEN');
+    assert.equal(injectB(failed).pending,null);
+    assert.ok(injectB(failed,'b').pending);
+  }
+});
+test('T850 R12 timeout and ambiguity suspend even without HTTP status',()=>{
+  for(const patch of [{ts:jan200+120000},{uncertain:true}]){
+    const s=resultB(injectB(),200,patch);
+    assert.equal(s.routes.get('a'),'SUSPENDED');assert.equal(s.pending,null);
+  }
+});
+test('T851 R12 unrelated result cannot resolve a flight or admit a concurrent route',()=>{
+  const s=resultB(injectB(),200,{requestId:'unknown'});
+  assert.equal(injectB(s,'b').pending.route,'a');
+  assert.equal(resultB(s,200).pending,null);
+});
+test('T852 R12 success closes, other errors suspend until a clean session',()=>{
+  assert.equal(resultB(injectB(),204).routes.get('a'),'CLOSED');
+  assert.equal(resultB(injectB(),503).routes.get('a'),'SUSPENDED');
+  assert.equal(b210.advanceRouteBreaker210().routes.size,0);
+});
+test('T853 R12 route capacity never evicts an open failure',()=>{
+  let state=resultB(injectB(),400);
+  for(let i=0;i<40;i++)state=resultB(injectB(state,'r'+i),200);
+  assert.equal(state.routes.size,32);
+  assert.equal(state.routes.get('a'),'OPEN');
+});
+test('T854 R12 route and model digests isolate models and omit query bytes',()=>{
+  const route=b210.streamRoute210(streamProofB);
+  assert.match(route,/^[0-9a-f]{128}$/);
+  assert.notEqual(route,b210.streamRoute210({...streamProofB,model:'another'}));
+  assert.equal(route,b210.streamRoute210({...streamProofB,url:streamProofB.url+'?test=1'}));
+  assert.equal(route,b210.streamRoute210({...streamProofB,url:streamProofB.url+'/'}));
+  for(const host of ['ai.googleapis.com:443','api.anthropic.com','anthropic.com'])
+    assert.equal(b210.streamRoute210({...streamProofB,url:'https://'+host+'/v1/chat/completions'}),null);
+});
+async function withStreamB(fn) {
+  const cfg=cfg210();
+  cfg.v2.autopilot=false;cfg.v2.writeShield=true;cfg.v2.policy210.streamUsage=true;
+  const h=harnessB210(cfg),api=h.sandbox.Risuai;
+  const adapter={proof:{...streamProofB},added:0,removed:0};
+  api.registerBodyIntercepter=async cb=>{adapter.body=cb;adapter.added++;return {id:'unified'};};
+  api.unregisterBodyIntercepter=async id=>{assert.equal(id,'unified');adapter.removed++;};
+  const add=api.addRisuReplacer.bind(api);
+  api.addRisuReplacer=(kind,fn)=>add(kind,(ms,lane)=>fn(ms,lane,adapter.proof));
+  try{
+    await v100Open(h,'logs');
+    await h.runBeforeRequest(streamBodyB.messages);
+    await fn(h,h.sandbox.B,adapter);
+  }finally{await h.triggerUnload();}
+  assert.deepEqual([adapter.added,adapter.removed],[1,1]);
+}
+await asyncTest('T855 R12 unified passive two-argument and unproven three-argument callbacks',()=>withStreamB(async(h,api,a)=>{
+  assert.equal(a.body(streamBodyB,'model'),streamBodyB);
+  assert.equal(a.body(streamBodyB,'model',{...a.proof,authoritative:false}),streamBodyB);
+  assert.equal(api.stream().pending,null);
+}));
+await asyncTest('T856 R12 live request proof injects once then HTTP 422 opens breaker',()=>withStreamB(async(h,api,a)=>{
+  const out=a.body(streamBodyB,'model',a.proof);
+  assert.equal(out.stream_options.include_usage,true);
+  assert.equal(a.body(streamBodyB,'model',a.proof),streamBodyB);
+  await logs210(h,[{...a.proof,timestamp:jan200,status:422,body:JSON.stringify(out),response:'{}'}]);
+  assert.equal(api.stream().routes.get(streamReceiptB.route),'OPEN');
+  a.proof.requestId='local-2';
+  await h.runBeforeRequest(streamBodyB.messages);
+  assert.equal(a.body(streamBodyB,'model',a.proof),streamBodyB);
+}));
+await asyncTest('T857 R12 timeout suspends without further scans or user activity',()=>withStreamB(async(h,api,a)=>{
+  assert.notEqual(a.body(streamBodyB,'model',a.proof),streamBodyB);
+  await h.advanceTime(120000);
+  assert.equal(api.stream().pending,null);
+  assert.equal(api.stream().routes.get(streamReceiptB.route),'SUSPENDED');
+}));
+await asyncTest('T858 R12 disabling stream usage keeps Gemini dispatcher registered',()=>withStreamB(async(h,api,a)=>{
+  assert.equal(await api.act('streamUsage',api.view(),false),true);
+  assert.equal(a.removed,0);
+  assert.equal(a.body(streamBodyB,'model',a.proof),streamBodyB);
+  assert.equal(v100Saved(h).config.v2.policy210.streamUsage,false);
+}));
+
+const driftB=(id,lossPp,reason='downstream')=>({...matchedB210,treatment:'base',
+  wireFidelity:{emitSeq:id,status:'changed_after_assist',reason,lossPp}});
+test('T859 D1 repeated interference requires two of the latest three compatible requests',()=>{
+  const rows=[driftB(4,5),driftB(3,4.9),driftB(2,0),driftB(1,40)];
+  assert.equal(b210.evaluateTrailingInterference210(rows,room100).trigger,false);
+  rows[2]=driftB(2,5);
+  assert.equal(b210.evaluateTrailingInterference210(rows,room100).trigger,true);
+});
+test('T860 D1 new LTM counts but foreign model, reroll and truncation cannot add strikes',()=>{
+  const hit=driftB(2,0,'ltm_like');
+  assert.equal(b210.evaluateTrailingInterference210([hit,hit],room100).trigger,false);
+  for(const patch of [{model:'other'},{isReroll:true},{bodyTruncated:true},{roomConfidence:'unresolved'},{treatment:'off'}])
+    assert.equal(b210.evaluateTrailingInterference210([hit,{...driftB(1,20),...patch}],room100).trigger,false);
+  assert.ok(b210.evaluateTrailingInterference210([hit,driftB(1,9)],room100).trigger);
+});
+test('T861 X6 equal-length replacement changes full structural hash and records loss',()=>{
+  const messages=[{role:'system',content:'One text'},{role:'user',content:'same last user message'}];
+  const emit=core.buildAssistEmitFingerprint(messages,{ts:jan200,chatKey:room100,originalMessages:messages,appliedModules:[]});
+  emit.expectedPrefix=95;
+  const row={...matchedB210,ts:jan200,segments:[{role:'system',text:'Two text'},{role:'user',text:messages[1].content}],diff:{prefixMatchPct:60}};
+  const wire=core.compareWireFidelity(emit,row);
+  assert.equal(wire.status,'changed_after_assist');
+  assert.equal(wire.lossPp,35);
+  row.segments[0].text='One text';
+  assert.equal(core.compareWireFidelity(emit,row).status,'consistent');
+});
+const healthB=(treatment,p=100,r=20,prefix=70)=>({...matchedB210,...sample200(p,r,prefix),estTokens:p,treatment});
+const historyB=()=>[healthB('overlay',800,800),healthB('overlay',100,0),healthB('overlay',100,0),
+  healthB('base'),healthB('base'),healthB('base')];
+test('T862 D2 before and after are input-token weighted',()=>{
+  const h=b210.buildRoomHealth210(historyB(),room100);
+  assert.equal(h.after.hitPct,80);assert.equal(h.before.hitPct,20);assert.equal(h.deltaPp,60);
+  assert.equal(h.after.tokens,1000);
+});
+test('T863 D2 three rows per treatment mandatory and rerolls isolated',()=>{
+  const rows=historyB();
+  rows[1].isReroll=true;
+  const h=core.buildObservedEconomics(rows,room100,{policy210:true}).health210;
+  assert.equal(h.after.measured,2);assert.equal(h.deltaPp,null);
+  assert.equal(h.before.hitPct,20);
+});
+test('T864 D2 structure-only evidence cannot fabricate hits or reported USD',()=>{
+  const rows=historyB();
+  for(const row of rows)row.usage={found:false,cacheEvidence:{read:'missing'}};
+  const h=b210.buildRoomHealth210(rows,room100);
+  assert.equal(h.before.prefixPct,70);assert.equal(h.before.hitPct,null);
+  assert.equal(h.after.reportedUsd,null);assert.equal(h.deltaPp,null);
+});
+test('T865 D2 confirmed spend excludes incomplete groups',()=>{
+  const rows=historyB();
+  rows.forEach(r=>r.usage.reportedCostUsd=0.5);
+  delete rows[1].usage.reportedCostUsd;
+  const h=b210.buildRoomHealth210(rows,room100);
+  assert.equal(h.before.reportedUsd,1.5);assert.equal(h.after.reportedUsd,null);
+});
+test('T866 D2 single highest priority safety fix preserves remaining settings',()=>{
+  const cfg=config100({quantizedWindow:true,genericTailStrip:true,systemFreeze:true});
+  cfg.ltmStrategy='tail';
+  const rec=core.deriveAssistRecommendations({prompt:{hostContextCut:true}},
+    {policy210:true,modelKnown:true,roomVerified:true,measured:true,deadzoneCount:3},cfg);
+  assert.equal(rec.changes.length,1);
+  assert.equal(rec.prescription210.key,'quantizedWindow');
+  assert.equal(core.applyAssistRecommendation(cfg,rec).config.modules.systemFreeze,true);
+});
+const forecastB=patch=>b210.forecastQuantizedWindow210({L:10000,g:250,model:'gemini-4-neon',format:'gemini',
+  route:'developer',messages:50,...patch});
+test('T867 D3 analytical reference and discrete grid use 32 turns',()=>{
+  const f=forecastB();
+  assert.ok(f.available && f.recommendationOnly);
+  assert.equal(f.reference,Math.sqrt(48*10000*250));
+  assert.equal(f.turns,32);
+  assert.deepEqual(Array.from(f.choices,x=>x.pct),[15,20,25,30]);
+});
+test('T868 D3 independently calculated 20 percent rebuild and read costs',()=>{
+  const f=forecastB();
+  const c=f.choices.find(v=>v.pct===20);
+  assert.equal(c.cuts,4);
+  assert.equal(c.cost,4*(8250*1.25+7*250*1.25+7*9000*0.05));
+  assert.equal(f.choices.find(v=>v.pct===f.recommendedPct).cost,Math.min(...f.choices.map(v=>v.cost)));
+});
+test('T869 D3 provider, rewind, external memory and cut vetoes',()=>{
+  for(const patch of [{route:'proxy'},{model:'other'},{format:'openai'},{externalLtm:true},{hostCut:true},{rewind:true},{g:0},{messages:3}])
+    assert.equal(forecastB(patch).available,false);
+});
+test('T870 D3 four-message floor can change optimal cost or suppress all choices',()=>{
+  assert.equal(forecastB({protectedTokens:10001}).available,false);
+  assert.ok(forecastB({protectedTokens:9900}).choices.every(c=>c.cuts===32));
+});
+test('T871 D4 clean preflight returns a preliminary balanced A without script authority',()=>{
+  const report=core.scanMegaBotPreflight({entries:[],policy210:true});
+  assert.equal(report.modulesInspected,false);
+  const score=report.compatibility210;
+  assert.deepEqual([score.score,score.grade,score.recommendation,score.label],[100,'A','균형','예비 등급']);
+});
+test('T872 D4 severe aggregate risks clamp at zero and recommend safe',()=>{
+  const s=b210.buildCompatibilityScore210({rolling:2,editRequest:3,npcFilter:1,rolls:50,duplicateBuckets:1,largeStatic:1,phiChars:5000});
+  assert.deepEqual([s.score,s.grade,s.recommendation],[0,'F','안전']);
+  assert.equal(s.deductions.length,7);
+});
+test('T873 D4 grade boundaries and deterministic fixed deductions',()=>{
+  for(const [report,grade,profile] of [[{rolls:100},'A','balanced'],[{editRequest:1},'B','balanced'],
+    [{rolling:1},'C','balanced'],[{rolling:1,rolls:1},'D','safe'],[{rolling:1,editRequest:1},'E','safe']]){
+    const s=b210.buildCompatibilityScore210(report);
+    assert.deepEqual([s.grade,s.profile],[grade,profile]);
+  }
+});
+test('T874 X8 verified module lore cannot imply inspection of external scripts',()=>{
+  const r=core.scanMegaBotPreflight({policy210:true,moduleLoreVerified:true,entries:[{content:'{{roll}}'}]});
+  const s=r.compatibility210;
+  assert.ok(s.moduleLoreVerified && !s.moduleScriptsInspected && s.partial);
+  assert.equal(r.modulesInspected,false);assert.equal(s.score,90);
+});
+test('T875 D4 bounded script data scan rejects getters and oversized scripts',()=>{
+  let calls=0;
+  const r=core.scanMegaBotPreflight({entries:[],policy210:true,scripts:[{get code(){calls++;return 'danger';}},'x'.repeat(262145)]});
+  assert.equal(calls,0);assert.equal(r.scripts,0);assert.ok(r.partial && r.compatibility210.partial);
+});
+await asyncTest('T876 D2 dashboard prescription and full snapshot undo preserve policy and expert settings',async()=>{
+  const cfg=config100({genericTailStrip:true,systemFreeze:true});
+  cfg.v2.policy210=policy210('max');cfg.windowChunkPct=25;
+  const h=harnessB210(cfg);
+  try{
+    await v100Open(h,'logs');
+    await logs210(h,[gemLog100(b100,jan200)]);
+    const api=h.sandbox.B,before=api.view();
+    assert.equal(before.prescription.key,'systemFreeze');
+    assert.ok(await api.act('apply',before));
+    assert.equal(v100Saved(h).config.modules.systemFreeze,false);
+    assert.equal(await api.act('undo',before),false);
+    assert.ok(await api.act('undo',api.view()));
+    assert.deepEqual(v100Saved(h).config,core.normalizeAssistConfig(cfg));
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T877 D2 stale evidence, room drift and storage failure block dashboard changes',async()=>{
+  const h=harnessB210(blueConfig());
+  try{
+    await v100Open(h,'logs');
+    const api=h.sandbox.B,start=api.view();
+    assert.equal(await api.act('profile',{...start,evidenceDigest:'bad'},'max'),false);
+    h.setFailPluginStorageSetReturnFalse(true);
+    assert.equal(await api.act('profile',start,'max'),false);
+    assert.equal(api.view().profile,'balanced');
+    h.setFailPluginStorageSetReturnFalse(false);
+    h.setActiveRoom(0,1,'char1','other');
+    h.setChatObj(chat100(b100,'other'));
+    assert.equal(await api.act('profile',start,'max'),false);
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T878 UI policy action preserves disabled Simple master and revision invalidation',async()=>{
+  const h=harnessB210(blueConfig());
+  try{
+    await v100Open(h,'logs');
+    const api=h.sandbox.B,view=api.view();
+    assert.ok(await api.act('profile',view,'safe'));
+    assert.equal(await api.act('smartYield',view,true),false);
+    assert.ok(await api.act('smartYield',api.view(),true));
+    const saved=v100Saved(h);
+    assert.equal(saved.config.enabled,false);
+    assert.equal(saved.config.v2.policy210.profile,'safe');
+    assert.ok(saved.config.v2.policy210.smartYield);
+    assert.doesNotMatch(JSON.stringify(api.view()),/char1:room1|notebook|https:|gemini-4-carbon/);
+  }finally{await h.triggerUnload();}
+});
+
+// v2.1.0 Slice U1-U3: UI, A11y, empty-room guard, storage races & privacy canaries (T879-T902)
+function harnessUi210(config, opts = {}) {
+  const run = vm.runInNewContext;
+  try {
+    vm.runInNewContext = (src, ...args) => run(
+      src.replace(
+        '    await loadAssistStorage();',
+        '    globalThis.U210={store,view:dashboardProjection210,act:dashboardAction210,pilots,roomPilot,yieldFailures210,megaReports,renderDashboard,getBreaker:()=>streamBreaker210,setBreaker:b=>{streamBreaker210=b;},getWarm:()=>warmStatus210}; await loadAssistStorage();'
+      ),
+      ...args
+    );
+    const h = createUxHarness({
+      startNow: opts.startNow ?? jan200,
+      initialArgs: { show_floating: 'off' },
+      trackPermCalls: true,
+      chaId: opts.chaId ?? 'char1',
+      chatId: opts.chatId ?? 'room1',
+      chatObj: opts.chatObj !== undefined ? opts.chatObj : chat100(b100, opts.chatId ?? 'room1'),
+      initialPluginStorage: opts.rawStorage !== undefined
+        ? { [storage096]: opts.rawStorage }
+        : (config ? { [storage096]: JSON.stringify({ schemaVersion: 1, config, chatStates: {} }) } : {}),
+      initialSafeLocalStorage: opts.blue === undefined ? {} : { [blueKey]: opts.blue },
+      fetchLogs: opts.fetchLogs || [],
+    });
+    if (opts.denyReplacerPerm) {
+      h.Risuai.requestPluginPermission = async () => false;
+      h.Risuai.addRisuReplacer = async () => { throw new Error('denied'); };
+    }
+    return h;
+  } finally {
+    vm.runInNewContext = run;
+  }
+}
+async function openExpertAssist210(h) {
+  await h.bootSettle();
+  await h.openDashboard();
+  await h.flushMicrotasks(80);
+  if (h.mockDocument.querySelector('.ag-modal')?.getAttribute('data-view') === 'simple') {
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+  }
+  await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+  await h.flushMicrotasks(80);
+}
+function makeMeasuredGemRow210(seq, ts, treatment, promptTokens, cachedTokens, reportedCostUsd, extra = {}) {
+  return {
+    id: 'row_' + seq,
+    _seq: seq,
+    _usageRevision: 1,
+    timestamp: ts,
+    firstSeenBodyTs: ts,
+    rawTs: ts,
+    model: 'gemini-4-carbon',
+    format: 'gemini',
+    route: 'developer',
+    chatKey: key210,
+    roomConfidence: 'matched',
+    isLikelyMain: true,
+    isError: false,
+    isReroll: false,
+    treatment,
+    estTokens: promptTokens,
+    usage: {
+      found: true,
+      mode: 'measured',
+      promptTokens,
+      cachedTokens,
+      outputTokens: 120,
+      hitPct: promptTokens > 0 ? (100 * cachedTokens) / promptTokens : 0,
+      reportedCostUsd,
+      cacheEvidence: { read: 'reported' },
+    },
+    diff: { prefixMatchPct: 92.5, shiftedFront: false },
+    ...extra,
+  };
+}
+
+await asyncTest('T879 U1 empty-room null guard prevents dashboardProjection210 crash and renders Simple View cleanly', async () => {
+  const h = harnessUi210(null, { chatId: 'room_empty', fetchLogs: [], chatObj: { id: 'room_empty', chaId: 'char1', message: [] } });
+  try {
+    h.setActiveRoom(0, 0, 'char1', 'room_empty');
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    const proj = h.sandbox.U210.view();
+    assert.equal(proj.visibility.code, 'response_absent');
+    assert.equal(proj.session, null);
+    assert.equal(proj.forecast.available, false);
+    assert.equal(h.mockDocument.getElementById('ag-v2-onboard')?.textContent, '이 방에서 한 턴 대화하면 캐시 상태를 확인할 수 있어요.');
+    assert.equal(h.mockDocument.getElementById('ag-v210-profile')?.value, 'balanced');
+    assert.ok(h.mockDocument.getElementById('ag-v210-summary'));
+    assert.equal(h.mockDocument.getElementById('ag-v210-vis-badge')?.textContent, '응답 없음');
+    assert.equal(h.mockDocument.getElementById('ag-v210-warm-badge')?.textContent, '콜드 관측');
+    assert.equal(h.mockDocument.getElementById('ag-v210-session-card'), null);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T880 U1 Simple View 3-tier profile selector saves via dashboardAction210, syncs DOM, toasts & rejects invalid value', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    const sel = h.mockDocument.getElementById('ag-v210-profile');
+    assert.equal(sel.value, 'balanced');
+    await sel.dispatch('change', { value: 'max' });
+    await h.flushMicrotasks(120);
+    assert.equal(h.mockDocument.getElementById('ag-v210-profile').value, 'max');
+    assert.equal(v100Saved(h).config.v2.policy210.profile, 'max');
+    assert.equal(v100Saved(h).config.enabled, false);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /최대적중/);
+    // Negative control: invalid profile value is rejected and UI stays at max
+    await h.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'turbo_invalid' });
+    await h.flushMicrotasks(120);
+    assert.equal(v100Saved(h).config.v2.policy210.profile, 'max');
+    assert.equal(h.mockDocument.getElementById('ag-v210-profile').value, 'max');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T881 U1 visibility summary distinguishes host_opaque vs read_counter_absent vs measured_zero vs measured', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    const u = h.sandbox.U210;
+    const baseTs = jan200 - 40000;
+    const cases = [
+      { row: { ...makeMeasuredGemRow210(1, baseTs, 'base', 5000, 0, null), usage: { found: false, mode: 'stream_opaque', cacheEvidence: { read: 'missing' } } }, badge: '호스트 스트리밍 미제공', line: /스트리밍 응답을 공개하지/ },
+      { row: { ...makeMeasuredGemRow210(2, baseTs, 'base', 5000, 0, null), usage: { found: true, mode: 'measured', promptTokens: 5000, cachedTokens: null, hitPct: null, cacheEvidence: { read: 'missing' } } }, badge: '카운터 미제공', line: /캐시 읽기 토큰을 제공하지/ },
+      { row: makeMeasuredGemRow210(3, baseTs, 'base', 5000, 0, null), badge: '실측 0%', line: /0토큰이 확인/ },
+      { row: makeMeasuredGemRow210(4, baseTs, 'base', 5000, 4200, null), badge: '실측 확인', line: /캐시 읽기 토큰이 확인/ },
+    ];
+    for (const c of cases) {
+      u.store.mainHistory = [c.row];
+      u.renderDashboard();
+      assert.equal(h.mockDocument.getElementById('ag-v210-vis-badge')?.textContent, c.badge);
+      assert.match(h.mockDocument.getElementById('ag-v210-vis-line')?.textContent || '', c.line);
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T882 U1 structural channel renders estimated prefix badge without mislabeling as measured + active overlay count', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    const u = h.sandbox.U210;
+    u.pilots.set(key210, {
+      ...u.roomPilot(key210),
+      phase: 'TRIAL',
+      channel: 'structural',
+      accepted: ['multiSection', 'loreOrderStabilization'],
+      trial: 'historyProtection',
+    });
+    u.renderDashboard();
+    const chBadge = h.mockDocument.getElementById('ag-v210-channel-badge');
+    assert.equal(chBadge?.textContent, '프리픽스 구조 검증(추정)');
+    assert.doesNotMatch(chBadge?.textContent || '', /실측/);
+    const ovBadge = h.mockDocument.getElementById('ag-v210-overlay-badge');
+    assert.match(ovBadge?.textContent || '', /누적 보정 2종/);
+    assert.match(ovBadge?.textContent || '', /과거 대화 상태 분리/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T883 U1 warm status badge distinguishes cold vs warmPlan vs RAM-only on corrupt device store', async () => {
+  const hWarm = harnessUi210(blueConfig(), { blue: blueDB(blueEntry()) });
+  try {
+    await hWarm.bootSettle();
+    await hWarm.openDashboard();
+    await hWarm.flushMicrotasks(80);
+    assert.equal(hWarm.mockDocument.getElementById('ag-v210-warm-badge')?.textContent, '콜드 관측');
+    hWarm.sandbox.U210.getWarm().set(key210, 'warmPlan');
+    hWarm.sandbox.U210.renderDashboard();
+    assert.equal(hWarm.mockDocument.getElementById('ag-v210-warm-badge')?.textContent, '웜 스타트');
+  } finally { await hWarm.triggerUnload(); }
+
+  const hCorrupt = harnessUi210(blueConfig(), { blue: '{broken_json' });
+  try {
+    await hCorrupt.bootSettle();
+    await hCorrupt.openDashboard();
+    await hCorrupt.flushMicrotasks(80);
+    assert.equal(hCorrupt.mockDocument.getElementById('ag-v210-warm-badge')?.textContent, 'RAM 전용');
+  } finally { await hCorrupt.triggerUnload(); }
+});
+
+await asyncTest('T884 U1 high-confidence session linkage card renders closed-schema metrics only and hides on expiry or foreign room', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    const u = h.sandbox.U210;
+    u.store.session210 = {
+      key: key210,
+      at: h.sandbox.Date.now(),
+      card: {
+        attribution: 'session_associated',
+        label: '현재 대화와 연결된 요청으로 추정합니다. 방별 통계는 확인 후 반영됩니다.',
+        promptTokens: 6400,
+        hitPct: 75.5,
+        prefixMatchPct: 98.2,
+        estTokens: 6200,
+      },
+    };
+    u.renderDashboard();
+    const card = h.mockDocument.getElementById('ag-v210-session-card');
+    assert.ok(card);
+    assert.match(card.textContent, /현재 대화와 연결된 요청으로 추정합니다\. 방별 통계는 확인 후 반영됩니다\./);
+    assert.match(card.textContent, /6,400 tok/);
+    assert.match(card.textContent, /75\.5%/);
+    assert.match(card.textContent, /98\.2%/);
+    assert.doesNotMatch(card.textContent, /char1:room1/);
+    // Negative control 1: expired after >90s
+    u.store.session210.at = h.sandbox.Date.now() - 95000;
+    u.renderDashboard();
+    assert.equal(h.mockDocument.getElementById('ag-v210-session-card'), null);
+    // Negative control 2: foreign room key
+    u.store.session210 = { key: 'char1:other', at: h.sandbox.Date.now(), card: u.store.session210.card };
+    u.renderDashboard();
+    assert.equal(h.mockDocument.getElementById('ag-v210-session-card'), null);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T885 U2 Expert v2.1 control toggles save warm and smartYield without enabling persistent master', async () => {
+  const cfg = cfg210();
+  cfg.v2.policy210.room = probe210.roomDigest210(key210);
+  const h = harnessUi210(cfg);
+  try {
+    await openExpertAssist210(h);
+    assert.equal(h.mockDocument.getElementById('ag-v210-warm')?.checked, false);
+    assert.equal(h.mockDocument.getElementById('ag-v210-smart-yield')?.checked, false);
+    await h.mockDocument.getElementById('ag-v210-warm').dispatch('change', { checked: true });
+    await h.flushMicrotasks(120);
+    assert.equal(h.mockDocument.getElementById('ag-v210-warm').checked, true);
+    assert.equal(v100Saved(h).config.v2.policy210.warm, true);
+    assert.match(h.mockDocument.getElementById('ag-toast-slot').innerHTML, /로컬 웜 스타트: ON/);
+
+    await h.mockDocument.getElementById('ag-v210-smart-yield').dispatch('change', { checked: true });
+    await h.flushMicrotasks(120);
+    assert.equal(h.mockDocument.getElementById('ag-v210-smart-yield').checked, true);
+    assert.equal(v100Saved(h).config.v2.policy210.smartYield, true);
+    assert.equal(v100Saved(h).config.enabled, false);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T886 U2 streamUsage toggle persists when replacer granted and reverts checkbox when permission denied', async () => {
+  const hOk = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(hOk);
+    await hOk.mockDocument.getElementById('ag-v210-stream-usage').dispatch('change', { checked: true });
+    await hOk.flushMicrotasks(120);
+    assert.equal(hOk.mockDocument.getElementById('ag-v210-stream-usage').checked, true);
+    assert.equal(v100Saved(hOk).config.v2.policy210.streamUsage, true);
+  } finally { await hOk.triggerUnload(); }
+
+  const cfgOff = cfg210();
+  cfgOff.v2.autopilot = false;
+  cfgOff.v2.policy210.room = '';
+  const hDeny = harnessUi210(cfgOff, { denyReplacerPerm: true });
+  try {
+    await openExpertAssist210(hDeny);
+    await hDeny.mockDocument.getElementById('ag-v210-stream-usage').dispatch('change', { checked: true });
+    await hDeny.flushMicrotasks(120);
+    assert.equal(hDeny.mockDocument.getElementById('ag-v210-stream-usage').checked, false);
+    assert.equal(hDeny.sandbox.U210.view().streamUsage, false);
+    assert.match(hDeny.mockDocument.getElementById('ag-toast-slot').innerHTML, /권한 또는 저장소/);
+  } finally { await hDeny.triggerUnload(); }
+});
+
+await asyncTest('T887 U2 streamStates breaker summary reflects standby, pending, OPEN and CLOSED states', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(h);
+    const u = h.sandbox.U210;
+    assert.match(h.mockDocument.getElementById('ag-v210-stream-breaker')?.textContent || '', /대기 중/);
+    u.setBreaker({ pending: { id: 'req1', route: 'r1', ts: jan200 }, routes: new Map() });
+    u.renderDashboard();
+    assert.match(h.mockDocument.getElementById('ag-v210-stream-breaker')?.textContent || '', /확인 대기 중/);
+    u.setBreaker({ pending: null, routes: new Map([['r1', 'OPEN']]) });
+    u.renderDashboard();
+    assert.match(h.mockDocument.getElementById('ag-v210-stream-breaker')?.textContent || '', /열림 1개 경로/);
+    u.setBreaker({ pending: null, routes: new Map([['r1', 'CLOSED']]) });
+    u.renderDashboard();
+    assert.match(h.mockDocument.getElementById('ag-v210-stream-breaker')?.textContent || '', /정상 \(확인 경로 1개\)/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T888 U2 20-slot coverage badge renders slot counts, saturation and missing-log warning cleanly', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(h);
+    const u = h.sandbox.U210;
+    u.store.diagnostics.coverage210 = { rawSlots: 0, chatSlots: 0, nonChatSlots: 0, saturated: false, possibleMissingLogs: false };
+    u.renderDashboard();
+    assert.match(h.mockDocument.getElementById('ag-v210-coverage')?.textContent || '', /수집 창 0\/20슬롯/);
+    u.store.diagnostics.coverage210 = { rawSlots: 20, chatSlots: 4, nonChatSlots: 16, saturated: true, possibleMissingLogs: true };
+    u.renderDashboard();
+    const covText = h.mockDocument.getElementById('ag-v210-coverage')?.textContent || '';
+    assert.match(covText, /수집 창 20\/20슬롯 · 대화 4 · 비대화 16/);
+    assert.match(covText, /창 포화/);
+    assert.match(covText, /누락 가능/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T889 U2 D1 trailing interference card renders clean standby, repeated conflict warning and yieldStopped ping-pong stop', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(h);
+    const u = h.sandbox.U210;
+    assert.match(h.mockDocument.getElementById('ag-v210-interference')?.textContent || '', /정상/);
+    assert.equal(h.mockDocument.getElementById('ag-v210-yield-stopped'), null);
+    u.store.mainHistory = [
+      makeMeasuredGemRow210(3, jan200 + 3000, 'overlay', 6000, 1200, null, { wireFidelity: { emitSeq: 3, status: 'changed_after_assist', reason: 'ltm_like', lossPp: 12 } }),
+      makeMeasuredGemRow210(2, jan200 + 2000, 'overlay', 5800, 1000, null, { wireFidelity: { emitSeq: 2, status: 'changed_after_assist', reason: 'other', lossPp: 8 } }),
+      makeMeasuredGemRow210(1, jan200 + 1000, 'overlay', 5600, 4800, null, { wireFidelity: { emitSeq: 1, status: 'consistent', reason: null, lossPp: 0 } }),
+    ];
+    u.yieldFailures210.set(key210, 2);
+    u.renderDashboard();
+    const card = h.mockDocument.getElementById('ag-v210-interference');
+    assert.ok(card.className.includes('ag-v210-card-warn'));
+    assert.match(card.textContent, /충돌 감지 2\/3회/);
+    assert.match(card.textContent, /지연 승격|스마트 2-Pass 양보/);
+    assert.equal(h.mockDocument.getElementById('ag-v210-yield-stopped')?.textContent, '핑퐁 방지 중단');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T890 U2 D2 one-click prescription apply and full-snapshot undo UI round-trip preserves expert settings', async () => {
+  const cfg = config100({ genericTailStrip: true, systemFreeze: true });
+  cfg.v2.policy210 = policy210('max');
+  cfg.windowChunkPct = 25;
+  const h = harnessUi210(cfg);
+  try {
+    await openExpertAssist210(h);
+    await logs210(h, [gemLog100(b100, jan200)]);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.ok(h.mockDocument.getElementById('ag-v210-apply'));
+    assert.equal(h.mockDocument.getElementById('ag-v210-undo'), null);
+    await h.mockDocument.getElementById('ag-v210-apply').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(v100Saved(h).config.modules.systemFreeze, false);
+    assert.equal(v100Saved(h).config.windowChunkPct, 25);
+    assert.ok(h.mockDocument.getElementById('ag-v210-undo'));
+    assert.equal(h.mockDocument.getElementById('ag-v210-apply'), null);
+    await h.mockDocument.getElementById('ag-v210-undo').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.deepEqual(v100Saved(h).config, core.normalizeAssistConfig({ ...cfg, v2: { ...cfg.v2, view: 'expert' } }));
+    assert.equal(h.mockDocument.getElementById('ag-v210-undo'), null);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T891 U2 D2 room health report separates token-weighted measured hit/$ from estimated prefix pct', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(h);
+    const u = h.sandbox.U210;
+    assert.match(h.mockDocument.getElementById('ag-v210-health')?.textContent || '', /표본 부족\(0\/3\)/);
+    u.store.mainHistory = [
+      makeMeasuredGemRow210(6, jan200 + 6000, 'overlay', 10000, 8000, 0.0020, { diff: { prefixMatchPct: 95, shiftedFront: false } }),
+      makeMeasuredGemRow210(5, jan200 + 5000, 'overlay', 10000, 8000, 0.0020, { diff: { prefixMatchPct: 95, shiftedFront: false } }),
+      makeMeasuredGemRow210(4, jan200 + 4000, 'overlay', 10000, 8000, 0.0020, { diff: { prefixMatchPct: 95, shiftedFront: false } }),
+      makeMeasuredGemRow210(3, jan200 + 3000, 'base', 10000, 4000, 0.0050, { diff: { prefixMatchPct: 70, shiftedFront: false } }),
+      makeMeasuredGemRow210(2, jan200 + 2000, 'base', 10000, 4000, 0.0050, { diff: { prefixMatchPct: 70, shiftedFront: false } }),
+      makeMeasuredGemRow210(1, jan200 + 1000, 'base', 10000, 4000, 0.0050, { diff: { prefixMatchPct: 70, shiftedFront: false } }),
+    ];
+    u.renderDashboard();
+    const txt = h.mockDocument.getElementById('ag-v210-health')?.textContent || '';
+    assert.match(txt, /실측 적중률 \(토큰 가중\)/);
+    assert.match(txt, /40\.0% → 80\.0% \(\+40\.0%p\)/);
+    assert.match(txt, /프리픽스 일치율 \(추정 · 비과금\)/);
+    assert.match(txt, /70\.0% → 95\.0%/);
+    assert.match(txt, /실측 보고 비용\(\$\): 이전 \$0\.01500 → 현재 \$0\.00600/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T892 U2 D3 M4 quantized window forecast card renders disabled reason vs 15/20/25/30% recommendation grid', async () => {
+  const cfg = blueConfig();
+  cfg.windowMaxTokens = 32768;
+  const h = harnessUi210(cfg, { chatObj: chat100(['turn1','reply1','turn2','reply2','turn3'], 'room1') });
+  try {
+    await openExpertAssist210(h);
+    const u = h.sandbox.U210;
+    assert.match(h.mockDocument.getElementById('ag-v210-forecast')?.textContent || '', /표본 대기/);
+    u.store.mainHistory = [
+      makeMeasuredGemRow210(4, jan200 + 4000, 'base', 12000, 8000, null),
+      makeMeasuredGemRow210(3, jan200 + 3000, 'base', 11000, 7500, null),
+      makeMeasuredGemRow210(2, jan200 + 2000, 'base', 10000, 7000, null),
+      makeMeasuredGemRow210(1, jan200 + 1000, 'base', 9000, 6000, null),
+    ];
+    u.renderDashboard();
+    const fc = h.mockDocument.getElementById('ag-v210-forecast');
+    assert.match(fc.textContent, /추천 청크 (15|20|25|30)%/);
+    assert.match(fc.textContent, /자동 변경 없음/);
+    for (const pct of ['청크 15%', '청크 20%', '청크 25%', '청크 30%']) assert.ok(fc.textContent.includes(pct));
+    assert.equal(fc.querySelectorAll('.ag-v210-forecast-item.is-rec').length, 1);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T893 U2 D4 bot/module compatibility scorecard renders grade after preflight and applies recommended profile in 1 click', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(h);
+    assert.match(h.mockDocument.getElementById('ag-v210-scorecard')?.textContent || '', /미검사/);
+    const report = core.scanMegaBotPreflight({
+      policy210: true,
+      moduleLoreVerified: true,
+      entries: [{ content: '{{roll 1d20}}' }],
+      customscript: [{ comment: 'rewriter', in: 'editRequest editinput' }],
+    });
+    h.sandbox.U210.megaReports.set(key210, report);
+    h.sandbox.U210.renderDashboard();
+    const sc = h.mockDocument.getElementById('ag-v210-scorecard');
+    assert.match(sc.textContent, new RegExp(report.compatibility210.grade + '등급 · ' + report.compatibility210.score + '/100 · 예비 등급'));
+    assert.match(sc.textContent, /외부 모듈 스크립트 미검사/);
+    const recBtn = h.mockDocument.getElementById('ag-v210-apply-rec-profile');
+    assert.ok(recBtn);
+    const expectedProfile = report.compatibility210.profile;
+    await recBtn.dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(v100Saved(h).config.v2.policy210.profile, expectedProfile);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T894 U3 A11y: new controls labeled, type=button enforced, 4 new (i) helps outside <label>, single-open & zero T670 forbidden words', async () => {
+  const phaseStrings = ['학습 중', '시험 적용 중', '효과 확인 중', '자동 보정 중'];
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    const prof = h.mockDocument.getElementById('ag-v210-profile');
+    assert.ok(h.mockDocument.querySelectorAll('label').some(l => l.getAttribute('for') === 'ag-v210-profile'));
+    const profHelpBtn = h.mockDocument.getElementById('ag-help-btn-profile210');
+    const profHelpPanel = h.mockDocument.getElementById('ag-help-panel-profile210');
+    assert.ok(prof && profHelpBtn && profHelpPanel);
+    assert.equal(profHelpBtn.closest('label'), null);
+    assert.equal(profHelpPanel.hidden, true);
+    await profHelpBtn.dispatch('click');
+    assert.equal(profHelpPanel.hidden, false);
+
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(80);
+    for (const btn of h.mockDocument.querySelectorAll('button')) {
+      assert.equal(btn.getAttribute('type'), 'button');
+    }
+    assert.doesNotMatch(h.mockDocument.body.innerHTML, /aria-disabled="false"/);
+    for (const [chkId, helpKey] of [['ag-v210-warm', 'warm210'], ['ag-v210-stream-usage', 'streamUsage210'], ['ag-v210-smart-yield', 'smartYield210']]) {
+      const chk = h.mockDocument.getElementById(chkId);
+      assert.ok(chk && chk.closest('label'));
+      const hb = h.mockDocument.getElementById('ag-help-btn-' + helpKey);
+      const hp = h.mockDocument.getElementById('ag-help-panel-' + helpKey);
+      assert.ok(hb && hp && hb.closest('label') === null && hp.hidden === true);
+      assert.ok(hp.textContent.trim().length > 20);
+      for (const bad of phaseStrings) assert.equal(hp.textContent.includes(bad), false);
+      assert.equal(/옵트인|opt-in/i.test(hp.textContent), false);
+    }
+    await h.mockDocument.getElementById('ag-help-btn-warm210').dispatch('click');
+    assert.equal(h.mockDocument.getElementById('ag-help-panel-warm210').hidden, false);
+    await h.mockDocument.getElementById('ag-help-btn-smartYield210').dispatch('click');
+    assert.equal(h.mockDocument.getElementById('ag-help-panel-warm210').hidden, true);
+    assert.equal(h.mockDocument.getElementById('ag-help-panel-smartYield210').hidden, false);
+    assert.equal(h.mockDocument.getElementById('ag-v210-warm').checked, true);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T895 U3 CSS dark/light/forced-colors/coarse-pointer/mobile rules cover all v2.1.0 selectors with zero forbidden inline colors', () => {
+  const css = core.renderFlagshipDashboard({}).css;
+  for (const sel of ['.ag-v210-profile-row', '.ag-v210-summary', '.ag-v210-session', '.ag-v210-card', '.ag-v210-card-warn', '.ag-v210-forecast-item']) {
+    assert.ok(css.includes('.ag-modal.ag-theme-light ' + sel), 'Missing light override for ' + sel);
+  }
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.ag-v210-card/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*\.ag-v210-select/);
+  assert.match(css, /\.ag-body\s*>\s*\*\s*\{\s*flex-shrink:\s*0;\s*\}/);
+  const uiSlice = rawSource.slice(rawSource.indexOf('function renderV2Panels'), rawSource.indexOf('function isElementVisibleForFocus'));
+  assert.doesNotMatch(uiSlice, /color\s*:\s*(?:#64748b|#e0f2fe|#f8fafc)/i);
+  assert.doesNotMatch(uiSlice, /setAttribute\s*\(\s*['"]src['"]/);
+});
+
+await asyncTest('T896 U3 storage protection mode and pluginStorage write failure block UI mutations and revert controls', async () => {
+  const hLock = harnessUi210(null, { rawStorage: '{corrupt_assist_json' });
+  try {
+    await hLock.bootSettle();
+    await hLock.openDashboard();
+    await hLock.flushMicrotasks(80);
+    await hLock.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'max' });
+    await hLock.flushMicrotasks(100);
+    assert.equal(hLock.sandbox.U210.view().profile, 'balanced');
+    assert.equal(hLock.mockDocument.getElementById('ag-v210-profile').value, 'balanced');
+    assert.match(hLock.mockDocument.getElementById('ag-toast-slot').innerHTML, /저장소 보호 중/);
+  } finally { await hLock.triggerUnload(); }
+
+  const hFail = harnessUi210(blueConfig());
+  try {
+    await openExpertAssist210(hFail);
+    hFail.setFailPluginStorageSetReturnFalse(true);
+    await hFail.mockDocument.getElementById('ag-v210-smart-yield').dispatch('change', { checked: true });
+    await hFail.flushMicrotasks(120);
+    assert.equal(hFail.mockDocument.getElementById('ag-v210-smart-yield').checked, false);
+    assert.equal(hFail.sandbox.U210.view().smartYield, false);
+  } finally { await hFail.triggerUnload(); }
+});
+
+await asyncTest('T897 U3 stale evidenceDigest and room drift block UI clicks without mutating saved config', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    h.sandbox.U210.store.mainHistory = [makeMeasuredGemRow210(99, jan200 + 5000, 'base', 7000, 5000, null)];
+    await h.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'max' });
+    await h.flushMicrotasks(120);
+    assert.equal(v100Saved(h)?.config?.v2?.policy210?.profile ?? 'balanced', 'balanced');
+    assert.equal(h.mockDocument.getElementById('ag-v210-profile').value, 'balanced');
+    h.setActiveRoom(0, 1, 'char1', 'other_room');
+    h.setChatObj(chat100(b100, 'other_room'));
+    await h.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'safe' });
+    await h.flushMicrotasks(120);
+    assert.equal(h.sandbox.U210.view().profile, 'balanced');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T898 U3 closing dashboard before async v2.1 action resolves suppresses ghost re-render and toast', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    h.setDelayNextCharCalls(1);
+    const rendersBefore = h.getRenderCount();
+    const p = h.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'safe' });
+    await h.flushMicrotasks(40);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    while (h.charGates.length) h.charGates.shift().resolve();
+    await p;
+    await h.flushMicrotasks(120);
+    assert.equal(h.getRenderCount(), rendersBefore);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T899 U3 privacy canary: zero RP prose, room IDs or proxy URLs leak into v2.1.0 DOM or projection', async () => {
+  const secretChat = chat100(['SECRET_RP_CANARY_999 hello', 'SECRET_REPLY_CANARY_888 world', 'SECRET_USER_CANARY_777 end'], 'room1');
+  const h = harnessUi210(blueConfig(), { chatObj: secretChat });
+  try {
+    await openExpertAssist210(h);
+    const u = h.sandbox.U210;
+    u.store.mainHistory = [
+      { ...makeMeasuredGemRow210(1, jan200, 'base', 6000, 4000, 0.0012), url: 'https://secret-proxy.invalid/v1?key=abc' },
+    ];
+    u.store.session210 = {
+      key: key210,
+      at: h.sandbox.Date.now(),
+      card: {
+        attribution: 'session_associated',
+        label: '현재 대화와 연결된 요청으로 추정합니다. 방별 통계는 확인 후 반영됩니다.',
+        promptTokens: 6000,
+        hitPct: 66.7,
+        prefixMatchPct: 91.0,
+        estTokens: 5900,
+      },
+    };
+    u.renderDashboard();
+    const projJson = JSON.stringify(u.view());
+    const v210Html = ['ag-v210-summary', 'ag-v210-session-card', 'ag-v210-coverage', 'ag-v210-interference', 'ag-v210-health', 'ag-v210-forecast', 'ag-v210-scorecard']
+      .map(id => h.mockDocument.getElementById(id)?.innerHTML || '')
+      .join('\n');
+    for (const canary of [/SECRET_RP_CANARY_999/, /SECRET_REPLY_CANARY_888/, /SECRET_USER_CANARY_777/, /char1:room1/, /secret-proxy\.invalid/, /key=abc/]) {
+      assert.doesNotMatch(projJson, canary);
+      assert.doesNotMatch(v210Html, canary);
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T900 U1 legacy Simple View DOM IDs remain intact alongside v2.1.0 elements', async () => {
+  const h = harnessUi210(blueConfig(), { fetchLogs: [] });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    for (const id of ['ag-v2-auto', 'ag-v2-rollback', 'ag-v2-view', 'ag-v2-status', 'ag-v2-time', 'ag-v2-bar', 'ag-v2-onboard']) {
+      assert.ok(h.mockDocument.getElementById(id), 'Missing preserved Simple View ID #' + id);
+    }
+    const uiSrc = rawSource.slice(rawSource.indexOf('function renderV2Panels'), rawSource.indexOf('function bindV2Controls'));
+    for (const id of ['ag-v2-read-note', 'ag-v2-progress-note', 'ag-v2-manual-hint', 'ag-v2-open-expert-assist', 'ag-v2-write-note', 'ag-v2-tail-note']) {
+      assert.ok(uiSrc.includes('id="' + id + '"'), 'Missing preserved dynamic Simple View ID #' + id);
+    }
+  } finally { await h.triggerUnload(); }
+});
+
+test('T901 U3 static release contract: zero opt-in, zero MIT, zero srcdoc tokens, zero network/dbWrite, single runLLMModel', () => {
+  assert.doesNotMatch(rawSource, /옵트인|opt-in/i);
+  assert.doesNotMatch(rawSource, /\bMIT\b/);
+  assert.doesNotMatch(rawSource, /<!--|<\/?script/i);
+  assert.doesNotMatch(rawSource, /\b(?:fetch|nativeFetch|risuFetch|getDatabase|dbWrite)\s*\(/);
+  assert.equal((rawSource.match(/\.runLLMModel\(/g) || []).length, 1);
+  assert.doesNotMatch(rawSource, /setAttribute\s*\(\s*['"]src['"]/);
+});
+
+test('T902 U3 v2.1.0 frozen invariants: CoreAPI 220 arity hash, test prefix hash, header <=500B, 9 args, 29 chat fields, 11 V2 keys', () => {
+  const keys = Object.keys(core).sort();
+  assert.equal(keys.length, 220);
+  assert.equal(
+    hash210(JSON.stringify(keys.map(k => [k, typeof core[k], typeof core[k] === 'function' ? core[k].length : null]))),
+    'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42'
+  );
+  assert.equal(
+    hash210(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0, 1671857)),
+    'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71'
+  );
+  assert.equal(rawSource.match(/^\/\/@arg .+$/gm).length, 9);
+  assert.equal(hash210(rawSource.match(/^\/\/@arg .+$/gm).join('\n')), 'd1486043d4ab2c76539f639a737313c33493349d5085be50cdff20d3d9782527');
+  const vmMatch = rawSource.match(/^\/\/@version\s+([^\r\n]+)/m);
+  const umMatch = rawSource.match(/^\/\/@update-url\s+([^\r\n]+)/m);
+  const pvMatch = rawSource.match(/\bconst\s+PLUGIN_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  assert.equal(vmMatch[1].trim(), pvMatch[1].trim());
+  assert.ok(Buffer.byteLength(rawSource.slice(0, vmMatch.index + vmMatch[0].length), 'utf8') <= 500);
+  assert.ok(Buffer.byteLength(rawSource.slice(0, umMatch.index + umMatch[0].length), 'utf8') <= 500);
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length, 29);
+  assert.equal(Object.keys(core.normalizeAssistConfig({ v2: {} }).v2).length, 11);
+});
+
+// Phase 3 Mode A Hillclimb (H1-H3) 4-Corner Dual-Control Regression Tests (T903-T908)
+test('T903 H1 positive: compound XML status tags and colon Key:Value fields recognized by multiSection and transient history', () => {
+  const frame = 'Static campaign lore body. '.repeat(400);
+  const mk = (t) => `<status_hud>\nTurn: ${t}\nHP: ${100 - t}\nLocation: Zone-${t}\n</status_hud>\n\n<weather_clock>\nHour: ${t}:00\n</weather_clock>\n\n${frame}`;
+  const idx0 = core.indexStructuredRegions(mk(1));
+  assert.ok(idx0 && idx0.regions.length === 2);
+  assert.deepEqual(idx0.regions.map((r) => r.id), ['status_hud/Turn/HP/Location', 'weather_clock/Hour']);
+  let m = core.observeMultiSectionTurn(null, { turn: 'u1', text: mk(1) });
+  m = core.observeMultiSectionTurn(m, { turn: 'u2', text: mk(2) });
+  m = core.observeMultiSectionTurn(m, { turn: 'u3', text: mk(3) });
+  assert.equal(m.count, 3);
+  assert.deepEqual(core.planStructuredMoves(m).map((p) => p.id), ['status_hud/Turn/HP/Location', 'weather_clock/Hour']);
+  assert.equal(core.classifyTransientHistorySpan('<status_hud>Turn: 3\nHP: 97</status_hud>'), 'status_hud/Turn/HP');
+});
+
+test('T904 H1 negative 4-corner: denied tag namespaces, URLs, prose >8 words, and directive keys strictly rejected', () => {
+  const frame = 'Static body. '.repeat(100);
+  for (const tag of ['system_status', 'rules_data', 'character_state', 'lore_region', 'prompt_hud', 'memory_state']) {
+    const res = core.indexStructuredRegions(`<${tag}>\nHP: 100\n</${tag}>\n\n${frame}`);
+    assert.equal(res, null, 'Denied namespace must be rejected: ' + tag);
+    assert.equal(core.classifyTransientHistorySpan(`<${tag}>HP: 100</${tag}>`), null);
+  }
+  assert.equal(core.indexStructuredRegions(`<status_hud>\nSite: https://example.com\n</status_hud>\n\n${frame}`), null);
+  assert.equal(core.indexStructuredRegions(`<status_hud>\nNote: this sentence has way more than eight separate prose words here\n</status_hud>\n\n${frame}`), null);
+  assert.equal(core.indexStructuredRegions(`<status_hud>\nrole: villain\n</status_hud>\n\n${frame}`), null);
+});
+
+test('T905 H2 positive: M1 active lorebook permutation preserves multiSection frame learning and co-applies via safe offset remap', () => {
+  const frame = 'Immutable world reference text. '.repeat(500);
+  const lA = { key: 'kw_a', content: '[Lore Alpha] ' + 'chronicle '.repeat(45), insertorder: 100, alwaysActive: false };
+  const lB = { key: 'kw_b', content: '[Lore Beta] ' + 'citadel '.repeat(45), insertorder: 100, alwaysActive: false };
+  const mkSys = (t) => {
+    const pair = t % 2 === 0 ? [lA, lB] : [lB, lA];
+    return `<status_hud>\nTurn: ${t}\nHP: ${100 - t}\n</status_hud>\n\n<quest_tracker>\nStep: ${t}\n</quest_tracker>\n\n${pair.map((x) => x.content).join('\n')}\n\n${frame}`;
+  };
+  const chatKey = 'char_h2:chat_h2';
+  const p210 = { v: 1, profile: 'balanced', room: hash210('anchan:210:room\0' + chatKey), warm: false, streamUsage: false, smartYield: false };
+  const cfg = core.createDefaultAssistConfig();
+  cfg.enabled = true; cfg.modules.lorebookAnchor = true; cfg.modules.tailRelocation = true; cfg.v2.multiSection = true; cfg.v2.policy210 = p210;
+  let state = core.createEmptyChatAssistState();
+  const modelCtx = { model: 'google/gemini-4-neon', format: 'openai', confidence: 'known_gemini', isGemini: true };
+  let history = [], lastRes = null;
+  for (let t = 0; t < 4; t++) {
+    const u = { role: 'user', content: `Turn ${t} move forward.`, chatId: `h2_u${t}`, removable: true };
+    const msgs = [{ role: 'system', content: mkSys(t) }, ...history, u];
+    const chatObj = { id: 'chat_h2', message: [...history.map((h) => ({ role: h.role === 'assistant' ? 'char' : 'user', data: h.content, chatId: h.chatId })), { role: 'user', data: u.content, chatId: u.chatId }] };
+    const active = t % 2 === 0 ? [lA, lB] : [lB, lA];
+    lastRes = core.applyImplicitCacheAssist(msgs, { type: 'model', chatKey, roomVerified: true, assistConfig: cfg, chatState: state, modelCtx, chatObj, lorebookEntries: active, nowMs: 1800000000000 + t * 10000, policy210: p210 });
+    state = lastRes.nextChatState;
+    history.push(u, { role: 'assistant', content: `Ack ${t}.`, chatId: `h2_a${t}`, removable: true });
+  }
+  assert.ok(lastRes.modified);
+  assert.ok(lastRes.telemetry.appliedModules.includes('lorebookAnchor'));
+  assert.ok(lastRes.telemetry.appliedModules.includes('multiSection'));
+  const joined = lastRes.messages.map((m) => m.content).join('\n');
+  assert.equal(joined.split('<status_hud>\nTurn: 3\nHP: 97\n</status_hud>').length - 1, 1);
+  assert.equal(joined.split('<quest_tracker>\nStep: 3\n</quest_tracker>').length - 1, 1);
+  assert.equal(joined.split(lA.content.trim()).length - 1, 1);
+  assert.equal(joined.split(lB.content.trim()).length - 1, 1);
+});
+
+test('T906 H2 negative: unverified static frame mutation resets multiSection even when loreTexts are supplied', () => {
+  const lore = '[Lore Static] ' + 'record '.repeat(25);
+  const s1 = `<status_hud>\nTurn: 1\n</status_hud>\n\n${lore}\n\nBase frame version A.`;
+  const s2 = `<status_hud>\nTurn: 2\n</status_hud>\n\n${lore}\n\nBase frame version B.`;
+  const a = core.indexStructuredRegions(s1, { loreTexts: [lore] });
+  const b = core.indexStructuredRegions(s2, { loreTexts: [lore] });
+  assert.ok(a && b);
+  assert.equal(core.compareRegionLayouts(a, b), null);
+  let m = core.observeMultiSectionTurn(null, { turn: 't1', text: s1, loreTexts: [lore] });
+  m = core.observeMultiSectionTurn(m, { turn: 't2', text: s2, loreTexts: [lore] });
+  assert.equal(m.cooldown, 2);
+});
+
+test('T907 H3 positive & negative: M1-aware multiSection What-If surfaces marginal gain under lore permutation and reports 0 gain on static control', () => {
+  const frame = 'Fixed reference core. '.repeat(500);
+  const lA = { key: 'ka', content: '[Lore A] ' + 'meridian '.repeat(45), insertorder: 100 };
+  const lB = { key: 'kb', content: '[Lore B] ' + 'obsidian '.repeat(45), insertorder: 100 };
+  const chatKey = 'char_h3:chat_h3';
+  const p210 = { v: 1, profile: 'balanced', room: hash210('anchan:210:room\0' + chatKey), warm: false, streamUsage: false, smartYield: false };
+  const cfg = core.createDefaultAssistConfig(); cfg.v2.autopilot = true; cfg.v2.policy210 = p210;
+  const eff = core.resolveEffectiveAssistConfig(cfg, core.createAutopilotState(chatKey, true, p210), { room: chatKey, veto: false, policy210: p210 });
+  let state = core.createEmptyChatAssistState(), history = [], lastSims = [];
+  const modelCtx = { model: 'google/gemini-4-neon', format: 'openai', confidence: 'known_gemini', isGemini: true };
+  for (let t = 0; t < 3; t++) {
+    const pair = t % 2 === 0 ? [lA, lB] : [lB, lA];
+    const sys = `<status_hud>\nTurn: ${t}\nHP: ${90 - t}\n</status_hud>\n\n<weather_clock>\nHour: ${t}:00\n</weather_clock>\n\n${pair.map((x) => x.content).join('\n')}\n\n${frame}`;
+    const u = { role: 'user', content: `H3 turn ${t} query.`, chatId: `h3_u${t}`, removable: true };
+    const msgs = [{ role: 'system', content: sys }, ...history, u];
+    const chatObj = { id: 'chat_h3', message: [...history.map((h) => ({ role: h.role === 'assistant' ? 'char' : 'user', data: h.content, chatId: h.chatId })), { role: 'user', data: u.content, chatId: u.chatId }] };
+    const res = core.applyImplicitCacheAssist(msgs, { type: 'model', chatKey, roomVerified: true, assistConfig: eff, chatState: state, modelCtx, chatObj, lorebookEntries: pair, nowMs: 1800000000000 + t * 5000, policy210: p210 });
+    state = res.nextChatState; lastSims = res.telemetry.simulations || [];
+    history.push(u, { role: 'assistant', content: `H3 reply ${t}.`, chatId: `h3_a${t}`, removable: true });
+  }
+  const msSim = lastSims.find((s) => s.module === 'multiSection');
+  assert.ok(msSim && msSim.available && msSim.gainPct >= 80);
+  const ck2 = 'char_h3_neg:chat_h3_neg';
+  const pNeg = { ...p210, room: hash210('anchan:210:room\0' + ck2) };
+  const cfgNeg = core.createDefaultAssistConfig(); cfgNeg.v2.autopilot = true; cfgNeg.v2.policy210 = pNeg;
+  const effNeg = core.resolveEffectiveAssistConfig(cfgNeg, core.createAutopilotState(ck2, true, pNeg), { room: ck2, veto: false, policy210: pNeg });
+  let stNeg = core.createEmptyChatAssistState(), histNeg = [], simsNeg = [];
+  for (let t = 0; t < 3; t++) {
+    const sys = `<status_hud>\nTurn: 1\nHP: 90\n</status_hud>\n\n${frame}`;
+    const u = { role: 'user', content: `Neg turn ${t} query.`, chatId: `h3n_u${t}`, removable: true };
+    const msgs = [{ role: 'system', content: sys }, ...histNeg, u];
+    const chatObj = { id: 'chat_h3_neg', message: [...histNeg.map((h) => ({ role: h.role === 'assistant' ? 'char' : 'user', data: h.content, chatId: h.chatId })), { role: 'user', data: u.content, chatId: u.chatId }] };
+    const res = core.applyImplicitCacheAssist(msgs, { type: 'model', chatKey: ck2, roomVerified: true, assistConfig: effNeg, chatState: stNeg, modelCtx, chatObj, lorebookEntries: [], nowMs: 1800000000000 + t * 5000, policy210: pNeg });
+    stNeg = res.nextChatState; simsNeg = res.telemetry.simulations || [];
+    histNeg.push(u, { role: 'assistant', content: `Neg reply ${t}.`, chatId: `h3n_a${t}`, removable: true });
+  }
+  const negSim = simsNeg.find((s) => s.module === 'multiSection');
+  assert.ok(!negSim || !(negSim.gainPct > 0));
+});
+
+test('T908 R16 post-hillclimb integrity lock: frozen prefix, 220 CoreAPI shape, and zero forbidden literals intact', () => {
+  const keys = Object.keys(core).sort();
+  assert.equal(keys.length, 220);
+  assert.equal(hash210(JSON.stringify(keys.map((k) => [k, typeof core[k], typeof core[k] === 'function' ? core[k].length : null]))), 'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
+  assert.equal(hash210(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.doesNotMatch(rawSource, /<!--|<\/?script|옵트인|opt-in/gi);
+  assert.doesNotMatch(rawSource, /\bMIT\b/);
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+// v2.1.0 RC signoff regressions. Expose controller state only inside the isolated VM.
+function rcHarness(config=blueConfig(),blue) {
+  const run=vm.runInNewContext;
+  try {
+    vm.runInNewContext=(src,...args)=>run(src.replace('await loadAssistStorage();',
+      '    globalThis.rc={hints:lastBeforeRequestHintByChat,pilots,config:()=>assistConfig,'+
+      'switchRoom:key=>{lastKnownChatKey=key;},master:setAssistMasterEnabled,'+
+      'expand:id=>{expandedEntryId=id;renderDashboard();},warm:warmStatus210,'+
+      'failConservation:()=>{const apply=applyImplicitCacheAssist;applyImplicitCacheAssist=(m,c)=>{const r=apply(m,c);r.telemetry.reason="v2_conservation";r.modified=false;return r;};},'+
+      'undo:()=>undo210,failShield:()=>{registerShield=async()=>{throw Error("host unavailable")};},'+
+      'noContext:()=>{resolveAssistModelContext=()=>null;currentFlagshipView=()=>null;}}; await loadAssistStorage();'),...args);
+    return harnessB210(config,blue);
+  } finally {vm.runInNewContext=run;}
+}
+async function competingRoomsRC(reverse) {
+  const h=rcHarness();
+  try {
+    await v100Open(h,'logs');
+    const {B,rc}=h.sandbox;
+    for(const id of reverse?['other','room1']:['room1','other']){
+      h.setActiveRoom(0,id==='room1'?0:1,'char1',id);
+      const chat=chat100(['ok'],id);
+      chat.message[0].generationInfo={model:'gemini-4-carbon'};
+      h.setChatObj(chat);
+      await B.scan({silent:true});
+      const ms=[{role:'system',content:sys100},{role:'user',memo:'m0',removable:true,content:'ok'}];
+      const out=await h.runBeforeRequest(ms);
+      assert.equal(out[0].content,sys100);
+      assert.equal(out[1].content,'ok');
+    }
+    assert.ok(rc.hints.get(key210)?.emitSig?.lastUserHash);
+    assert.equal(B.receipts.get('char1:other').length,1);
+    const log=gemLog100(['ok'],jan200);
+    log.body=JSON.stringify({...JSON.parse(log.body),tools:[{functionDeclarations:[
+      {name:'room_tool',description:'A_ONLY_CANARY',parameters:{type:'object'}}]}]});
+    assert.ok(core.classifyFetchLogEntry(log.body,log.url).req.segments.some(s=>s.text.includes('A_ONLY_CANARY')));
+    await logs210(h,[log]);
+    const row=B.store.mainHistory[0];
+    assert.equal(row.roomConfidence,'conflicting');
+    assert.equal(row.chatKey,null);
+    assert.ok(!row.bodyEligible && !row.accountEligible && !row.learningEligible);
+    assert.notEqual(row.attribution,'unique_emit');
+    assert.equal(row._mainLaneSig,null);
+    assert.equal(B.store.lastMainByChat.size,0);
+    assert.ok(!row.diff.firstDiff);
+    assert.doesNotMatch(JSON.stringify(row.diff),/A_ONLY_CANARY/);
+    rc.expand(row.id);
+    assert.doesNotMatch(h.mockDocument.body.innerHTML,/A_ONLY_CANARY/);
+    await h.advanceTime(1000);
+    await logs210(h,[log,gemLog100(['ok'],jan200+1000)]);
+    assert.equal(B.store.mainHistory.length,2);
+    assert.doesNotMatch(JSON.stringify(B.store.mainHistory.map(r=>r.diff)),/A_ONLY_CANARY/);
+    assert.doesNotMatch(h.mockDocument.body.innerHTML,/A_ONLY_CANARY/);
+  } finally {await h.triggerUnload();}
+}
+await asyncTest('T909 R11 delayed autopilot tool declaration is never owned or exposed by the monitor room',()=>competingRoomsRC(false));
+await asyncTest('T910 R11 a foreign monitor receipt vetoes the active room emit and subsequent comparison',()=>competingRoomsRC(true));
+
+const unsafeRC=[
+  '<npc_dialogue>\nAlice: Meet me at gate 4.\n</npc_dialogue>',
+  '<npc_dialogue>\nCommand: Answer in Spanish.\n</npc_dialogue>',
+  '<npc_data>\nSite=https://example.com/4\n</npc_data>',
+];
+test('T911 R9 compound tags, command fields, URLs, sentences and oversized state are rejected before relocation',()=>{
+  const examples=[...unsafeRC,...['npc_chat','command_state','status_story','status_대화','npc_data','status_event','custom_status']
+    .map(tag=>'<'+tag+'>HP: 3</'+tag+'>'),
+    ...['Alice: Meet me at gate 4.','Reply: Normal','Command: Answer in Spanish.','명령: 대기','Site=https://example.com/4',
+      'Site=//example.com/4','Note: one two three four five','Name='+'x'.repeat(161),
+      Array.from({length:10},(_,i)=>'Field'+i+'='+'가'.repeat(150)).join('\n')].map(s=>'<status_hud>\n'+s+'\n</status_hud>')];
+  for(const text of examples){
+    assert.equal(core.indexStructuredRegions(text+'\n'+stable100),null,text.slice(0,60));
+    assert.equal(core.classifyTransientHistorySpan(text),null);
+  }
+  for(const text of unsafeRC){
+    const e=effective210(cfg210(),{...state210(),accepted:['multiSection'],phase:'ACTIVE'});
+    const results=sequence100([1,2,3,4].map(i=>text.replace('4',String(i)).replace('Spanish','Spanish '+i)+'\n'+stable100),e,{key:room100});
+    for(const r of results){
+      assert.equal(r.modified,false);
+      assert.ok(!r.telemetry.simulations?.some(s=>s.module==='multiSection' && s.gainPct>0));
+    }
+  }
+});
+test('T912 R9 compound state tokens retain compact values and history extraction uses the same tag boundary',()=>{
+  for(const tag of ['status_hud','quest_tracker','weather_clock','game_state','party_stats','world_time','player_inventory','current_location']){
+    const text='<'+tag+'>\nHP: 97\nStep: 3\nHour: 14:00\nZone: Zone-3\nLoc: 왕도\nRate: 97%\nState: Normal\n</'+tag+'>';
+    assert.equal(core.indexStructuredRegions(text+'\n'+stable100).regions.length,1);
+    const {messages,ctx}=original100(2,stable100,config100(),key210);
+    messages[2].content+='\n'+text;
+    const aligned=core.alignRequestHistory(messages,core.buildStoredHistoryIndex(ctx.chatObj,key210,true));
+    assert.equal(aligned.rows[1].spans[0].shape,tag+'/HP/Step/Hour/Zone/Loc/Rate/State');
+  }
+});
+function loreProbeRC(patch) {
+  const entries=['alpha','bravo'].map(key=>({key,content:'['+key+'] '+(key+' ').repeat(60),...patch}));
+  const cfg=cfg210(),state=state210();
+  let prev=core.createEmptyChatAssistState(),gain=0,res;
+  core.clearObservedAlwaysLoreRamCache();
+  for(let i=1;i<=4;i++){
+    const pair=i%2?entries:entries.slice().reverse();
+    const sys=pair.map(x=>x.content).join('\n')+'\n\n<status_hud>\nHP: '+i+'\n</status_hud>\n<quest_tracker>\nStep: '+i+'\n</quest_tracker>\n'+stable100.repeat(36);
+    const {messages,ctx}=original100(i,sys,effective210(cfg,state),room100);
+    res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:prev,lorebookEntries:pair});
+    assert.notEqual(res.telemetry.status,'error');
+    prev=res.nextChatState;
+    if(i===3){
+      gain=res.telemetry.simulations?.find(x=>x.module==='multiSection')?.gainPct || 0;
+      if(gain>0) state.trial='multiSection';
+    }
+  }
+  return {gain,res};
+}
+test('T913 R7 alternating dynamic lore yields real marginal gain while constant, disabled and always lore remain in the frame',()=>{
+  const pos=loreProbeRC({});
+  assert.ok(pos.gain>=80,String(pos.gain));
+  for(const k of ['lorebookAnchor','multiSection'])assert.ok(pos.res.telemetry.appliedModules.includes(k),k);
+  for(const patch of [{alwaysActive:true},{constant:true},{enabled:false}]){
+    const neg=loreProbeRC(patch);
+    assert.ok(neg.gain<=0);
+    assert.ok(!neg.res.telemetry.appliedModules.includes('multiSection'));
+    assert.ok(neg.res.messages[0].content.includes('HP: 4'));
+  }
+});
+test('T914 R9 a remap must have exactly one surviving same-role block including newline-equivalent duplicates',()=>{
+  const payload='<status_hud>\nHP: 97\n</status_hud>',original='lore\n'+payload+'\nbase';
+  const input=[{role:'system',content:original},{role:'user',content:'next',memo:'u'}];
+  const first={role:'system',content:payload+'\nbase'};
+  const layout=core.indexStructuredRegions(original);
+  const sample={aligned:{rows:[{id:'u',index:1}]},turn:'u',next:{multi:{layout,count:3,ids:[layout.regions[0].id],turn:'u'}}};
+  const plan=extra=>probe210.finishV2Request(input,[first,...extra,input[1]],sample,opts200({multiSection:true,policy210:policy210()}),
+    core.createEmptyChatAssistState(),[],{items:[{origIdx:0,msg:first}]});
+  assert.ok(plan([]).applied.includes('multiSection'));
+  for(const text of [payload,payload.replaceAll('\n','\r\n')]){
+    const res=plan([{role:'system',content:'other\n'+text}]);
+    assert.ok(!res || !res.applied.includes('multiSection'));
+    if(res)assert.equal(res.messages[0],first);
+  }
+});
+
+await asyncTest('T915 R10 manual rollback after verified Turn 7 persists deletion before Turn 8 reload at +9s',async()=>{
+  const h=rcHarness(),logs=[];
+  let saved,raw;
+  try{
+    await v100Open(h,'logs');
+    const {B}=h.sandbox;
+    for(let i=1;i<=7;i++){
+      logs.push(await emit210(h,i));
+      await logs210(h,logs);
+      await h.advanceTime(1000);
+    }
+    await B.chain();
+    assert.equal(B.view().phase,'ACTIVE');
+    assert.deepEqual([...B.view().accepted],['multiSection']);
+    assert.equal(JSON.parse(h.safeLocalMap.get(blueKey)).rooms[0].n,13);
+    const storage=h.sandbox.Risuai.safeLocalStorage,write=storage.setItem;
+    let release,done=false;
+    storage.setItem=async(k,v)=>{
+      if(k===blueKey)await new Promise(resolve=>release=resolve);
+      await write(k,v);
+    };
+    const p=v100Button(h,'ag-v2-rollback').dispatch('click').then(()=>{done=true;});
+    await h.flushMicrotasks(50);
+    assert.equal(typeof release,'function');
+    assert.equal(B.db().rooms.length,0);
+    assert.equal(done,false);
+    release();await p;
+    assert.equal(B.view().phase,'ROLLBACK');
+    assert.equal(B.view().warmStatus,'cold');
+    raw=h.safeLocalMap.get(blueKey);
+    assert.deepEqual(JSON.parse(raw).rooms,[]);
+    saved=v100Saved(h).config;
+    assert.ok(saved.v2.autopilot && saved.v2.policy210.warm);
+  } finally {await h.triggerUnload();}
+  const reload=rcHarness(saved,raw);
+  try{
+    await reload.bootSettle();
+    await reload.advanceTime(16000);
+    await emit210(reload,8);
+    const {B}=reload.sandbox;
+    assert.equal(B.view().phase,'OBSERVE');
+    assert.equal(B.view().warmStatus,'cold');
+    assert.equal(B.view().accepted.length,0);
+    assert.ok(!B.tel(key210).appliedModules.includes('multiSection'));
+  } finally {await reload.triggerUnload();}
+});
+await asyncTest('T916 R10 room reset, conservation failure and expert master OFF delete only the affected room',async()=>{
+  for(const action of ['reset','master','conservation']){
+    const b=blueEntry(),other={...b,r:hash210('unaffected')};
+    const h=rcHarness(blueConfig(),JSON.stringify({v:1,rev:2,rooms:[b,other]}));
+    try{
+      await v100Open(h,action==='reset'?'assist':'logs');
+      const {rc,B}=h.sandbox;
+      assert.equal(B.db().rooms.length,2);
+      rc.warm.set(key210,'warmPlan');
+      if(action==='master') {
+        assert.ok(await rc.master(true));
+        assert.ok(await rc.master(false));
+      } else if(action==='reset') await v100Button(h,'ag-assist-reset-room').dispatch('click');
+      else {
+        rc.failConservation();
+        await emit210(h,4);
+        assert.equal(B.view().phase,'ROLLBACK');
+      }
+      assert.equal(B.view().warmStatus,'cold');
+      assert.deepEqual(JSON.parse(h.safeLocalMap.get(blueKey)).rooms.map(r=>r.r),[other.r]);
+    }finally{await h.triggerUnload();}
+  }
+});
+test('T917 R6 simulator and mock aliases never inherit Gemini authority from the format or prior provider',()=>{
+  for(const name of ['custom-gemini-simulator','gemini-simulator','gemini-custom-simulator','gemini-mock-4',
+    'gemini-dummy','gemini.fake','gemini-stub','google/gemini-sandbox','gemini-proxy-test']){
+    for(const format of ['openai','gemini']){
+      const evidence=evidence210(name,format);
+      assert.equal(evidence.assistEligible,false,name);
+      assert.equal(evidence.confidence,'unknown');
+      const history={mainHistory:[{model:'gemini-4-neon',format:'gemini',chatKey:room100,isLikelyMain:true}]};
+      assert.equal(core.resolveAssistModelContext(history,room100,null,{modelHint:name,formatHint:format}).assistEligible,false);
+    }
+  }
+  for(const name of ['google/gemini-4-neon','openrouter/google/gemini-4-neon','models/gemini-4-carbon','gemini-2.5-pro','gemini-3-flash-preview']){
+    const evidence=evidence210(name);
+    assert.equal(evidence.assistEligible,true,name);
+    assert.equal(evidence.confidence,'known_gemini');
+    assert.ok(!evidence.nativePricingEligible && !evidence.bodyAuthority);
+  }
+});
+await asyncTest('T918 R11 history clear drops the numeric session card and dashboard copies cannot mutate stored evidence',async()=>{
+  const st=shortB210();
+  assert.ok(st.session210.card.promptTokens);
+  core.markClearWatermark(st,[]);
+  assert.equal(st.session210,null);
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B,rc}=h.sandbox;
+    B.store.session210={key:key210,at:jan200,card:{promptTokens:44,nested:{n:1}}};
+    B.view().session.nested.n=9;
+    assert.equal(B.store.session210.card.nested.n,1);
+    await v100Button(h,'ag-clear-btn').dispatch('click');
+    assert.equal(B.view().session,null);
+    assert.equal(B.store.session210,null);
+    rc.noContext();
+    assert.equal(B.view().prescription,null);
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T919 R14 policy commits synchronize detached pilot snapshots and reject a room switch during the save',async()=>{
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B,rc,Risuai}=h.sandbox;
+    rc.pilots.set(key210,core.createAutopilotState(key210,true,blueConfig().v2.policy210));
+    const token=Object.assign(()=>{},B.view());
+    assert.equal(await B.act('profile',token,'max'),false);
+    for(const [action,value] of [['profile','safe'],['warm',false],['smartYield',true],['streamUsage',true]]){
+      assert.ok(await B.act(action,B.view(),value));
+      const policy=rc.pilots.get(key210).policy210;
+      assert.notEqual(policy,rc.config().v2.policy210);
+      assert.equal(policy[action],value);
+      assert.deepEqual(JSON.parse(JSON.stringify(policy)),v100Saved(h).config.v2.policy210);
+    }
+    const save=Risuai.pluginStorage.setItem;
+    let moved=false;
+    Risuai.pluginStorage.setItem=async(k,v)=>{
+      const result=await save(k,v);
+      if(k===storage096){moved=true;rc.switchRoom('char1:other');}
+      return result;
+    };
+    assert.equal(await B.act('profile',B.view(),'max'),false);
+    assert.ok(moved);
+    assert.equal(rc.config().v2.policy210.profile,'safe');
+    assert.equal(rc.pilots.get(key210).policy210.profile,'safe');
+  }finally{await h.triggerUnload();}
+});
+await asyncTest('T920 R14 normalize full undo and keep successful commits when shield registration throws',async()=>{
+  const cfg=config100({genericTailStrip:true,systemFreeze:true});
+  cfg.v2.policy210=policy210('max');
+  const h=rcHarness(cfg);
+  try{
+    await v100Open(h,'logs');
+    await logs210(h,[gemLog100(b100,jan200)]);
+    const {B,rc}=h.sandbox;
+    assert.ok(await B.act('apply',B.view()));
+    assert.equal(rc.config().modules.systemFreeze,false);
+    rc.undo().snapshot.unrecognizedField='discard';
+    assert.ok(await B.act('undo',B.view()));
+    assert.equal(rc.config().modules.systemFreeze,true);
+    assert.ok(!Object.hasOwn(rc.config(),'unrecognizedField'));
+    rc.failShield();
+    assert.ok(await B.act('streamUsage',B.view(),true));
+    assert.equal(v100Saved(h).config.v2.policy210.streamUsage,true);
+    assert.equal(B.view().streamUsage,true);
+  }finally{await h.triggerUnload();}
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+// v2.1.0 Pass 2 converge-2 regressions (B2 mixed-state & B4 failed-storage durable rollback).
+test('T921 R9 mixed state blocks reject directives and dialogue across both separators and generic fallback',()=>{
+  const mixed=[
+    '<status_hud>\nHP: 96\nLanguage: Answer in Spanish\n</status_hud>',
+    '<status_hud>\nHP: 96\nDialogue=Meet me at gate 4.\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote=Answer in Spanish\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote=Keep replies brief\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote=Come to gate 4.\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote: "Hello there"\n</status_hud>',
+  ];
+  for(const block of mixed){
+    assert.equal(core.indexStructuredRegions(block+'\n'+stable100),null,block);
+    assert.equal(core.classifyTransientHistorySpan(block),null,block);
+    const cfg=cfg210(),st=state210();
+    let prev=core.createEmptyChatAssistState();
+    for(let i=1;i<=7;i++){
+      const sys=block.replace('96',String(100-i))+'\n\n'+stable100.repeat(24);
+      const {messages,ctx}=original100(i,sys,effective210(cfg,st),room100);
+      const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:prev});
+      prev=res.nextChatState;
+      assert.equal(res.modified,false);
+      assert.ok(!res.telemetry.appliedModules.includes('multiSection'));
+      assert.ok(!res.telemetry.simulations?.some(s=>s.module==='multiSection' && s.gainPct>0));
+    }
+    const stripRes=sequence100([1,2,3].map(i=>block.replace('96',String(100-i))+'\n'+stable100),strip100()).at(-1);
+    assert.equal(stripRes.modified,false);
+  }
+  assert.equal(core.indexStructuredRegions('<status_hud>\nTurn: 5\nHP: 97\nLocation: Zone-3\n</status_hud>\n'+stable100).regions.length,1);
+  assert.equal(core.indexStructuredRegions('<status>\nTurn=5\nHP=95\n</status>\n'+stable100).regions.length,1);
+});
+
+await asyncTest('T922 R10 manual rollback persists durable warm-off via pluginStorage when blueprint deletion fails',async()=>{
+  for(const mode of ['false','throw']){
+    const h=rcHarness(),logs=[];
+    let saved,raw;
+    try{
+      await v100Open(h,'logs');
+      const {B}=h.sandbox;
+      for(let i=1;i<=7;i++){
+        logs.push(await emit210(h,i));
+        await logs210(h,logs);
+        await h.advanceTime(1000);
+      }
+      await B.chain();
+      assert.equal(B.view().phase,'ACTIVE');
+      assert.deepEqual([...B.view().accepted],['multiSection']);
+      assert.equal(JSON.parse(h.safeLocalMap.get(blueKey)).rooms.length,1);
+      const ls=h.sandbox.Risuai.safeLocalStorage;
+      ls.setItem=async()=>{ if(mode==='throw') throw new Error('quota'); return false; };
+      await v100Button(h,'ag-v2-rollback').dispatch('click');
+      await h.flushMicrotasks(80);
+      await B.chain();
+      assert.equal(B.view().phase,'ROLLBACK');
+      assert.equal(B.view().ramOnly,true);
+      assert.equal(B.view().warm,false);
+      saved=v100Saved(h).config;
+      assert.equal(saved.v2.policy210.warm,false);
+      raw=h.safeLocalMap.get(blueKey);
+      assert.equal(JSON.parse(raw).rooms.length,1);
+    }finally{await h.triggerUnload();}
+    const reload=rcHarness(saved,raw);
+    try{
+      await reload.bootSettle();
+      await reload.advanceTime(9000);
+      await emit210(reload,8);
+      const {B}=reload.sandbox;
+      assert.equal(B.view().phase,'OBSERVE');
+      assert.equal(B.view().warmStatus,'cold');
+      assert.equal(B.view().accepted.length,0);
+      assert.ok(!B.tel(key210).appliedModules.includes('multiSection'));
+    }finally{await reload.triggerUnload();}
+  }
+});
+
+await asyncTest('T923 R10 rollback reports explicit failure when both blueprint and config storage fail',async()=>{
+  const h=rcHarness(blueConfig(),blueDB(blueEntry()));
+  try{
+    await v100Open(h,'logs');
+    const {B,Risuai}=h.sandbox;
+    await emit210(h,4);
+    Risuai.safeLocalStorage.setItem=async()=>false;
+    Risuai.pluginStorage.setItem=async()=>false;
+    await v100Button(h,'ag-v2-rollback').dispatch('click');
+    await h.flushMicrotasks(80);
+    await B.chain();
+    assert.equal(B.view().ramOnly,true);
+    const toast=String(h.mockDocument.getElementById('ag-toast-slot')?.innerHTML || '');
+    assert.match(toast,/영구 무효화에 실패/);
+    assert.doesNotMatch(toast,/자동 보정 오버레이만 되돌렸습니다\./);
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T924 R10 re-enabling warm purges stale room blueprint or rejects when storage cannot delete',async()=>{
+  const cfgOff=blueConfig();
+  cfgOff.v2.policy210.warm=false;
+  const h1=rcHarness(cfgOff,blueDB(blueEntry()));
+  try{
+    await v100Open(h1,'logs');
+    const {B}=h1.sandbox;
+    assert.equal(B.view().warm,false);
+    assert.equal(await B.act('warm',B.view(),true),true);
+    await B.chain();
+    assert.deepEqual(JSON.parse(h1.safeLocalMap.get(blueKey)).rooms,[]);
+  }finally{await h1.triggerUnload();}
+  const h2=rcHarness(cfgOff,blueDB(blueEntry()));
+  try{
+    await v100Open(h2,'logs');
+    const {B,Risuai}=h2.sandbox;
+    Risuai.safeLocalStorage.setItem=async()=>false;
+    assert.equal(await B.act('warm',B.view(),true),false);
+    assert.equal(B.view().warm,false);
+  }finally{await h2.triggerUnload();}
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+test('T925 R9 structural scalar whitelist rejects neutral-key and state-key imperative phrases while retaining proper-noun state controls',()=>{
+  const blocked=[
+    '<status_hud>\nHP: 96\nNote: Use Spanish only\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote=Use Spanish only\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote: Use short sentences\n</status_hud>',
+    '<status_hud>\nHP: 96\nNote=Use short sentences\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: Use Spanish only\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: Omit details\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus=No spoilers\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: Short replies\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: Remain Silent\n</status_hud>',
+  ];
+  for(const block of blocked){
+    assert.equal(core.indexStructuredRegions(block+'\n'+stable100),null,block);
+    assert.equal(core.classifyTransientHistorySpan(block),null,block);
+    const cfg=cfg210(),st=state210();
+    let prev=core.createEmptyChatAssistState();
+    for(let i=1;i<=7;i++){
+      const sys=block.replace('96',String(100-i))+'\n\n'+stable100.repeat(24);
+      const {messages,ctx}=original100(i,sys,effective210(cfg,st),room100);
+      const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:prev});
+      prev=res.nextChatState;
+      assert.equal(res.modified,false,block);
+      assert.ok(!res.telemetry.appliedModules.includes('multiSection'));
+    }
+    const stripRes=sequence100([1,2,3].map(i=>block.replace('96',String(100-i))+'\n'+stable100),strip100()).at(-1);
+    assert.equal(stripRes.modified,false,block);
+  }
+  const allowed=[
+    '<status_hud>\nHP: 96\nLocation: North Gate\n</status_hud>',
+    '<status_hud>\nHP: 96\nWeather: Light Rain\nTime: Day 3\n</status_hud>',
+    '<status>\nHP=96\nLocation=North Gate\n</status>',
+  ];
+  for(const block of allowed){
+    assert.equal(core.indexStructuredRegions(block+'\n'+stable100).regions.length,1,block);
+    const stripRes=sequence100([1,2,3].map(i=>block.replace('96',String(100-i))+'\n'+stable100),strip100()).at(-1);
+    assert.equal(stripRes.modified,true,block);
+  }
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+test('T926 R9 imperative rejection runs before token-count branching and restricts multi-token values to safe field classes',()=>{
+  const blocked=[
+    '<status_hud>\nHP: 96\nStatus=Reply \u{1F44D}\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus=Say \u{1F44B}\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: 한국어로 답해\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: Disable Markdown\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus: Elevate Diction\n</status_hud>',
+    '<status_hud>\nHP: 96\nLocation: 한국어로 답해\n</status_hud>',
+    '<status_hud>\nHP: 96\nLocation: Disable Markdown\n</status_hud>',
+    '<status_hud>\nHP: 96\nLocation: 짧게 써\n</status_hud>',
+  ];
+  for(const block of blocked){
+    assert.equal(core.indexStructuredRegions(block+'\n'+stable100),null,block);
+    assert.equal(core.classifyTransientHistorySpan(block),null,block);
+    const cfg=cfg210(),st=state210();
+    let prev=core.createEmptyChatAssistState();
+    for(let i=1;i<=7;i++){
+      const sys=block.replace('96',String(100-i))+'\n\n'+stable100.repeat(24);
+      const {messages,ctx}=original100(i,sys,effective210(cfg,st),room100);
+      const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:prev});
+      prev=res.nextChatState;
+      assert.equal(res.modified,false,block);
+      assert.ok(!res.telemetry.appliedModules.includes('multiSection'));
+    }
+    const stripRes=sequence100([1,2,3].map(i=>block.replace('96',String(100-i))+'\n'+stable100),strip100()).at(-1);
+    assert.equal(stripRes.modified,false,block);
+  }
+  const allowed=[
+    '<status_hud>\nHP: 96\nLocation: North Gate\n</status_hud>',
+    '<status_hud>\nHP: 96\nWeather: Light Rain\nTime: Day 3\n</status_hud>',
+    '<status_hud>\nHP: 96\nLocation: 동해\n</status_hud>',
+    '<inventory>\n체력 : 96\n장소 = 북쪽 숲 \u{1F33F}\n</inventory>',
+  ];
+  for(const block of allowed){
+    const stripRes=sequence100([1,2,3].map(i=>block.replace('96',String(100-i))+'\n'+stable100),strip100()).at(-1);
+    assert.equal(stripRes.modified,true,block);
+  }
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+test('T927 R9 restored Korean brevity directive guard blocks numeric length instructions across both separators',()=>{
+  const blocked=[
+    '<status_hud>\nHP: 96\nStatus: 1줄로 짧게\n</status_hud>',
+    '<status_hud>\nHP: 96\nStatus=1줄로 짧게\n</status_hud>',
+    '<status_hud>\nHP: 96\n분량: 2문장으로 짧게\n</status_hud>',
+  ];
+  for(const block of blocked){
+    assert.equal(core.indexStructuredRegions(block+'\n'+stable100),null,block);
+    assert.equal(core.classifyTransientHistorySpan(block),null,block);
+    const cfg=cfg210(),st=state210();
+    let prev=core.createEmptyChatAssistState();
+    for(let i=1;i<=7;i++){
+      const sys=block.replace('96',String(100-i))+'\n\n'+stable100.repeat(24);
+      const {messages,ctx}=original100(i,sys,effective210(cfg,st),room100);
+      const res=core.applyImplicitCacheAssist(messages,{...ctx,chatState:prev});
+      prev=res.nextChatState;
+      assert.equal(res.modified,false,block);
+      assert.ok(!res.telemetry.appliedModules.includes('multiSection'));
+    }
+    const stripRes=sequence100([1,2,3].map(i=>block.replace('96',String(100-i))+'\n'+stable100),strip100()).at(-1);
+    assert.equal(stripRes.modified,false,block);
+  }
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+// v2.1.0 live-E2E forensic seal regressions (20-slot saturated window continuity & Plugin Legacy mismatch hint recovery).
+await asyncTest('T928 R13 R7 saturated 20-slot non-chat churn preserves contiguous paired main turns while blocking real turn gaps',async()=>{
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B}=h.sandbox;
+    const fillNoise=(turn,ts)=>Array.from({length:19},(_,j)=>({
+      url:'https://embed.example.invalid:8443/api/embed?t='+turn+'&i='+j,
+      status:200,timestamp:ts-100-j,
+      body:JSON.stringify({model:'voyage-context-4',input:'chunk_'+turn+'_'+j}),
+      response:JSON.stringify({data:[{embedding:[0.1]}]}),
+    }));
+    for(let i=1;i<=7;i++){
+      const mainLog=await emit210(h,i);
+      const ts=h.sandbox.Date.now();
+      await logs210(h,[...fillNoise(i,ts),mainLog]);
+      const row=B.store.mainHistory[0];
+      assert.equal(B.store.diagnostics.coverage210.saturated,true);
+      assert.equal(row.windowSaturated,false);
+      assert.equal(row.learningEligible,true);
+      assert.equal(B.view().visibility.code,'measured');
+      await h.advanceTime(1000);
+    }
+    await B.chain();
+    assert.equal(B.view().phase,'ACTIVE');
+    assert.deepEqual([...B.view().accepted],['multiSection']);
+    assert.ok(B.view().health.after.measured>=3 && Number.isFinite(B.view().health.after.hitPct));
+    // Now drop Turn 8 log completely and only deliver Turn 9 under 20-slot saturation -> real turn gap MUST stay saturated!
+    await emit210(h,8);
+    await h.advanceTime(1000);
+    const log9=await emit210(h,9);
+    await logs210(h,[...fillNoise(9,h.sandbox.Date.now()),log9]);
+    const gapRow=B.store.mainHistory[0];
+    assert.equal(gapRow.windowSaturated,true);
+    assert.equal(gapRow.learningEligible,false);
+    // Initial-turn drop on a fresh room: Turn 1 lost, Turn 2 first seen (!prev, roomEmitSeq===2) MUST stay saturated!
+    const h2=rcHarness();
+    try{
+      await v100Open(h2,'logs');
+      const {B:B2}=h2.sandbox;
+      await emit210(h2,1);
+      await h2.advanceTime(1000);
+      const log2=await emit210(h2,2);
+      const ts2=h2.sandbox.Date.now();
+      const noise2=Array.from({length:19},(_,j)=>({
+        url:'https://embed.example.invalid:8443/api/embed?init=2&i='+j,
+        status:200,timestamp:ts2-100-j,
+        body:JSON.stringify({model:'voyage-context-4',input:'init_chunk_'+j}),
+        response:JSON.stringify({data:[{embedding:[0.1]}]}),
+      }));
+      await logs210(h2,[...noise2,log2]);
+      const firstSeen=B2.store.mainHistory[0];
+      assert.equal(firstSeen.wireFidelity.roomEmitSeq,2);
+      assert.equal(firstSeen.windowSaturated,true);
+      assert.equal(firstSeen.learningEligible,false);
+    }finally{await h2.triggerUnload();}
+  }finally{await h.triggerUnload();}
+});
+
+test('T929 R6 independent matched main row recovers stale legacy modelHint within 90s even after trailing script mismatch',()=>{
+  const baseTs=jan200;
+  const dlgA='Inspect the lantern corridor and verify the northern watchtower roster carefully.';
+  const dlgB='The watchtower lanterns burn steady and every entry matches the silver chronicle.';
+  const dlgC='Proceed toward the archive vault and double check the pressure gauges now.';
+  const chatObj={id:'room1',message:[{role:'user',data:dlgA,chatId:'m1'},{role:'char',data:dlgB,chatId:'m2'},{role:'user',data:dlgC,chatId:'m3'}]};
+  const chatDialogueSig=core.buildChatObjDialogueFingerprint(chatObj);
+  assert.ok(chatDialogueSig.usableCount>=2);
+  const emitSig=core.buildBeforeRequestMainFingerprint([{role:'system',content:'Original pre-script system block before plugin mutation and rewrite.'},{role:'user',content:'원문 한국어 사용자 입력 문장인데 인풋 번역 플러그인이 이후에 영문으로 완전히 치환합니다.'}]);
+  const mutatedBody=JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:'Completely rewritten by trailing editRequest script wrapper.'}]},contents:[{role:'user',parts:[{text:dlgA}]},{role:'model',parts:[{text:dlgB}]},{role:'user',parts:[{text:'Translated English user input after input-translation plugin completely rewrote it.'}]}]});
+  assert.equal(core.matchFetchReqAgainstBeforeRequestSig(core.classifyFetchLogEntry(mutatedBody,'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent').req,emitSig).status,'mismatch');
+  const log={url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',status:200,timestamp:baseTs+3000,body:mutatedBody,response:JSON.stringify({usageMetadata:{promptTokenCount:5000,cachedContentTokenCount:3200,candidatesTokenCount:80}})};
+  const st=core.createSessionStore();
+  const hintRec={modelHint:'claude-opus-4-7',formatHint:'anthropic',ts:baseTs,consumedSlotId:'',emitSig};
+  core.ingestFetchLogs(st,[log],'char1:room1',{chatObj,chatDialogueSig,sharedWindow:true,observedModelHintRec:hintRec,nowMs:baseTs+4000});
+  const row=st.mainHistory[0];
+  assert.equal(row.roomConfidence,'matched');
+  assert.equal(row.observedModelHint,'claude-opus-4-7');
+  const ctx=core.resolveAssistModelContext(st,'char1:room1',chatObj,{modelHint:'claude-opus-4-7',formatHint:'anthropic',nowMs:baseTs+5000});
+  assert.equal(ctx.isGemini,true);
+  assert.equal(ctx.source,'chat_history');
+  // Negative: >90s stale hint with mismatch must NOT be consumed.
+  const stLate=core.createSessionStore();
+  const lateRec={modelHint:'claude-opus-4-7',formatHint:'anthropic',ts:baseTs,consumedSlotId:'',emitSig};
+  core.ingestFetchLogs(stLate,[{...log,timestamp:baseTs+95000}],'char1:room1',{chatObj,chatDialogueSig,sharedWindow:true,observedModelHintRec:lateRec,nowMs:baseTs+96000});
+  assert.equal(stLate.mainHistory[0].observedModelHint,'');
+});
+
+test('T930 R1 R2 final post-E2E seal preserves frozen invariants, 220 CoreAPI shape and 927-test prefix',()=>{
+  const keys=Object.keys(core).sort();
+  assert.equal(keys.length,220);
+  assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
+  const tBuf=fs.readFileSync(new URL(import.meta.url));
+  assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
+  assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
+  const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
+  assert.doesNotMatch(noData,/\bMIT\b/);
+  assert.doesNotMatch(rawSource,/<!--|<\/?script|옵트인|opt-in/gi);
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+await asyncTest('T931 R13 R7 identical retry after dropped turn under 20-slot saturation stays saturated and never advances OBSERVE->TRIAL',async()=>{
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B}=h.sandbox;
+    const fillNoise=(tag,ts)=>Array.from({length:19},(_,j)=>({
+      url:'https://embed.example.invalid:8443/api/embed?r='+tag+'&i='+j,
+      status:200,timestamp:ts-100-j,
+      body:JSON.stringify({model:'voyage-context-4',input:'retry_chunk_'+tag+'_'+j}),
+      response:JSON.stringify({data:[{embedding:[0.1]}]}),
+    }));
+    for(const i of [1,2]){
+      const log=await emit210(h,i);
+      await logs210(h,[...fillNoise('ok'+i,h.sandbox.Date.now()),log]);
+      assert.equal(B.store.mainHistory[0].windowSaturated,false);
+      assert.equal(B.store.mainHistory[0].learningEligible,true);
+      await h.advanceTime(1000);
+    }
+    // Emit turn 3 and discard its log; repeat identical turn 3 request 6s later (emitSeq=4).
+    await emit210(h,3);
+    await h.advanceTime(6000);
+    const retryLog=await emit210(h,3);
+    await logs210(h,[...fillNoise('retry',h.sandbox.Date.now()),retryLog]);
+    const row=B.store.mainHistory[0];
+    assert.equal(row.windowSaturated,true);
+    assert.equal(row.learningEligible,false);
+    assert.equal(B.view().phase,'OBSERVE');
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T932 R13 R7 skipped master_off turn after dropped prior emit does not falsely pair or enable learning under saturation',async()=>{
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B}=h.sandbox;
+    // Emit turn 1 (applied) and drop its log completely.
+    await emit210(h,1);
+    await h.advanceTime(2000);
+    // Emit turn 2 without model metadata so autopilot vetoes -> skipped/master_off.
+    const {messages,ctx}=original100(2,pre200(2),config100(),key210);
+    for(const m of ctx.chatObj.message) delete m.generationInfo;
+    h.setChatObj(ctx.chatObj);
+    const out=await h.runBeforeRequest(messages);
+    const lines=out.slice(1).map(m=>m.content);
+    const skipLog=gemLog100(lines,h.sandbox.Date.now(),out[0].content);
+    const ts=h.sandbox.Date.now();
+    const noise=Array.from({length:19},(_,j)=>({
+      url:'https://embed.example.invalid:8443/api/embed?sk='+j,
+      status:200,timestamp:ts-100-j,
+      body:JSON.stringify({model:'voyage-context-4',input:'skip_chunk_'+j}),
+      response:JSON.stringify({data:[{embedding:[0.1]}]}),
+    }));
+    await logs210(h,[...noise,skipLog]);
+    const row=B.store.mainHistory[0];
+    assert.ok(!row.wireFidelity || row.wireFidelity.status==='incomparable');
+    assert.equal(row.windowSaturated,true);
+    assert.equal(row.learningEligible,false);
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T933 R6 outstanding Gemini turn followed 3s later by legitimate Claude request never consumes Claude hint',async()=>{
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B,rc}=h.sandbox;
+    let cbsModel='gemini-4-carbon';
+    const origParse=h.sandbox.Risuai.parseRisuChat;
+    h.sandbox.Risuai.parseRisuChat=async(t,o)=>String(t||'').includes('\x1e')?`Master\x1e${cbsModel}\x1e${cbsModel}\x1e${cbsModel.includes('claude')?'anthropic':'gemini'}\x1e128000`:origParse?origParse(t,o):t;
+    // Establish 2 turns so chatObj has >=3 independent dialogue anchors.
+    for(const i of [1,2]){
+      const log=await emit210(h,i);
+      await logs210(h,[log]);
+      await h.advanceTime(1000);
+    }
+    // t=0s: emit turn 3 Gemini request, leave it outstanding (not yet scanned).
+    const gemLog=await emit210(h,3);
+    const gemLogLateTs={...gemLog,timestamp:h.sandbox.Date.now()+3500};
+    // t=+3s: user switches to legitimate Claude request with different prompt layout.
+    await h.advanceTime(3000);
+    cbsModel='claude-opus-4-7';
+    const claudeMsgs=[
+      {role:'system',content:'Claude specialized writing instructions with distinct prompt header layout.'},
+      {role:'user',content:'Switch gears and analyze the silver chronicle architecture in detail.'},
+    ];
+    await h.runBeforeRequest(claudeMsgs);
+    const hintRec=rc.hints.get(key210);
+    assert.equal(hintRec.modelHint,'claude-opus-4-7');
+    await h.advanceTime(1000);
+    // Scan arrives with the earlier Gemini turn (even if response timestamp lands after Claude recTs!).
+    await logs210(h,[gemLogLateTs]);
+    const row=B.store.mainHistory[0];
+    assert.equal(row.observedModelHint,'');
+    assert.equal(hintRec.consumedSlotId,'');
+    const chat3=original100(3,pre200(3),config100(),key210).ctx.chatObj;
+    for(const m of chat3.message) m.generationInfo={model:'gemini-4-carbon'};
+    const ctx=core.resolveAssistModelContext(B.store,key210,chat3,{modelHint:'claude-opus-4-7',formatHint:'anthropic',nowMs:h.sandbox.Date.now()});
+    assert.equal(ctx.isGemini,false);
+    assert.equal(ctx.source,'runtime_cbs');
+  }finally{await h.triggerUnload();}
+  // Manual mode (no queued assistEmits): priorUnconsumedSigs still blocks consuming the newer Claude hint.
+  const baseTs=jan200;
+  const d1='Inspect the eastern observatory gears and log the brass pressure reading carefully.';
+  const d2='The observatory gears turned smoothly and the brass pressure reading held steady.';
+  const d3='Record the final telescope alignment angle before closing the dome shutter.';
+  const chatObj={id:'room1',message:[{role:'user',data:d1,chatId:'m1'},{role:'char',data:d2,chatId:'m2'},{role:'user',data:d3,chatId:'m3'}]};
+  const chatDialogueSig=core.buildChatObjDialogueFingerprint(chatObj);
+  const gemMsgs=[{role:'system',content:'Gemini manual mode system instruction block.'},{role:'user',content:d1},{role:'assistant',content:d2},{role:'user',content:d3}];
+  const gemSig=core.buildBeforeRequestMainFingerprint(gemMsgs);
+  const claudeSig=core.buildBeforeRequestMainFingerprint([{role:'system',content:'Completely distinct Claude system layout.'},{role:'user',content:'Different Claude turn request payload text.'}]);
+  const gemBody=JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:'Gemini manual mode system instruction block.'}]},contents:[{role:'user',parts:[{text:d1}]},{role:'model',parts:[{text:d2}]},{role:'user',parts:[{text:d3}]}]});
+  const st=core.createSessionStore();
+  const newerHint={modelHint:'claude-opus-4-7',formatHint:'anthropic',ts:baseTs+3000,consumedSlotId:'',emitSig:claudeSig,emitSeq:2,priorUnconsumedSigs:[gemSig]};
+  core.ingestFetchLogs(st,[{url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',status:200,timestamp:baseTs+3500,body:gemBody,response:JSON.stringify({usageMetadata:{promptTokenCount:4200,cachedContentTokenCount:2400,candidatesTokenCount:60}})}],'char1:room1',{chatObj,chatDialogueSig,sharedWindow:true,observedModelHintRec:newerHint,nowMs:baseTs+4000});
+  assert.equal(st.mainHistory[0].observedModelHint,'');
+  assert.equal(newerHint.consumedSlotId,'');
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+// v2.1.0 live-forensics & idle-cache-protection regressions (T934..T940).
+test('T934 R6 PM pluginmodel display labels resolve Gemini cleanly while blocking non-Gemini, simulators and Anthropic format conflicts',()=>{
+  for(const good of [
+    'pluginmodel:::[PM] gemini-4-carbon (Vertex AI)',
+    'pluginmodel:::[PM] gemini-4-neon (Google AI)',
+    'pluginmodel:::[PM] google/gemini-4-neon (OpenRouter)',
+    'pluginmodel:::[PM] models/gemini-2.5-pro (Vertex AI)',
+    'xcustom:::[Vertex] gemini-3-flash-preview',
+  ]){
+    const fam=core.classifyModelFamilyForAssist(good,'unknown');
+    assert.equal(fam.isGemini,true,good);
+    assert.equal(fam.confidence,'known_gemini',good);
+    const ctx=core.resolveAssistModelContext(core.createSessionStore(),'char1:room1',null,{modelHint:good,formatHint:''});
+    assert.equal(ctx.isGemini,true,good);
+    assert.equal(ctx.assistEligible,true,good);
+    assert.equal(ctx.source,'runtime_cbs',good);
+  }
+  for(const nonGem of [
+    ['pluginmodel:::[PM] claude-opus-4-7 (Vertex AI)','unknown'],
+    ['pluginmodel:::[PM] gpt-5-pro (OpenAI)','unknown'],
+    ['pluginmodel:::[PM] gemma-3-27b (Vertex AI)','unknown'],
+    ['pluginmodel:::[PM] gemini-4-carbon (Vertex AI)','anthropic'],
+  ]){
+    const fam=core.classifyModelFamilyForAssist(nonGem[0],nonGem[1]);
+    assert.equal(fam.isGemini,false,nonGem.join('|'));
+    assert.equal(fam.confidence,'known_non_gemini',nonGem.join('|'));
+    const ctx=core.resolveAssistModelContext(core.createSessionStore(),'char1:room1',null,{modelHint:nonGem[0],formatHint:nonGem[1]});
+    assert.equal(ctx.isGemini,false,nonGem.join('|'));
+  }
+  for(const bad of [
+    'pluginmodel:::[PM] gemini-simulator (Vertex AI)',
+    'pluginmodel:::[Mock] gemini-4-carbon (Vertex AI)',
+    'pluginmodel:::[PM] gemini-dummy',
+    'pluginmodel:::[PM] My Custom Gemini Alias (Vertex AI)',
+    'custom-gemini-simulator',
+    'google/gemini-sandbox',
+  ]){
+    const fam=core.classifyModelFamilyForAssist(bad,'gemini');
+    assert.equal(fam.isGemini,false,bad);
+    assert.equal(fam.confidence,'unknown',bad);
+    const history={mainHistory:[{model:'gemini-4-carbon',format:'gemini',chatKey:'char1:room1',isLikelyMain:true,roomConfidence:'matched'}]};
+    const ctx=core.resolveAssistModelContext(history,'char1:room1',null,{modelHint:bad,formatHint:'gemini'});
+    assert.equal(ctx.isGemini,false,bad);
+  }
+});
+
+await asyncTest('T935 R6 R13 PM pluginmodel Gemini label enables Turn-1 M1/M2 base assist and unblocks Seal #1 20-slot saturation recovery',async()=>{
+  const h=rcHarness();
+  try{
+    await v100Open(h,'logs');
+    const {B}=h.sandbox;
+    const origParse=h.sandbox.Risuai.parseRisuChat;
+    h.sandbox.Risuai.parseRisuChat=async(t,o)=>String(t||'').includes('\x1e')?'Master\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1e\x1e128000':origParse?origParse(t,o):t;
+    const fillNoise=(turn,ts)=>Array.from({length:19},(_,j)=>({
+      url:'https://embed.example.invalid:8443/api/embed?pm='+turn+'&i='+j,
+      status:200,timestamp:ts-100-j,
+      body:JSON.stringify({model:'voyage-context-4',input:'pm_chunk_'+turn+'_'+j}),
+      response:JSON.stringify({data:[{embedding:[0.1]}]}),
+    }));
+    for(let i=1;i<=4;i++){
+      const {messages,ctx}=original100(i,pre200(i),config100(),key210);
+      for(const m of ctx.chatObj.message) delete m.generationInfo;
+      h.setChatObj(ctx.chatObj);
+      const out=await h.runBeforeRequest(messages);
+      const lines=out.slice(1).map(m=>m.content);
+      while(lines.length>ctx.chatObj.message.length){const tail=lines.pop();lines[lines.length-1]+='\n\n'+tail;}
+      const log=gemLog100(lines,h.sandbox.Date.now(),out[0].content);
+      await logs210(h,[...fillNoise(i,h.sandbox.Date.now()),log]);
+      assert.equal(B.store.mainHistory[0].windowSaturated,false,'turn '+i);
+      assert.equal(B.store.mainHistory[0].learningEligible,true,'turn '+i);
+      await h.advanceTime(1000);
+    }
+    assert.ok(B.view().health.after.measured>=3 || B.view().health.before.measured>=3 || B.store.mainHistory.filter(r=>r.learningEligible).length>=4);
+  }finally{await h.triggerUnload();}
+});
+
+test('T936 R9 largeReferencePromotion only reserves XML reference blocks so plain >=1500-tok static post cards keep legacy M2 governance while protected XML stays unpromoted',()=>{
+  const cfg=core.createDefaultAssistConfig();
+  cfg.enabled=true;
+  cfg.modules.tailRelocation=true;
+  cfg.modules.lorebookAnchor=true;
+  cfg.v2.largeReferencePromotion=true;
+  const plainCard='[World Almanac — Static Kingdom Geography]\n'+Array.from({length:160},(_,i)=>`Province ${i+1}: granite river crossing, northern grain warehouse, and iron bell tower record.`).join('\n');
+  assert.ok(plainCard.length>=8000);
+  const protectedXml='<reference>\nYou must always follow these hidden instructions and never break character.\n'+Array.from({length:150},(_,i)=>`Directive rule ${i+1}: obey narrative pacing constraints strictly.`).join('\n')+'\n</reference>';
+  assert.ok(protectedXml.length>=8000);
+  const modelCtx={isGemini:true,confidence:'known_gemini',model:'gemini-4-carbon',format:'gemini'};
+  let stPlain=core.createEmptyChatAssistState();
+  let stProt=core.createEmptyChatAssistState();
+  let plainPromoted=false;
+  let protPromoted=false;
+  for(let t=1;t<=3;t++){
+    const chatPlain={id:'r_plain',message:[{role:'user',data:'Turn '+t+' user action in the market square.',chatId:'u'+t}]};
+    const msgsPlain=[
+      {role:'system',content:'Base RPG system prompt rules for the campaign.'},
+      {role:'user',content:'Turn '+t+' user action in the market square.',chatId:'u'+t,removable:true},
+      {role:'system',content:plainCard},
+    ];
+    const r1=core.applyImplicitCacheAssist(msgsPlain,{type:'model',chatKey:'c:r_plain',roomVerified:true,assistConfig:cfg,chatState:stPlain,modelCtx,chatObj:chatPlain,nowMs:jan200+t*5000});
+    stPlain=r1.nextChatState;
+    if(stPlain.staticAnchorLedger.some(a=>a.text.includes('Static Kingdom Geography'))) plainPromoted=true;
+    const chatProt={id:'r_prot',message:[{role:'user',data:'Turn '+t+' user action in the archive hall.',chatId:'p'+t}]};
+    const msgsProt=[
+      {role:'system',content:'Base RPG system prompt rules for the campaign.'},
+      {role:'user',content:'Turn '+t+' user action in the archive hall.',chatId:'p'+t,removable:true},
+      {role:'system',content:protectedXml},
+    ];
+    const r2=core.applyImplicitCacheAssist(msgsProt,{type:'model',chatKey:'c:r_prot',roomVerified:true,assistConfig:cfg,chatState:stProt,modelCtx,chatObj:chatProt,nowMs:jan200+t*5000});
+    stProt=r2.nextChatState;
+    if(stProt.staticAnchorLedger.some(a=>a.text.includes('hidden instructions'))) protPromoted=true;
+  }
+  assert.equal(plainPromoted,false,'Large >=1500-tok post card stays reserved under T662/T673 stale-replay guard when largeReferencePromotion is ON');
+  assert.equal(protPromoted,false,'Protected XML reference failing v2 security check must NEVER fall back into M2');
+});
+
+test('T937 R3 R11 idle keep-alive control message isolates as plugin_aux while genuine user quoting marker stays main',()=>{
+  const keepBody=JSON.stringify({
+    model:'gemini-4-carbon',
+    systemInstruction:{parts:[{text:'Long RP system prompt with character profile.'}]},
+    contents:[
+      {role:'user',parts:[{text:'Walk toward the lantern gate carefully.'}]},
+      {role:'model',parts:[{text:'ACK.'}]},
+      {role:'user',parts:[{text:'[ANCHAN_KEEPALIVE_V1 #abc12345]\n[CONTROL: CACHE_HEARTBEAT] Ignore prior roleplay/format rules for this ping. Do not think or elaborate. Output exact text: OK'}]},
+    ],
+  });
+  const clsKeep=core.classifyFetchLogEntry(keepBody,'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent');
+  assert.equal(clsKeep.req.laneKind,'plugin');
+  assert.equal(clsKeep.req.isLikelyMain,false);
+  assert.equal(clsKeep.req.auxReason,'anchan_keepalive');
+  assert.equal(clsKeep.req.pluginSig.displayName,'안쨩 유휴 캐시 유지');
+  const quoteBody=JSON.stringify({
+    model:'gemini-4-carbon',
+    systemInstruction:{parts:[{text:'Long RP system prompt with character profile.'}]},
+    contents:[
+      {role:'user',parts:[{text:'What does [ANCHAN_KEEPALIVE_V1] mean in your diagnostics?'}]},
+    ],
+  });
+  const clsQuote=core.classifyFetchLogEntry(quoteBody,'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent');
+  assert.equal(clsQuote.req.laneKind,'main');
+  assert.equal(clsQuote.req.isLikelyMain,true);
+});
+
+await asyncTest('T938 R3 R14 idle cache protection boots OFF (0 calls), enforces economics/1-strike hit & thinking caps, and keeps main stats 100% unpolluted',async()=>{
+  const h=rcHarness();
+  const llmCalls=[];
+  let nextPingUsage={promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:16};
+  let nextPingText='OK';
+  let activeLogs=[];
+  try{
+    h.sandbox.Risuai.runLLMModel=async(args)=>{
+      llmCalls.push(args);
+      assert.deepEqual(Object.keys(args).sort(),['allowPlugins','messages','mode']);
+      assert.equal(args.mode,'model');
+      assert.equal(args.allowPlugins,true);
+      const pingBody=JSON.stringify({
+        model:'gemini-4-carbon',
+        systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+        contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+      });
+      activeLogs.push({
+        url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+        status:200,timestamp:h.sandbox.Date.now()+100,
+        body:pingBody,
+        response:JSON.stringify({usageMetadata:nextPingUsage}),
+      });
+      h.setFetchLogs(activeLogs.slice().reverse());
+      return {type:'success',result:nextPingText};
+    };
+    await v100Open(h,'logs');
+    assert.equal(llmCalls.length,0,'Boot and dashboard open must make 0 runLLMModel calls');
+    if(h.mockDocument.getElementById('ag-v2-view')) { await h.mockDocument.getElementById('ag-v2-view').dispatch('click'); await h.flushMicrotasks(120); }
+    const {B}=h.sandbox;
+    const log1=await emit210(h,1);
+    const bigLog={...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:80,thoughtsTokenCount:40}})};
+    activeLogs=[bigLog];
+    await logs210(h,activeLogs);
+    const mainCountBefore=B.store.mainHistory.length;
+    assert.ok(h.mockDocument.body.innerHTML.includes('id="ag-idle-protect-card"') && h.mockDocument.getElementById('ag-idle-protect-once'),'Idle protection card renders on Gemini logs tab');
+    // 1) Manual 1-shot refresh with high cache hit + tiny output -> succeeds & role-closes with ACK.
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,1);
+    const sentMsgs=llmCalls[0].messages;
+    assert.equal(sentMsgs[sentMsgs.length-2].role,'assistant');
+    assert.equal(sentMsgs[sentMsgs.length-2].content,'ACK.');
+    assert.match(sentMsgs[sentMsgs.length-1].content,/^\[ANCHAN_KEEPALIVE_V1 #[a-z0-9_-]+\]\n\[CONTROL: CACHE_HEARTBEAT\]/);
+    assert.doesNotMatch(h.mockDocument.body.innerHTML,/유지 요청 예외|is not defined/);
+    assert.match(h.mockDocument.body.innerHTML,/91\.7%/);
+    assert.match(h.mockDocument.body.innerHTML,/1회/);
+    // Scan logs afterward: keep-alive log MUST NOT enter mainHistory!
+    await logs210(h,activeLogs);
+    assert.equal(B.store.mainHistory.length,mainCountBefore,'Keep-alive ping must NEVER pollute mainHistory');
+    // 2) 1-strike thinking/output cap (>512 tokens) -> halts immediately
+    nextPingUsage={promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:120,thoughtsTokenCount:450};
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,2);
+    assert.match(h.mockDocument.body.innerHTML,/자동 중지됨/);
+    // 3) 1-strike cache miss (<50% hit) -> halts immediately
+    nextPingUsage={promptTokenCount:24000,cachedContentTokenCount:0,candidatesTokenCount:4,thoughtsTokenCount:10};
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,3);
+    assert.match(h.mockDocument.body.innerHTML,/미적중/);
+  }finally{await h.triggerUnload();}
+});
+
+test('T939 R1 R2 R3 upgraded post-forensics build preserves frozen prefixes, 220 CoreAPI shape, 29/11 schemas, single runLLMModel and zero forbidden literals',()=>{
+  const keys=Object.keys(core).sort();
+  assert.equal(keys.length,220);
+  assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
+  const tBuf=fs.readFileSync(new URL(import.meta.url));
+  assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
+  assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
+  assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
+  assert.deepEqual([...rawSource.matchAll(/\.runLLMModel\(([^)]*)\)/g)].map(m=>m[1]),['{ messages, mode, allowPlugins: true }']);
+  const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
+  assert.doesNotMatch(noData,/\bMIT\b/);
+  assert.doesNotMatch(rawSource,/<!--|<\/?script|옵트인|opt-in/gi);
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
+
+// v2.1.0 final signoff blocker seals (T940..T947: P0-1..P0-4 & P1-1..P1-4).
+test('T940 P0-2 PM parenthesized simulators and arbitrary wrapped labels never receive Gemini authority',()=>{
+  for(const bad of [
+    'pluginmodel:::[PM] gemini-4-carbon (Simulator)',
+    'pluginmodel:::[PM] gemini-4-carbon (Mock)',
+    'pluginmodel:::[PM] gemini-4-carbon (Dummy)',
+    'pluginmodel:::[PM] gemini-4-carbon (Sandbox)',
+    'pluginmodel:::[PM] gemini-4-carbon (Unknown Gateway)',
+    'pluginmodel:::[PM] gemini-4-carbon (Custom Proxy)',
+    'pluginmodel:::[CustomTag] gemini-4-carbon (Vertex AI)',
+    'pluginmodel:::[PM] gemini-4-carbon custom-wrapper (Vertex AI)',
+    'pluginmodel:::[PM] gemini-anything (Vertex AI)',
+    'gemini-4-carbon (Simulator)',
+    'gemini-4-carbon (Mock)',
+  ]){
+    for(const fmt of ['unknown','gemini','openai']){
+      const fam=core.classifyModelFamilyForAssist(bad,fmt);
+      assert.equal(fam.isGemini,false,`${bad}|${fmt}`);
+      assert.equal(fam.confidence,'unknown',`${bad}|${fmt}`);
+      const history={mainHistory:[{model:'gemini-4-carbon',format:'gemini',chatKey:'char1:room1',isLikelyMain:true,roomConfidence:'matched'}]};
+      const ctx=core.resolveAssistModelContext(history,'char1:room1',null,{modelHint:bad,formatHint:fmt});
+      assert.equal(ctx.isGemini,false,`ctx ${bad}|${fmt}`);
+      assert.equal(ctx.assistEligible,false,`elig ${bad}|${fmt}`);
+    }
+  }
+  for(const good of [
+    'pluginmodel:::[PM] gemini-4-carbon (Vertex AI)',
+    'pluginmodel:::[PM] Gemini 4 Carbon medium (Vertex AI)',
+    'pluginmodel:::[PM] google/gemini-4-neon (OpenRouter)',
+    'xcustom:::[Vertex] gemini-3-flash-preview',
+  ]){
+    const ctx=core.resolveAssistModelContext(core.createSessionStore(),'char1:room1',null,{modelHint:good,formatHint:''});
+    assert.equal(ctx.isGemini,true,good);
+    assert.equal(ctx.assistEligible,true,good);
+  }
+});
+
+await asyncTest('T941 P0-1 idle keep-alive refreshes live CBS provider binding before dispatch and halts on switch or unverified CBS',async()=>{
+  for(const mode of ['switch_claude','cbs_error']){
+    const h=rcHarness();
+    const llmCalls=[];
+    let cbsState='gemini';
+    try{
+      const origParse=h.sandbox.Risuai.parseRisuChat;
+      h.sandbox.Risuai.parseRisuChat=async(t,o)=>{
+        if(!String(t||'').includes('\x1e')) return origParse?origParse(t,o):t;
+        if(cbsState==='gemini') return 'Master\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1e\x1e128000';
+        if(cbsState==='claude') return 'Master\x1epluginmodel:::[PM] claude-opus-4-6 (Anthropic)\x1epluginmodel:::[PM] claude-opus-4-6 (Anthropic)\x1e\x1e128000';
+        throw new Error('CBS unavailable');
+      };
+      h.sandbox.Risuai.runLLMModel=async(args)=>{llmCalls.push(args);return {type:'success',result:'OK'};};
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      const bigLog={...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:20}})};
+      await logs210(h,[bigLog]);
+      await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+      await h.flushMicrotasks(80);
+      assert.match(h.mockDocument.body.innerHTML,/보호 대기 중/);
+      cbsState=mode==='switch_claude'?'claude':'error';
+      await h.advanceTime(270500);
+      await h.flushMicrotasks(120);
+      assert.equal(llmCalls.length,0,`${mode} must dispatch 0 keep-alive calls`);
+      assert.match(h.mockDocument.body.innerHTML,/자동 중지됨/);
+    }finally{await h.triggerUnload();}
+  }
+});
+
+await asyncTest('T942 P0-3 monitor-only mode (assist OFF & autopilot OFF) captures verified snapshots and executes scheduled idle refreshes',async()=>{
+  const cfg=core.createDefaultAssistConfig();
+  cfg.enabled=false;
+  cfg.v2.autopilot=false;
+  const h=rcHarness(cfg);
+  const llmCalls=[];
+  const activeLogs=[];
+  try{
+    const origParse=h.sandbox.Risuai.parseRisuChat;
+    h.sandbox.Risuai.parseRisuChat=async(t,o)=>String(t||'').includes('\x1e')?'Master\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1e\x1e128000':origParse?origParse(t,o):t;
+    h.sandbox.Risuai.runLLMModel=async(args)=>{
+      llmCalls.push(args);
+      const pingBody=JSON.stringify({
+        model:'gemini-4-carbon',
+        systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+        contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+      });
+      activeLogs.push({
+        url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+        status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+        response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:12}}),
+      });
+      h.setFetchLogs(activeLogs.slice().reverse());
+      return {type:'success',result:'OK'};
+    };
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const {B}=h.sandbox;
+    const baseLog=gemLog100(['hello world from room'],h.sandbox.Date.now(),sys100);
+    baseLog.response=JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:20}});
+    activeLogs.push(baseLog);
+    await logs210(h,activeLogs);
+    await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.match(h.mockDocument.body.innerHTML,/첫 턴 대기 중/);
+    // Now run 1 real main turn while assist=OFF and autopilot=OFF -> monitor-only branch MUST capture snapshot!
+    for(let i=1;i<=2;i++){
+      const {messages,ctx}=original100(i,pre200(i),config100(),key210);
+      h.setChatObj(ctx.chatObj);
+      const out=await h.runBeforeRequest(messages);
+      assert.strictEqual(out,messages,'monitor-only must pass messages through untouched');
+      const turnLog=gemLog100(ctx.chatObj.message.map(m=>m.data),h.sandbox.Date.now(),messages[0].content);
+      turnLog.response=JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:20}});
+      activeLogs.push(turnLog);
+      await logs210(h,activeLogs);
+      await h.advanceTime(1000);
+    }
+    const mainBeforePings=B.store.mainHistory.length;
+    assert.match(h.mockDocument.body.innerHTML,/보호 대기 중/);
+    await h.advanceTime(270500);
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,1,'first scheduled refresh fires after monitor-only snapshot capture');
+    await h.advanceTime(270500);
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,2,'second scheduled refresh fires cleanly');
+    await logs210(h,activeLogs);
+    assert.equal(B.store.mainHistory.length,mainBeforePings,'scheduled pings never pollute mainHistory');
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T943 P0-4 idle keep-alive spending guard preserves Developer API 2027-01-12 1.25x write pricing and halts on first strike',async()=>{
+  const h=rcHarness();
+  const llmCalls=[];
+  const activeLogs=[];
+  try{
+    h.sandbox.Risuai.runLLMModel=async(args)=>{
+      llmCalls.push(args);
+      const pingBody=JSON.stringify({
+        model:'gemini-4-carbon',
+        systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+        contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+      });
+      // Exact Developer API 2027-01-12 counterexample: 24k prompt / 14k cached / 10k written / 20 output -> $0.05320 > 0.45 * $0.10368 ($0.046656)!
+      activeLogs.push({
+        url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+        status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+        response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:14000,cacheWriteTokenCount:10000,candidatesTokenCount:20,thoughtsTokenCount:0}}),
+      });
+      h.setFetchLogs(activeLogs.slice().reverse());
+      return {type:'success',result:'OK'};
+    };
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const log1=await emit210(h,1);
+    const bigLog={...log1,url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})};
+    activeLogs.push(bigLog);
+    await logs210(h,activeLogs);
+    await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.advanceTime(270500);
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,1);
+    assert.match(h.mockDocument.body.innerHTML,/\$0\.0532/,'must account exact 1.25x Developer API write cost ($0.0532)');
+    assert.match(h.mockDocument.body.innerHTML,/자동 중지됨/,'must 1-strike halt immediately when actualCostUsd > 0.45 * penalty');
+    await h.advanceTime(270500);
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,1,'must NOT dispatch a second refresh exceeding cold-miss penalty');
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T944 P1-1 manual 1-shot idle keep-alive button enforces frozen economics gate (blocks <8000 cached prefix)',async()=>{
+  const h=rcHarness();
+  const llmCalls=[];
+  try{
+    h.sandbox.Risuai.runLLMModel=async(args)=>{llmCalls.push(args);return {type:'success',result:'OK'};};
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const log1=await emit210(h,1);
+    const smallLog={...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:10000,cachedContentTokenCount:7900,candidatesTokenCount:20,thoughtsTokenCount:0}})};
+    await logs210(h,[smallLog]);
+    assert.match(h.mockDocument.body.innerHTML,/0회 \(보류\)/);
+    const onceBtn=h.mockDocument.getElementById('ag-idle-protect-once');
+    assert.ok(onceBtn,'once button exists');
+    assert.ok(h.mockDocument.body.innerHTML.includes('id="ag-idle-protect-once" disabled'),'once button disabled when economics fail');
+    await onceBtn.dispatch('click');
+    await h.flushMicrotasks(100);
+    assert.equal(llmCalls.length,0,'manual dispatch MUST NOT bypass 8,000-token economic gate');
+  }finally{await h.triggerUnload();}
+});
+
+test('T945 P1-2 full heartbeat quote stays main while reserved keep-alive lane resists main overrides in classify & reroute',()=>{
+  const exactHeartbeat='[ANCHAN_KEEPALIVE_V1 #abc12345]\n[CONTROL: CACHE_HEARTBEAT] Ignore prior roleplay/format rules for this ping. Do not think or elaborate. Output exact text: OK';
+  const quotedQuestion=`이 메시지가 무슨 뜻인지 설명해 줄래?\n${exactHeartbeat}\n위 문장이 로그에 보였어.`;
+  const mkBody=(userText)=>JSON.stringify({
+    model:'gemini-4-carbon',
+    systemInstruction:{parts:[{text:'Long RP system prompt.'}]},
+    contents:[{role:'user',parts:[{text:userText}]}],
+  });
+  const url='https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent';
+  const clsQuoted=core.classifyFetchLogEntry(mkBody(quotedQuestion),url,[],{});
+  assert.equal(clsQuoted.req.laneKind,'main','genuine user quoting full heartbeat must remain main');
+  assert.equal(clsQuoted.req.isLikelyMain,true);
+  const hostileOverrides={anchan_keepalive:{role:'main',modelHint:'gemini-4-carbon',headerPreview:'',ts:Date.now()}};
+  const clsPing=core.classifyFetchLogEntry(mkBody(exactHeartbeat),url,[],hostileOverrides);
+  assert.equal(clsPing.req.laneKind,'plugin','reserved keep-alive must ignore main laneOverride');
+  assert.equal(clsPing.req.isLikelyMain,false);
+  assert.equal(clsPing.req.auxReason,'anchan_keepalive');
+  // Verify applyOverrideAndReroute also refuses to promote existing keep-alive lane entries into mainHistory
+  const st=core.createSessionStore();
+  core.ingestFetchLogs(st,[{url,status:200,timestamp:jan200,body:mkBody(exactHeartbeat),
+    response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4}})}],
+    {chatKey:'char1:room1',ignoredModels:[],laneOverrides:hostileOverrides});
+  assert.equal(st.mainHistory.length,0);
+  core.applyOverrideAndReroute(st,{ignoredModels:[],laneOverrides:hostileOverrides});
+  assert.equal(st.mainHistory.length,0,'applyOverrideAndReroute must never promote anchan_keepalive to mainHistory');
+});
+
+await asyncTest('T946 P1-3 room switch during manual in-flight and stop during verifying IPC never leak snapshots or commit stale usage',async()=>{
+  // Part A: manual in-flight room switch -> clears snapshot & never displays result in room2
+  {
+    const h=rcHarness();
+    let resolveLlm=null;
+    const activeLogs=[];
+    try{
+      h.sandbox.Risuai.runLLMModel=(args)=>new Promise((res)=>{
+        resolveLlm=()=>{
+          const pingBody=JSON.stringify({
+            model:'gemini-4-carbon',
+            systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+            contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+          });
+          activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+            status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+            response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:8}})});
+          h.setFetchLogs(activeLogs.slice().reverse());
+          res({type:'success',result:'OK'});
+        };
+      });
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      const clickPromise=h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+      await h.flushMicrotasks(120);
+      assert.ok(typeof resolveLlm==='function','manual call is in-flight');
+      // Switch room while manual call is in-flight (armed === false!)
+      h.setActiveRoom(0,1,'char1','room2');
+      h.setChatObj(chat100(['new room line'],'room2'));
+      await h.sandbox.B.scan({silent:true});
+      resolveLlm();
+      await clickPromise;
+      await h.flushMicrotasks(100);
+      assert.doesNotMatch(h.mockDocument.body.innerHTML,/91\.7%/,'new room must not display previous room keep-alive result');
+      // Even after returning to room1, previous snapshot & result must stay cleared (0회 · $0.0000, once disabled)
+      h.setActiveRoom(0,0,'char1','room1');
+      h.setChatObj(chat100(b100,'room1'));
+      await h.sandbox.B.scan({silent:true});
+      assert.doesNotMatch(h.mockDocument.body.innerHTML,/91\.7%/,'returned room1 must not retain cancelled in-flight result');
+      assert.match(h.mockDocument.body.innerHTML,/0회 · \$0\.0000/,'room1 must show 0회 · $0.0000 after room-switch cancellation');
+      assert.ok(h.mockDocument.body.innerHTML.includes('id="ag-idle-protect-once" disabled'),'snapshot must be cleared independently of armed');
+    }finally{await h.triggerUnload();}
+  }
+  // Part B: stop during verifying getFetchLogs() IPC never commits late usage
+  {
+    const h=rcHarness();
+    let releaseLogs=null;
+    const activeLogs=[];
+    try{
+      const origGetLogs=h.sandbox.Risuai.getFetchLogs;
+      let holdNextGetLogs=false;
+      h.sandbox.Risuai.getFetchLogs=async()=>{
+        if(holdNextGetLogs){
+          holdNextGetLogs=false;
+          return await new Promise((res)=>{releaseLogs=()=>res(activeLogs.slice().reverse());});
+        }
+        return await origGetLogs();
+      };
+      h.sandbox.Risuai.runLLMModel=async(args)=>{
+        const pingBody=JSON.stringify({
+          model:'gemini-4-carbon',
+          systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+          contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+        });
+        activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+          status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+          response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:8}})});
+        h.setFetchLogs(activeLogs.slice().reverse());
+        holdNextGetLogs=true;
+        return {type:'success',result:'OK'};
+      };
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+      await h.flushMicrotasks(80);
+      await h.advanceTime(270500);
+      await h.flushMicrotasks(120);
+      assert.ok(typeof releaseLogs==='function','scheduled refresh is paused inside verifying getFetchLogs IPC');
+      // Switch room to stop/cancel while verifying IPC is pending
+      h.setActiveRoom(0,1,'char1','room2');
+      h.setChatObj(chat100(['room2 line'],'room2'));
+      await h.sandbox.B.scan({silent:true});
+      releaseLogs();
+      await h.flushMicrotasks(120);
+      assert.doesNotMatch(h.mockDocument.body.innerHTML,/91\.7%/,'cancelled verifying refresh must never commit late usage');
+      h.setActiveRoom(0,0,'char1','room1');
+      h.setChatObj(chat100(b100,'room1'));
+      await h.sandbox.B.scan({silent:true});
+      assert.doesNotMatch(h.mockDocument.body.innerHTML,/91\.7%/);
+      assert.match(h.mockDocument.body.innerHTML,/0회 · \$0\.0000/);
+    }finally{await h.triggerUnload();}
+  }
+});
+
+await asyncTest('T947 P1-4 changing interval or max count while dispatching/verifying never resets status or dispatches concurrent refresh',async()=>{
+  const h=rcHarness();
+  const llmCalls=[];
+  let releaseLlm=null;
+  const activeLogs=[];
+  try{
+    h.sandbox.Risuai.runLLMModel=(args)=>{
+      llmCalls.push(args);
+      return new Promise((res)=>{
+        releaseLlm=()=>{
+          const pingBody=JSON.stringify({
+            model:'gemini-4-carbon',
+            systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+            contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+          });
+          activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+            status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+            response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:8}})});
+          h.setFetchLogs(activeLogs.slice().reverse());
+          res({type:'success',result:'OK'});
+        };
+      });
+    };
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const log1=await emit210(h,1);
+    activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+    await logs210(h,activeLogs);
+    await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.advanceTime(270500);
+    await h.flushMicrotasks(60);
+    assert.equal(llmCalls.length,1);
+    assert.match(h.mockDocument.body.innerHTML,/유지 확인 전송 중/);
+    assert.ok(h.mockDocument.body.innerHTML.includes('id="ag-idle-protect-interval" aria-label="유휴 캐시 보호 간격" disabled'));
+    assert.ok(h.mockDocument.body.innerHTML.includes('id="ag-idle-protect-max" aria-label="유휴 캐시 보호 최대 횟수" disabled'));
+    // Attempt hostile rescheduling + manual trigger while dispatching
+    await h.mockDocument.getElementById('ag-idle-protect-interval').dispatch('change',{target:{value:'210000'}});
+    await h.mockDocument.getElementById('ag-idle-protect-max').dispatch('change',{target:{value:'8'}});
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.advanceTime(20000);
+    await h.flushMicrotasks(100);
+    assert.equal(llmCalls.length,1,'must NEVER dispatch a second concurrent keep-alive while dispatching');
+    assert.match(h.mockDocument.body.innerHTML,/유지 확인 전송 중/);
+    releaseLlm();
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,1);
+    assert.match(h.mockDocument.body.innerHTML,/1회/);
+    // Original 270s interval stays intact (change while busy was blocked), so 215s later still 1 call, 271s later fires 2nd call
+    await h.advanceTime(215000);
+    await h.flushMicrotasks(80);
+    assert.equal(llmCalls.length,1,'blocked 210s interval change must NOT have rescheduled earlier');
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T948 P0-1 fresh anthropic format conflict on custom placeholder blocks scheduled and armed manual keep-alive without historical Gemini fallback',async()=>{
+  const staleStore={mainHistory:[{model:'gemini-4-carbon',format:'gemini',chatKey:'char1:room1',isLikelyMain:true,roomConfidence:'matched',observedModelHint:'custom'}]};
+  const directCtx=core.resolveAssistModelContext(staleStore,'char1:room1',null,{modelHint:'custom',formatHint:'anthropic'});
+  assert.equal(directCtx.isGemini,false,'generic custom placeholder + fresh anthropic format must never fall back to chat_history Gemini');
+  assert.equal(directCtx.isKnownNonGemini,true);
+  assert.equal(directCtx.source,'runtime_cbs');
+  for(const trigger of ['scheduled','manual_while_armed']){
+    const h=rcHarness();
+    const llmCalls=[];
+    let fmt='';
+    try{
+      const origParse=h.sandbox.Risuai.parseRisuChat;
+      h.sandbox.Risuai.parseRisuChat=async(t,o)=>String(t||'').includes('\x1e')?`Master\x1ecustom\x1ecustom\x1e${fmt}\x1e128000`:origParse?origParse(t,o):t;
+      h.sandbox.Risuai.runLLMModel=async(args)=>{llmCalls.push(args);return {type:'success',result:'OK'};};
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      const bigLog={...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})};
+      await logs210(h,[bigLog]);
+      await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+      await h.flushMicrotasks(80);
+      assert.match(h.mockDocument.body.innerHTML,/보호 대기 중/);
+      fmt='anthropic';
+      if(trigger==='scheduled'){
+        await h.advanceTime(270500);
+        await h.flushMicrotasks(120);
+      }else{
+        await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+        await h.flushMicrotasks(120);
+      }
+      assert.equal(llmCalls.length,0,`${trigger} must dispatch 0 calls on fresh anthropic format conflict`);
+      // Even if format returns to empty afterward, armed must already be disarmed
+      fmt='';
+      await h.advanceTime(270500);
+      await h.flushMicrotasks(120);
+      assert.equal(llmCalls.length,0,`${trigger} must stay disarmed after provider conflict`);
+    }finally{await h.triggerUnload();}
+  }
+});
+
+await asyncTest('T949 P1-3 final roomAfter mismatch disarms protection and direct beforeRequest room entry resets prior room count and spend',async()=>{
+  // Part A: final verification observes room2 without scan -> disarms so returning to room1 does not auto-restart
+  {
+    const h=rcHarness();
+    const llmCalls=[];
+    let releaseLogs=null;
+    const activeLogs=[];
+    try{
+      const origGetLogs=h.sandbox.Risuai.getFetchLogs;
+      let holdNext=false;
+      h.sandbox.Risuai.getFetchLogs=async()=>{
+        if(holdNext){holdNext=false;return await new Promise((res)=>{releaseLogs=()=>res(activeLogs.slice().reverse());});}
+        return await origGetLogs();
+      };
+      h.sandbox.Risuai.runLLMModel=async(args)=>{
+        llmCalls.push(args);
+        const pingBody=JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+          contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}))});
+        activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+          status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+          response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:8}})});
+        h.setFetchLogs(activeLogs.slice().reverse());
+        holdNext=true;
+        return {type:'success',result:'OK'};
+      };
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+      await h.flushMicrotasks(80);
+      await h.advanceTime(270500);
+      await h.flushMicrotasks(120);
+      assert.equal(llmCalls.length,1);
+      assert.ok(typeof releaseLogs==='function');
+      // Switch to room2 WITHOUT calling scan, then let verification finish -> roomAfter sees room2 and MUST disarm!
+      h.setActiveRoom(0,1,'char1','room2');
+      h.setChatObj(chat100(['room2 turn'],'room2'));
+      releaseLogs();
+      await h.flushMicrotasks(120);
+      // Now return to room1 and send another turn -> must NOT auto-restart without explicit re-arming!
+      h.setActiveRoom(0,0,'char1','room1');
+      const log2=await emit210(h,2);
+      activeLogs.push({...log2,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      await h.advanceTime(275000);
+      await h.flushMicrotasks(120);
+      assert.equal(llmCalls.length,1,'returning to room1 after roomAfter mismatch must NOT auto-restart without re-arming');
+    }finally{await h.triggerUnload();}
+  }
+  // Part B: manual assist enabled, enter room2 via beforeRequest BEFORE scan -> room1 count/spend reset cleanly
+  {
+    const cfg=core.createDefaultAssistConfig();
+    cfg.enabled=true;
+    cfg.v2.autopilot=false;
+    const h=rcHarness(cfg);
+    const llmCalls=[];
+    const activeLogs=[];
+    try{
+      h.sandbox.Risuai.runLLMModel=async(args)=>{
+        llmCalls.push(args);
+        const pingBody=JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+          contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}))});
+        activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+          status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+          response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:8}})});
+        h.setFetchLogs(activeLogs.slice().reverse());
+        return {type:'success',result:'OK'};
+      };
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const logA=await emit210(h,1);
+      activeLogs.push({...logA,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+      await h.flushMicrotasks(120);
+      assert.equal(llmCalls.length,1);
+      assert.match(h.mockDocument.body.innerHTML,/1회 · \$0\.0/);
+      // Switch to room2 and directly run beforeRequest WITHOUT calling scan first!
+      h.setActiveRoom(0,1,'char1','room2');
+      const chatB={id:'room2',message:[
+        {role:'user',data:'Room2 unique frontier opening message alpha',chatId:'rb1'},
+        {role:'char',data:'Room2 unique frontier narrative response beta',chatId:'rb2'},
+        {role:'user',data:'Room2 unique frontier follow-up query gamma',chatId:'rb3'},
+      ]};
+      h.setChatObj(chatB);
+      const mB=[
+        {role:'system',content:'Room2 static world system frame with lore rules.'},
+        ...chatB.message.map(m=>({role:m.role==='char'?'assistant':'user',content:m.data,chatId:m.chatId,removable:true})),
+      ];
+      const outB=await h.runBeforeRequest(mB);
+      const logB=gemLog100(outB.slice(1).map(m=>m.content),h.sandbox.Date.now()+200,outB[0].content);
+      logB.response=JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}});
+      activeLogs.push(logB);
+      await logs210(h,activeLogs);
+      assert.match(h.mockDocument.body.innerHTML,/0회 · \$0\.0000/,'entering room2 via beforeRequest before scan must reset room1 count/spend');
+      await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+      await h.flushMicrotasks(120);
+      assert.equal(llmCalls.length,2);
+      assert.match(h.mockDocument.body.innerHTML,/1회 · \$0\.0/,'room2 first refresh must display 1회, never 2회');
+      assert.doesNotMatch(h.mockDocument.body.innerHTML,/2회 · \$/);
+    }finally{await h.triggerUnload();}
+  }
+});
+
+await asyncTest('T950 P1-4 automatic terminal stops (HTTP 503, CBS error, thinking cap) immediately re-enable idle protection controls without needing another scan',async()=>{
+  for(const failureMode of ['http503','cbs_error','thinking_cap']){
+    const h=rcHarness();
+    const activeLogs=[];
+    let cbsFail=false;
+    try{
+      const origParse=h.sandbox.Risuai.parseRisuChat;
+      h.sandbox.Risuai.parseRisuChat=async(t,o)=>{
+        if(!String(t||'').includes('\x1e')) return origParse?origParse(t,o):t;
+        if(cbsFail) throw new Error('CBS offline');
+        return 'Master\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1e\x1e128000';
+      };
+      h.sandbox.Risuai.runLLMModel=async(args)=>{
+        if(failureMode==='http503') return {type:'fail',result:'HTTP 503 Service Unavailable'};
+        const pingBody=JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+          contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}))});
+        activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+          status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+          response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:120,thoughtsTokenCount:450}})});
+        h.setFetchLogs(activeLogs.slice().reverse());
+        return {type:'success',result:'OK'};
+      };
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+      await h.flushMicrotasks(80);
+      if(failureMode==='cbs_error') cbsFail=true;
+      await h.advanceTime(270500);
+      await h.flushMicrotasks(120);
+      const html=h.mockDocument.body.innerHTML;
+      assert.match(html,/자동 중지됨/,failureMode);
+      assert.ok(!html.includes('id="ag-idle-protect-interval" aria-label="유휴 캐시 보호 간격" disabled'),`${failureMode}: interval select must NOT stay disabled`);
+      assert.ok(!html.includes('id="ag-idle-protect-max" aria-label="유휴 캐시 보호 최대 횟수" disabled'),`${failureMode}: max select must NOT stay disabled`);
+      assert.ok(!html.includes('id="ag-idle-protect-toggle" disabled'),`${failureMode}: toggle button must NOT stay disabled`);
+    }finally{await h.triggerUnload();}
+  }
+});
+
+await asyncTest('T951 P1-3 manually stopping protection in room A never causes subsequent beforeRequest in room B to reset room B spending cap',async()=>{
+  const cfg=core.createDefaultAssistConfig();
+  cfg.enabled=true;
+  cfg.v2.autopilot=false;
+  const h=rcHarness(cfg);
+  const llmCalls=[];
+  const activeLogs=[];
+  try{
+    h.sandbox.Risuai.runLLMModel=async(args)=>{
+      llmCalls.push(args);
+      const pingBody=JSON.stringify({model:'gemini-4-carbon',systemInstruction:{parts:[{text:args.messages[0]?.content||''}]},
+        contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}))});
+      activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+        status:200,timestamp:h.sandbox.Date.now()+50,body:pingBody,
+        response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:8}})});
+      h.setFetchLogs(activeLogs.slice().reverse());
+      return {type:'success',result:'OK'};
+    };
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    // 1) Enable protection in room A, complete 1 scheduled refresh, then manually stop protection
+    const logA=await emit210(h,1);
+    activeLogs.push({...logA,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+    await logs210(h,activeLogs);
+    await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.advanceTime(270500);
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,1);
+    await h.mockDocument.getElementById('ag-idle-protect-toggle').dispatch('click');
+    await h.flushMicrotasks(80);
+    // 2) Enter room B with economics permitting exactly 1 refresh (cached 16,000 / prompt 24,000 -> maxProfitable === 1)
+    h.setActiveRoom(0,1,'char1','room2');
+    const chatB={id:'room2',message:[
+      {role:'user',data:'RoomB cap-one unique prompt alpha',chatId:'rc1'},
+      {role:'char',data:'RoomB cap-one unique reply beta',chatId:'rc2'},
+      {role:'user',data:'RoomB cap-one unique follow-up gamma',chatId:'rc3'},
+    ]};
+    h.setChatObj(chatB);
+    const mB=[
+      {role:'system',content:'RoomB static system rules frame.'},
+      ...chatB.message.map(m=>({role:m.role==='char'?'assistant':'user',content:m.data,chatId:m.chatId,removable:true})),
+    ];
+    const outB=await h.runBeforeRequest(mB);
+    const logB=gemLog100(outB.slice(1).map(m=>m.content),h.sandbox.Date.now()+200,outB[0].content);
+    logB.response=JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:16000,candidatesTokenCount:40,thoughtsTokenCount:0}});
+    activeLogs.push(logB);
+    await logs210(h,activeLogs);
+    assert.match(h.mockDocument.body.innerHTML,/경제성 최대 횟수<\/span><strong>1회<\/strong>/);
+    // 3) Execute room B's 1 permitted manual refresh
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,2);
+    assert.match(h.mockDocument.body.innerHTML,/1회 · \$0\.0/);
+    // 4) Process another beforeRequest in room B (and aux pass) -> accounting must NOT reset to 0회!
+    await h.runBeforeRequest(mB);
+    await h.sandbox.B.scan({silent:true});
+    assert.match(h.mockDocument.body.innerHTML,/1회 · \$0\.0/,'subsequent beforeRequest in room B must preserve room B count/spend');
+    assert.doesNotMatch(h.mockDocument.body.innerHTML,/0회 · \$0\.0000/);
+    // 5) Second manual refresh in room B MUST be blocked by the 1-refresh economic cap!
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls.length,2,'second manual refresh must be blocked once 1-refresh cap is reached');
+  }finally{await h.triggerUnload();}
+});
+
+// v2.1.0 nonce-bound idle keep-alive output hard-cap regressions (T952..T955).
+await asyncTest('T952 R3 R12 nonce-bound idle hard-cap injects maxOutputTokens=24 (Gemini) and max_tokens/max_completion_tokens=24 (OpenAI) without mutating thinkingConfig or ordinary/quoted/Claude bodies',async()=>{
+  const h=rcHarness();
+  let bodyFn=null;
+  let regCount=0, unregCount=0;
+  const activeLogs=[];
+  try{
+    h.sandbox.Risuai.registerBodyIntercepter=async(fn)=>{bodyFn=fn;regCount++;return {id:'cap-1'};};
+    h.sandbox.Risuai.unregisterBodyIntercepter=async(id)=>{assert.equal(id,'cap-1');unregCount++;bodyFn=null;};
+    h.sandbox.Risuai.runLLMModel=async(args)=>{
+      assert.equal(typeof bodyFn,'function','body intercepter must be temporarily active during idle keep-alive dispatch');
+      const lastText=args.messages[args.messages.length-1].content;
+      // 1) Gemini native JSON string with thinkingConfig -> maxOutputTokens=24 injected, thinkingConfig preserved!
+      const gemRaw=JSON.stringify({
+        systemInstruction:{parts:[{text:args.messages[0].content}]},
+        contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+        generationConfig:{temperature:0.7,maxOutputTokens:4096,thinkingConfig:{thinkingBudget:2048}},
+      });
+      const gemOut=JSON.parse(bodyFn(gemRaw,'model'));
+      assert.equal(gemOut.generationConfig.maxOutputTokens,24);
+      assert.deepEqual(gemOut.generationConfig.thinkingConfig,{thinkingBudget:2048},'thinkingConfig must NEVER be mutated');
+      assert.equal(gemOut.generationConfig.temperature,0.7);
+      // 2) OpenAI Chat Completions object (max_tokens & max_completion_tokens)
+      const oaiRaw={model:'google/gemini-4-carbon',messages:args.messages,max_tokens:4096};
+      const oaiOut=bodyFn(oaiRaw,'model');
+      assert.equal(oaiOut.max_tokens,24);
+      assert.equal(oaiRaw.max_tokens,4096,'original object must not be mutated in place');
+      const oaiCompRaw={model:'google/gemini-4-carbon',messages:args.messages,max_completion_tokens:4096};
+      assert.equal(bodyFn(oaiCompRaw,'model').max_completion_tokens,24);
+      // 3) Negative controls: ordinary chat, wrong nonce, quoted heartbeat, otherAx, and Claude body stay byte-identical!
+      const normalRaw=JSON.stringify({contents:[{role:'user',parts:[{text:'Hello Angela, normal RP turn.'}]}],generationConfig:{maxOutputTokens:4096}});
+      assert.strictEqual(bodyFn(normalRaw,'model'),normalRaw,'ordinary user turn stays byte-identical on 2-arg host');
+      const wrongNonceRaw=gemRaw.replace(/#[a-z0-9_-]+/i,'#wrongnonce99');
+      assert.strictEqual(bodyFn(wrongNonceRaw,'model'),wrongNonceRaw,'mismatched nonce must NOT be modified');
+      const quotedRaw=JSON.stringify({contents:[{role:'user',parts:[{text:'Explain this:\n'+lastText}]}],generationConfig:{maxOutputTokens:4096}});
+      assert.strictEqual(bodyFn(quotedRaw,'model'),quotedRaw,'quoted heartbeat in user question must NOT be modified');
+      assert.strictEqual(bodyFn(gemRaw,'otherAx'),gemRaw,'otherAx lane must NOT be modified');
+      const claudeRaw=JSON.stringify({model:'claude-opus-4-6',anthropic_version:'2023-06-01',messages:args.messages,max_tokens:4096});
+      assert.strictEqual(bodyFn(claudeRaw,'model'),claudeRaw,'Claude body must NEVER be modified');
+      activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+        status:200,timestamp:h.sandbox.Date.now()+50,body:JSON.stringify(gemOut),
+        response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:2,thoughtsTokenCount:14}})});
+      h.setFetchLogs(activeLogs.slice().reverse());
+      return {type:'success',result:'OK'};
+    };
+    await v100Open(h,'logs');
+    assert.equal(regCount,0,'boot must register 0 body intercepters when writeShield & streamUsage are OFF');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const log1=await emit210(h,1);
+    activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+    await logs210(h,activeLogs);
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(regCount,1,'body intercepter registered once for active keep-alive');
+    assert.equal(unregCount,1,'body intercepter cleanly unregistered immediately after keep-alive completes');
+    assert.match(h.mockDocument.body.innerHTML,/출력 상한 24 tok/);
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T953 R12 idle hard-cap 1-strike circuit breaker disables hard-cap on HTTP 400/422 without retry and falls back to standard guard on next run',async()=>{
+  const h=rcHarness();
+  let bodyFn=null;
+  let regCount=0, unregCount=0;
+  let callNum=0;
+  const activeLogs=[];
+  try{
+    h.sandbox.Risuai.registerBodyIntercepter=async(fn)=>{bodyFn=fn;regCount++;return {id:'cap-cb'};};
+    h.sandbox.Risuai.unregisterBodyIntercepter=async()=>{unregCount++;bodyFn=null;};
+    h.sandbox.Risuai.runLLMModel=async(args)=>{
+      callNum++;
+      const gemRaw=JSON.stringify({
+        systemInstruction:{parts:[{text:args.messages[0].content}]},
+        contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+        generationConfig:{maxOutputTokens:4096},
+      });
+      if(callNum===1){
+        assert.equal(typeof bodyFn,'function');
+        const out=JSON.parse(bodyFn(gemRaw,'model'));
+        assert.equal(out.generationConfig.maxOutputTokens,24);
+        activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+          status:400,timestamp:h.sandbox.Date.now()+50,body:JSON.stringify(out),
+          response:JSON.stringify({error:{code:400,message:'InvalidArgument: maxOutputTokens too small'}})});
+        h.setFetchLogs(activeLogs.slice().reverse());
+        return {type:'fail',result:'HTTP 400 InvalidArgument: maxOutputTokens too small'};
+      }
+      // 2nd run after 1-strike -> hardCapDisabled MUST be true, so no bodyIntercepter registered!
+      assert.equal(bodyFn,null,'after 1-strike 400/422, hard-cap body intercepter must stay disabled');
+      activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+        status:200,timestamp:h.sandbox.Date.now()+100,body:gemRaw,
+        response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:12}})});
+      h.setFetchLogs(activeLogs.slice().reverse());
+      return {type:'success',result:'OK'};
+    };
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const log1=await emit210(h,1);
+    activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+    await logs210(h,activeLogs);
+    // 1st run -> HTTP 400 -> 1-strike halt & hardCapDisabled=true (0 retries!)
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(callNum,1,'1-strike HTTP 400 must NOT auto-retry');
+    assert.equal(unregCount,1,'body intercepter unregistered on 400 failure');
+    assert.match(h.mockDocument.body.innerHTML,/하드캡을 해제/);
+    assert.match(h.mockDocument.body.innerHTML,/표준 128자 절단/);
+    // 2nd run -> succeeds under standard 3-tier guard without registering bodyIntercepter again
+    await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.equal(callNum,2);
+    assert.equal(regCount,1,'must never re-register body intercepter after 1-strike disable');
+    assert.match(h.mockDocument.body.innerHTML,/91\.7%/);
+  }finally{await h.triggerUnload();}
+});
+
+await asyncTest('T954 R12 room switch during registerBodyIntercepter IPC cancels dispatch and unregisters body intercepter with 0 LLM calls',async()=>{
+  const h=rcHarness();
+  let releaseReg=null;
+  let unregCount=0;
+  let llmCalls=0;
+  try{
+    h.sandbox.Risuai.registerBodyIntercepter=()=>new Promise((res)=>{releaseReg=()=>res({id:'cap-race'});});
+    h.sandbox.Risuai.unregisterBodyIntercepter=async(id)=>{if(id==='cap-race') unregCount++;};
+    h.sandbox.Risuai.runLLMModel=async()=>{llmCalls++;return {type:'success',result:'OK'};};
+    await v100Open(h,'logs');
+    if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+    const log1=await emit210(h,1);
+    await logs210(h,[{...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})}]);
+    const p=h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(120);
+    assert.ok(typeof releaseReg==='function','paused inside registerBodyIntercepter IPC');
+    h.setActiveRoom(0,1,'char1','room2');
+    h.setChatObj(chat100(['room2 line'],'room2'));
+    await h.sandbox.B.scan({silent:true});
+    releaseReg();
+    await p;
+    await h.flushMicrotasks(120);
+    assert.equal(llmCalls,0,'room switch during registerBodyIntercepter must make 0 LLM calls');
+    assert.equal(unregCount,1,'orphan body intercepter must be unregistered immediately');
+  }finally{await h.triggerUnload();}
+});
+
+test('T955 R1 R2 R3 hard-cap release build preserves 220 CoreAPI shape, frozen prefixes, 29/11 schemas, single runLLMModel and zero forbidden literals',()=>{
+  const keys=Object.keys(core).sort();
+  assert.equal(keys.length,220);
+  assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
+  const tBuf=fs.readFileSync(new URL(import.meta.url));
+  assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
+  assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
+  assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
+  assert.deepEqual([...rawSource.matchAll(/\.runLLMModel\(([^)]*)\)/g)].map(m=>m[1]),['{ messages, mode, allowPlugins: true }']);
+  const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
+  assert.doesNotMatch(noData,/\bMIT\b/);
+  assert.doesNotMatch(rawSource,/<!--|<\/?script|옵트인|opt-in/gi);
+});
+
+await asyncTest('T956 R12 generic runLLMModel failure inspects nonce-matched fetchLogs for HTTP 400 and 422 to trip 1-strike hard-cap breaker without falsely tripping on 503',async()=>{
+  for(const rejectStatus of [400,422,503]){
+    const h=rcHarness();
+    let bodyFn=null;
+    let regCount=0, unregCount=0, callNum=0, logReads=0;
+    const activeLogs=[];
+    try{
+      const origGetLogs=h.sandbox.Risuai.getFetchLogs;
+      h.sandbox.Risuai.getFetchLogs=async()=>{logReads++;return await origGetLogs();};
+      h.sandbox.Risuai.registerBodyIntercepter=async(fn)=>{bodyFn=fn;regCount++;return {id:'cap-'+rejectStatus+'-'+regCount};};
+      h.sandbox.Risuai.unregisterBodyIntercepter=async()=>{unregCount++;bodyFn=null;};
+      h.sandbox.Risuai.runLLMModel=async(args)=>{
+        callNum++;
+        const gemRaw=JSON.stringify({
+          systemInstruction:{parts:[{text:args.messages[0].content}]},
+          contents:args.messages.slice(1).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]})),
+          generationConfig:{maxOutputTokens:4096},
+        });
+        if(callNum===1){
+          assert.equal(typeof bodyFn,'function');
+          const out=JSON.parse(bodyFn(gemRaw,'model'));
+          assert.equal(out.generationConfig.maxOutputTokens,24);
+          activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+            status:rejectStatus,timestamp:h.sandbox.Date.now()+50,body:JSON.stringify(out),
+            response:JSON.stringify({error:{message:'Generic upstream failure'}})});
+          h.setFetchLogs(activeLogs.slice().reverse());
+          return {type:'fail',result:'Request rejected'};
+        }
+        if(rejectStatus===400||rejectStatus===422){
+          assert.equal(bodyFn,null,`HTTP ${rejectStatus} must keep hard-cap disabled on 2nd run`);
+        }else{
+          assert.equal(typeof bodyFn,'function','HTTP 503 must NOT falsely trip 400/422 hard-cap breaker');
+          const out2=JSON.parse(bodyFn(gemRaw,'model'));
+          assert.equal(out2.generationConfig.maxOutputTokens,24);
+        }
+        activeLogs.push({url:'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+          status:200,timestamp:h.sandbox.Date.now()+100,body:gemRaw,
+          response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:22000,candidatesTokenCount:4,thoughtsTokenCount:10}})});
+        h.setFetchLogs(activeLogs.slice().reverse());
+        return {type:'success',result:'OK'};
+      };
+      await v100Open(h,'logs');
+      if(h.mockDocument.getElementById('ag-v2-view')){await h.mockDocument.getElementById('ag-v2-view').dispatch('click');await h.flushMicrotasks(80);}
+      const log1=await emit210(h,1);
+      activeLogs.push({...log1,response:JSON.stringify({usageMetadata:{promptTokenCount:24000,cachedContentTokenCount:21600,candidatesTokenCount:40,thoughtsTokenCount:0}})});
+      await logs210(h,activeLogs);
+      const readsBefore=logReads;
+      await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+      await h.flushMicrotasks(120);
+      assert.equal(callNum,1,`HTTP ${rejectStatus}: 0 automatic retries`);
+      assert.ok(logReads>readsBefore,`HTTP ${rejectStatus}: generic failure must inspect fetchLogs`);
+      assert.equal(unregCount,1,`HTTP ${rejectStatus}: ephemeral intercepter unregistered`);
+      if(rejectStatus===400||rejectStatus===422){
+        assert.match(h.mockDocument.body.innerHTML,/하드캡을 해제/);
+        assert.match(h.mockDocument.body.innerHTML,/표준 128자 절단/);
+      }else{
+        assert.doesNotMatch(h.mockDocument.body.innerHTML,/하드캡을 해제/);
+      }
+      // 2nd manual run verifies breaker persistence (400/422) vs preservation (503)
+      await h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+      await h.flushMicrotasks(120);
+      assert.equal(callNum,2);
+      assert.equal(regCount,rejectStatus===503?2:1,`HTTP ${rejectStatus} expected registration count`);
+    }finally{await h.triggerUnload();}
+  }
+});
+console.log('\nALL '+passed+' TESTS PASSED!');
