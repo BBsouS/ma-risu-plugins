@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 2.1.1
+//@version 2.1.2
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.1
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.2
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '2.1.1';
+  const PLUGIN_VERSION = '2.1.2';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -28849,19 +28849,67 @@
             return;
           }
 
+          // 구버전 RisuAI(PR #1610 이전) SafeElement.addEventListener 전역 document 바인딩 버그 방어용 좌표 히트 테스트
+          const isEventHitOnSafeElement = async (el, ev, opts) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return true;
+            let rect = null;
+            try {
+              rect = await el.getBoundingClientRect();
+            } catch {
+              return true;
+            }
+            if (!rect || typeof rect !== 'object') return true;
+            const hasRealBounds =
+              Number.isFinite(rect.left) &&
+              Number.isFinite(rect.right) &&
+              Number.isFinite(rect.top) &&
+              Number.isFinite(rect.bottom);
+            if (!hasRealBounds) return true;
+            const w = Number.isFinite(rect.width) ? rect.width : rect.right - rect.left;
+            const h = Number.isFinite(rect.height) ? rect.height : rect.bottom - rect.top;
+            if (w <= 0 || h <= 0) return false;
+            const hasCoords = Boolean(ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY));
+            if (!hasCoords) return true;
+            if (ev.clientX === 0 && ev.clientY === 0) {
+              if (!opts?.allowKeyboardFocus) return false;
+              if (typeof el.matches === 'function') {
+                try {
+                  return Boolean(await el.matches(':focus'));
+                } catch {
+                  return false;
+                }
+              }
+              return false;
+            }
+            const pad = 2;
+            return (
+              ev.clientX >= rect.left - pad &&
+              ev.clientX <= rect.right + pad &&
+              ev.clientY >= rect.top - pad &&
+              ev.clientY <= rect.bottom + pad
+            );
+          };
+
           let justClosedBubble = false;
           let lastBubbleCloseAt = 0;
           let lastBubbleOpenAt = 0;
           let lastPointerAvatarAt = 0;
           if (
-            !(await addLocalListener(elBubbleClose, 'click', async () => {
-              if (isUnloaded || !widgetRoot) return;
+            !(await addLocalListener(elBubbleClose, 'click', async (ev) => {
+              if (isUnloaded || !widgetRoot || isDashboardOpen) return;
+              if (ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY) && !lastWidgetSnap.bubbleVisible) return;
+              if (!(await isEventHitOnSafeElement(elBubbleClose, ev, { allowKeyboardFocus: true }))) return;
+              if (isUnloaded || !widgetRoot || isDashboardOpen) return;
               justClosedBubble = true;
               lastBubbleCloseAt = Date.now();
               cancelTtlPulse();
-              ackActiveWidgetBubble(store, store.mainHistory, config, lastKnownChatKey, {
+              const ackedKind = ackActiveWidgetBubble(store, store.mainHistory, config, lastKnownChatKey, {
                 assistHistory: getScopedAssistTelemetryHistory(lastKnownChatKey),
               });
+              if (ackedKind === 'warn') {
+                const curMainSt = evaluateMainGuardStatus(Date.now());
+                if (curMainSt && curMainSt.alertId) store.ackedAlertId = curMainSt.alertId;
+              }
               await updateFloatingWidget();
               scheduleTimer(() => {
                 justClosedBubble = false;
@@ -28873,8 +28921,11 @@
           }
 
           if (
-            !(await addLocalListener(elBubbleHint, 'click', async () => {
-              if (isUnloaded || !widgetRoot || justClosedBubble || Date.now() - lastBubbleCloseAt < 120) return;
+            !(await addLocalListener(elBubbleHint, 'click', async (ev) => {
+              if (isUnloaded || !widgetRoot || isDashboardOpen || justClosedBubble || Date.now() - lastBubbleCloseAt < 120) return;
+              if (ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY) && !lastWidgetSnap.bubbleVisible) return;
+              if (!(await isEventHitOnSafeElement(elBubbleHint, ev, { allowKeyboardFocus: true }))) return;
+              if (isUnloaded || !widgetRoot || isDashboardOpen || justClosedBubble || Date.now() - lastBubbleCloseAt < 120) return;
               lastBubbleOpenAt = Date.now();
               await openDashboard({ resetToMain: true });
             }))
@@ -28884,10 +28935,33 @@
           }
 
           if (
-            !(await addLocalListener(elBubble, 'click', async () => {
+            !(await addLocalListener(elBubble, 'click', async (ev) => {
               if (
                 isUnloaded ||
                 !widgetRoot ||
+                isDashboardOpen ||
+                justClosedBubble ||
+                Date.now() - lastBubbleCloseAt < 120 ||
+                Date.now() - lastBubbleOpenAt < 200
+              ) {
+                return;
+              }
+              if (ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY) && !lastWidgetSnap.bubbleVisible) return;
+              if (!(await isEventHitOnSafeElement(elBubble, ev, { allowKeyboardFocus: false }))) return;
+              // 비동기 rect 조회 중 닫기 버튼(×) 클릭이 말풍선 본문으로 경합 유입되는 경우 차단
+              if (
+                ev &&
+                Number.isFinite(ev.clientX) &&
+                Number.isFinite(ev.clientY) &&
+                (ev.clientX !== 0 || ev.clientY !== 0) &&
+                (await isEventHitOnSafeElement(elBubbleClose, ev, { allowKeyboardFocus: false }))
+              ) {
+                return;
+              }
+              if (
+                isUnloaded ||
+                !widgetRoot ||
+                isDashboardOpen ||
                 justClosedBubble ||
                 Date.now() - lastBubbleCloseAt < 120 ||
                 Date.now() - lastBubbleOpenAt < 200
@@ -28966,6 +29040,9 @@
 
           if (
             !(await addLocalListener(elAvatar, 'pointerdown', async (ev) => {
+              if (isMountStale() || !widgetAvatar || dragging || !rootDoc) return;
+              if (typeof ev?.button === 'number' && ev.button !== 0) return;
+              if (!(await isEventHitOnSafeElement(elAvatar, ev, { allowKeyboardFocus: false }))) return;
               if (isMountStale() || !widgetAvatar || dragging || !rootDoc) return;
               const myDragEpoch = ++dragSessionEpoch;
               const pointerId = ev.pointerId;
@@ -29050,8 +29127,14 @@
           }
 
           if (
-            !(await addLocalListener(elAvatar, 'click', async () => {
-              if (isMountStale() || !widgetAvatar || dragging || isDashboardOpen) return;
+            !(await addLocalListener(elAvatar, 'click', async (ev) => {
+              if (isMountStale() || !widgetAvatar || isDashboardOpen) return;
+              if (!(await isEventHitOnSafeElement(elAvatar, ev, { allowKeyboardFocus: true }))) return;
+              if (isMountStale() || !widgetAvatar || isDashboardOpen) return;
+              if (dragging) {
+                if (!dragMoved) await finishDrag(false, dragSessionEpoch);
+                return;
+              }
               if (Date.now() - lastPointerAvatarAt < 450) return;
               await openDashboard();
             }))

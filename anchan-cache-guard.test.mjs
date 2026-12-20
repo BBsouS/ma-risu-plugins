@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.1.1');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.1');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.1/);
+  assert.equal(core.PLUGIN_VERSION,'2.1.2');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.2');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.2/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.1.1');
+  assert.equal(lines[3], '//@version 2.1.2');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.1\.1/);
+  assert.match(lines[17], /v2\.1\.2/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.1\.1|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.1'));
+    assert.doesNotMatch(h1.textContent, /v2\.1\.2|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.2'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -35495,7 +35495,7 @@ const effective210 = (cfg=cfg210(),state=state210(),patch={}) =>
 
 test('T729 R1 raw and LF release identity and header byte integrity',()=>{
   for(const src of [rawSource,rawSource.replaceAll('\r\n','\n')]) {
-    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.1');
+    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.2');
     for(const m of ['version','update-url']) {
       const line=src.match(new RegExp('^//@'+m+' .+$','m'));
       assert.ok(line && Buffer.byteLength(src.slice(0,line.index+line[0].length))<=500);
@@ -38090,7 +38090,7 @@ test('T930 R1 R2 final post-E2E seal preserves frozen invariants, 220 CoreAPI sh
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
@@ -38430,7 +38430,7 @@ test('T939 R1 R2 R3 upgraded post-forensics build preserves frozen prefixes, 220
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39212,7 +39212,7 @@ test('T955 R1 R2 R3 hard-cap release build preserves 220 CoreAPI shape, frozen p
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39294,11 +39294,11 @@ await asyncTest('T956 R12 generic runLLMModel failure inspects nonce-matched fet
 // =========================================================================
 
 test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substitution reverse proof to a8c39045, and 220/29/11 schema contracts', () => {
-  assert.equal(core.PLUGIN_VERSION, '2.1.1');
+  assert.equal(core.PLUGIN_VERSION, '2.1.2');
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     const lines = src.split(/\r?\n/);
-    assert.equal(lines[3], '//@version 2.1.1');
-    assert.match(lines[17], /v2\.1\.1/);
+    assert.equal(lines[3], '//@version 2.1.2');
+    assert.match(lines[17], /v2\.1\.2/);
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
       assert.ok(m && Buffer.byteLength(src.slice(0, m.index + m[0].length), 'utf8') <= 500, field + ' <= 500B');
@@ -39325,19 +39325,19 @@ test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substit
   const p1 = tBuf.subarray(0, 1671857);
   const p2 = tBuf.subarray(0, 2075588);
   assert.equal(hash210(p1), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(p2), 'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
+  assert.equal(hash210(p2), '473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
 
   // Reverse the exact 8 migrated version literals in [1671857, 2075588) to reconstruct a8c39045
   let mid = tBuf.subarray(1671857, 2075588).toString('utf8');
   const reversePairs = [
-    ["assert.equal(core.PLUGIN_VERSION,'2.1.1');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
-    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.1');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
-    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.1/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
-    ["assert.equal(lines[3], '//@version 2.1.1');", "assert.equal(lines[3], '//@version 2.1.0');"],
-    ["assert.match(lines[17], /v2\\.1\\.1/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
-    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.1|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
-    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.1'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
-    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.1');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.equal(core.PLUGIN_VERSION,'2.1.2');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
+    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.2');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.2/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
+    ["assert.equal(lines[3], '//@version 2.1.2');", "assert.equal(lines[3], '//@version 2.1.0');"],
+    ["assert.match(lines[17], /v2\\.1\\.2/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
+    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.2|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
+    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.2'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
+    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.2');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
   ];
   for (const [cur, orig] of reversePairs) {
     const idx = mid.indexOf(cur);
@@ -40484,6 +40484,187 @@ await asyncTest('T974: v2.1.1 preserves widget/alert //@arg settings across Risu
     assert.equal(h5.localMap.get('anchan_cache_guard_device_v3'), corruptRaw, 'Corrupted device storage must never be overwritten by argBackup sync');
   } finally {
     await h5.triggerUnload();
+  }
+});
+
+// T975. [v2.1.2 hotfix] 구버전 PC RisuAI(PR #1610 이전) SafeElement.addEventListener 전역 document 바인딩 버그 방어 — 좌표 히트 테스트·숨김 차단·키보드 :focus·닫기 버튼 비동기 경합 검증
+await asyncTest('T975: v2.1.2 blocks document-wide SafeElement listener misfires on pre-#1610 PC RisuAI while preserving legitimate avatar/bubble clicks and keyboard focus', async () => {
+  const t0 = 1765830000000;
+  const healthyTurn1 = {
+    url: 'https://api.anthropic.com/v1/messages',
+    status: 200,
+    timestamp: t0,
+    body: JSON.stringify({
+      model: 'claude-sonnet-4-6',
+      system: [{ type: 'text', text: 'STABLE_SYSTEM_PROMPT_' + 'A'.repeat(2000), cache_control: { type: 'ephemeral' } }],
+      messages: [{ role: 'user', content: 'Hello turn 1 in this story.' }],
+    }),
+    response: JSON.stringify({
+      usage: { input_tokens: 20000, cache_read_input_tokens: 18000, cache_creation_input_tokens: 0, output_tokens: 80 },
+    }),
+  };
+
+  const h = createMockRuntimeHarness({
+    startNow: t0 + 10000,
+    initialArgs: { show_floating: 'on', alert_bubble: 'on' },
+    fetchLogs: [healthyTurn1],
+  });
+  const showCount = () => h.containerEvents.filter((e) => e === 'show:fullscreen').length;
+  try {
+    await h.bootSettle();
+    await h.triggerScanViaOutputHook();
+    const avatar = h.getNode(['x-anchan-avatar', '1']);
+    const bubble = h.getNode(['x-anchan-bubble', '1']);
+    const bubbleOpen = h.getNode(['x-anchan-bubble-open', '1']);
+    const bubbleClose = h.getNode(['x-anchan-bubble-close', '1']);
+    assert.ok(avatar && bubble && bubbleOpen && bubbleClose, 'All floating widget SafeElements must mount');
+
+    const zeroRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    const avatarRect = { left: 950, top: 620, right: 1004, bottom: 674, width: 54, height: 54 };
+    const bubbleRect = { left: 730, top: 510, right: 1004, bottom: 612, width: 274, height: 102 };
+    const bubbleCloseRect = { left: 964, top: 514, right: 1000, bottom: 550, width: 36, height: 36 };
+    const bubbleOpenRect = { left: 742, top: 570, right: 870, bottom: 606, width: 128, height: 36 };
+    let focusedEl = null;
+
+    avatar.getBoundingClientRect = async () => avatarRect;
+    bubble.getBoundingClientRect = async () => (bubble.styles.display === 'block' ? bubbleRect : zeroRect);
+    bubbleClose.getBoundingClientRect = async () => (bubble.styles.display === 'block' ? bubbleCloseRect : zeroRect);
+    bubbleOpen.getBoundingClientRect = async () => (bubble.styles.display === 'block' ? bubbleOpenRect : zeroRect);
+    for (const el of [avatar, bubble, bubbleClose, bubbleOpen]) {
+      el.matches = async (sel) => sel === ':focus' && focusedEl === el;
+    }
+
+    // Simulate pre-#1610 RisuAI bug: every element's listener fires on document-wide clicks/pointerdowns
+    const broadcastPointerDown = async (ev) => {
+      await avatar.trigger('pointerdown', ev);
+    };
+    const broadcastClick = async (ev) => {
+      await Promise.all([
+        bubbleClose.trigger('click', ev),
+        bubbleOpen.trigger('click', ev),
+        bubble.trigger('click', ev),
+        avatar.trigger('click', ev),
+      ]);
+    };
+
+    // 1) Clicking chat input box at (400, 720) must NEVER open An-chan or attach drag listeners
+    await broadcastPointerDown({ button: 0, clientX: 400, clientY: 720 });
+    await h.flushMicrotasks(40);
+    assert.equal(h.getRootListenerCount(), 0, 'Outside pointerdown must not attach root drag listeners');
+    await broadcastClick({ button: 0, clientX: 400, clientY: 720 });
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 0, 'Clicking chat box must NEVER open An-chan popup on pre-#1610 RisuAI');
+
+    // 2) Keyboard synthetic click (0,0) when another app control has focus must NEVER open An-chan
+    focusedEl = null;
+    await broadcastClick({ button: 0, clientX: 0, clientY: 0 });
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 0, 'Unfocused (0,0) synthetic click must NEVER open An-chan');
+
+    // 3) Right-click on avatar itself must NOT start drag or open popup
+    await broadcastPointerDown({ button: 2, clientX: 975, clientY: 645 });
+    await h.flushMicrotasks(40);
+    assert.equal(h.getRootListenerCount(), 0, 'Right-click on avatar must not start drag');
+
+    // 4) Keyboard activation when avatar has :focus MUST open dashboard once
+    focusedEl = avatar;
+    await broadcastClick({ button: 0, clientX: 0, clientY: 0 });
+    await h.flushMicrotasks(120);
+    assert.equal(showCount(), 1, 'Focused avatar keyboard activation must open dashboard');
+    focusedEl = null;
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 5) Real click inside avatar rect (pointerdown -> pointerup -> click) opens ONCE
+    await h.advanceTime(600);
+    await broadcastPointerDown({ button: 0, clientX: 975, clientY: 645 });
+    await h.flushMicrotasks(40);
+    assert.equal(h.getRootListenerCount(), 3, 'Inside avatar pointerdown must arm drag listeners');
+    await h.triggerRootEvent('pointerup', { button: 0, clientX: 975, clientY: 645 });
+    await h.flushMicrotasks(120);
+    await broadcastClick({ button: 0, clientX: 975, clientY: 645 });
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 2, 'Inside avatar tap + follow-up click must open exactly once');
+    assert.equal(h.getRootListenerCount(), 0);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 6) Fast tap rescue: pointerdown inside avatar followed directly by click (missed pointerup) finishes cleanly & opens once
+    await h.advanceTime(600);
+    await broadcastPointerDown({ button: 0, clientX: 975, clientY: 645 });
+    await h.flushMicrotasks(40);
+    await broadcastClick({ button: 0, clientX: 975, clientY: 645 });
+    await h.flushMicrotasks(120);
+    assert.equal(showCount(), 3, 'Fast tap rescue via click must open dashboard cleanly');
+    assert.equal(h.getRootListenerCount(), 0, 'Fast tap rescue must detach drag listeners');
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // 7) Visible alert bubble: outside click ignored; concurrent × close click hides bubble & never opens; bubble body click opens once
+    await h.advanceTime(1000);
+    const brokenTurn2 = {
+      url: 'https://api.anthropic.com/v1/messages',
+      status: 200,
+      timestamp: h.getClock(),
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        system: [{ type: 'text', text: 'BROKEN_SYSTEM_PROMPT_2_' + 'X'.repeat(2000), cache_control: { type: 'ephemeral' } }],
+        messages: [
+          { role: 'user', content: 'Hello turn 1 in this story.' },
+          { role: 'assistant', content: 'Nice to meet you in this story.' },
+          { role: 'user', content: 'Turn two continues.' },
+        ],
+      }),
+      response: JSON.stringify({
+        usage: { input_tokens: 20000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 80 },
+      }),
+    };
+    h.setFetchLogs([brokenTurn2, healthyTurn1]);
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(80);
+    assert.equal(bubble.styles.display, 'block', 'Alert bubble must become visible on prefix break');
+
+    await broadcastClick({ button: 0, clientX: 400, clientY: 300 });
+    await h.flushMicrotasks(60);
+    assert.equal(showCount(), 3, 'Outside click while bubble visible must not open dashboard');
+
+    // Click × close button (980, 530) with concurrent broadcast -> bubbleClose wins, bubble hides & never opens dashboard
+    await broadcastClick({ button: 0, clientX: 980, clientY: 530 });
+    await h.flushMicrotasks(80);
+    assert.equal(showCount(), 3, 'Concurrent × button click on pre-#1610 RisuAI must NEVER open dashboard');
+    assert.equal(bubble.styles.display, 'none', '× button click must hide the alert bubble');
+
+    // Re-trigger alert bubble on a fresh break and click bubble body (820, 560) -> opens dashboard once
+    await h.advanceTime(1000);
+    const brokenTurn3 = {
+      url: 'https://api.anthropic.com/v1/messages',
+      status: 200,
+      timestamp: h.getClock(),
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        system: [{ type: 'text', text: 'BROKEN_SYSTEM_PROMPT_3_' + 'Z'.repeat(2000), cache_control: { type: 'ephemeral' } }],
+        messages: [
+          { role: 'user', content: 'Hello turn 1 in this story.' },
+          { role: 'assistant', content: 'Nice to meet you in this story.' },
+          { role: 'user', content: 'Turn two continues.' },
+          { role: 'assistant', content: 'Reply two.' },
+          { role: 'user', content: 'Turn three continues.' },
+        ],
+      }),
+      response: JSON.stringify({
+        usage: { input_tokens: 20000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 80 },
+      }),
+    };
+    h.setFetchLogs([brokenTurn3, brokenTurn2, healthyTurn1]);
+    await h.triggerScanViaOutputHook();
+    await h.flushMicrotasks(80);
+    assert.equal(bubble.styles.display, 'block', 'Fresh prefix break must show alert bubble again');
+
+    await broadcastClick({ button: 0, clientX: 820, clientY: 560 });
+    await h.flushMicrotasks(120);
+    assert.equal(showCount(), 4, 'Click inside visible bubble body must open dashboard once');
+  } finally {
+    await h.triggerUnload();
   }
 });
 console.log('\nALL '+passed+' TESTS PASSED!');
