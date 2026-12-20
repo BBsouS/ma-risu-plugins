@@ -26348,25 +26348,93 @@
       return Object.fromEntries(entries);
     }
 
+    const ARG_BACKUP_DEFAULTS = Object.freeze({
+      show_floating: 'on',
+      alert_bubble: 'on',
+      cache_warn_pct: 30,
+      cache_warn_streak: 3,
+      prefix_warn_pct: 70,
+      chibi_tone: 'on',
+      ttl_mode: 'auto',
+      ttl_alarm: '45s',
+      monitor_scope: 'all',
+    });
+    let persistedArgBackup = {};
+
+    function hasExplicitStringArg(raw) {
+      return typeof raw === 'boolean' || String(raw ?? '').trim() !== '';
+    }
+
+    function hasExplicitIntArg(raw) {
+      const n = Number.parseInt(String(raw ?? ''), 10);
+      return Number.isFinite(n) && n > 0;
+    }
+
+    function normalizeArgBackupMap(rawMap) {
+      const out = {};
+      if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+      if (hasExplicitStringArg(rawMap.show_floating)) {
+        out.show_floating = parseBoolArg(rawMap.show_floating, true) ? 'on' : 'off';
+      }
+      if (hasExplicitStringArg(rawMap.alert_bubble)) {
+        out.alert_bubble = parseBoolArg(rawMap.alert_bubble, true) ? 'on' : 'off';
+      }
+      if (hasExplicitIntArg(rawMap.cache_warn_pct)) {
+        out.cache_warn_pct = parseIntArg(rawMap.cache_warn_pct, 30, 5, 95);
+      }
+      if (hasExplicitIntArg(rawMap.cache_warn_streak)) {
+        out.cache_warn_streak = parseIntArg(rawMap.cache_warn_streak, 3, 1, 10);
+      }
+      if (hasExplicitIntArg(rawMap.prefix_warn_pct)) {
+        out.prefix_warn_pct = parseIntArg(rawMap.prefix_warn_pct, 70, 20, 99);
+      }
+      if (hasExplicitStringArg(rawMap.chibi_tone)) {
+        out.chibi_tone = parseBoolArg(rawMap.chibi_tone, true) ? 'on' : 'off';
+      }
+      if (hasExplicitStringArg(rawMap.ttl_mode)) {
+        out.ttl_mode = parseTtlMode(rawMap.ttl_mode);
+      }
+      if (hasExplicitStringArg(rawMap.ttl_alarm)) {
+        out.ttl_alarm = serializeTtlAlarmArg(parseTtlAlarmSec(rawMap.ttl_alarm));
+      }
+      if (hasExplicitStringArg(rawMap.monitor_scope)) {
+        out.monitor_scope = parseMonitorScope(rawMap.monitor_scope);
+      }
+      return out;
+    }
+
+    function snapshotConfigArgs() {
+      return {
+        show_floating: config.showFloating ? 'on' : 'off',
+        alert_bubble: config.alertBubble ? 'on' : 'off',
+        cache_warn_pct: config.cacheWarnPct,
+        cache_warn_streak: config.cacheWarnStreak,
+        prefix_warn_pct: config.prefixWarnPct,
+        chibi_tone: config.chibiTone ? 'on' : 'off',
+        ttl_mode: config.ttlMode,
+        ttl_alarm: serializeTtlAlarmArg(config.ttlAlarmSec),
+        monitor_scope: config.collectionMode,
+      };
+    }
+
     async function loadConfig() {
-      let argScopeRaw = '';
-      // 1) //@arg 단일 진실 공급원에서 플러그인 설정 로드
+      const rawArgs = {};
+      // 1) //@arg에서 현재 호스트 인자 원시값 로드
       try {
-        config.showFloating = parseBoolArg(await Risu.getArgument('show_floating'), true);
-        config.alertBubble = parseBoolArg(await Risu.getArgument('alert_bubble'), true);
-        config.cacheWarnPct = parseIntArg(await Risu.getArgument('cache_warn_pct'), 30, 5, 95);
-        config.cacheWarnStreak = parseIntArg(await Risu.getArgument('cache_warn_streak'), 3, 1, 10);
-        config.prefixWarnPct = parseIntArg(await Risu.getArgument('prefix_warn_pct'), 70, 20, 99);
-        config.chibiTone = parseBoolArg(await Risu.getArgument('chibi_tone'), true);
-        config.ttlMode = parseTtlMode(await Risu.getArgument('ttl_mode'));
-        if (config.ttlMode !== 'off') lastNonOffTtlMode = config.ttlMode;
-        config.ttlAlarmSec = parseTtlAlarmSec(await Risu.getArgument('ttl_alarm'));
-        if (config.ttlAlarmSec > 0) lastNonOffAlarmSec = config.ttlAlarmSec;
-        argScopeRaw = String((await Risu.getArgument('monitor_scope')) ?? '').trim();
-        config.collectionMode = parseMonitorScope(argScopeRaw);
+        rawArgs.show_floating = await Risu.getArgument('show_floating');
+        rawArgs.alert_bubble = await Risu.getArgument('alert_bubble');
+        rawArgs.cache_warn_pct = await Risu.getArgument('cache_warn_pct');
+        rawArgs.cache_warn_streak = await Risu.getArgument('cache_warn_streak');
+        rawArgs.prefix_warn_pct = await Risu.getArgument('prefix_warn_pct');
+        rawArgs.chibi_tone = await Risu.getArgument('chibi_tone');
+        rawArgs.ttl_mode = await Risu.getArgument('ttl_mode');
+        rawArgs.ttl_alarm = await Risu.getArgument('ttl_alarm');
+        rawArgs.monitor_scope = await Risu.getArgument('monitor_scope');
       } catch {}
 
-      // 2) 기기별 UI 좌표 · 무시 모델 · 레인 수동 지정 목록을 로컬 스토리지에서 로드 (//@arg 절대 덮어쓰지 않음!)
+      let legacyCollectionMode = '';
+      persistedArgBackup = {};
+      // 2) 기기별 UI 좌표 · 무시 모델 · 레인 수동 지정 목록 · //@arg 업데이트 복원 백업을 로컬 스토리지에서 로드
       try {
         const ls = await loadLocalStore();
         if (ls && typeof ls.getItem === 'function') {
@@ -26402,13 +26470,11 @@
               if (Array.isArray(saved.ignoredModels)) {
                 config.ignoredModels = saved.ignoredModels.filter((m) => typeof m === 'string').slice(0, 30);
               }
-              if (!argScopeRaw && typeof saved.collectionMode === 'string') {
-                config.collectionMode = parseMonitorScope(saved.collectionMode);
-                if (typeof Risu.setArgument === 'function') {
-                  try {
-                    await Risu.setArgument('monitor_scope', config.collectionMode);
-                  } catch {}
-                }
+              if (typeof saved.collectionMode === 'string' && saved.collectionMode.trim()) {
+                legacyCollectionMode = saved.collectionMode;
+              }
+              if (saved.argBackup && typeof saved.argBackup === 'object' && !Array.isArray(saved.argBackup)) {
+                persistedArgBackup = normalizeArgBackupMap(saved.argBackup);
               }
               if (saved.laneOverrides && typeof saved.laneOverrides === 'object') {
                 config.laneOverrides = pruneLaneOverrides(saved.laneOverrides);
@@ -26433,6 +26499,64 @@
           redactSensitiveText(err && err.message ? String(err.message) : '장치 설정 저장소 읽기 실패'),
           140
         );
+      }
+
+      // 2.5) 명시적 //@arg 우선 적용, RisuAI 업데이트로 빈 값('' / 0)이 되었을 때만 로컬 argBackup에서 자동 복원
+      const argsToRestore = [];
+      let backupDirty = false;
+      const resolveArg = (key, isInt, parseFn, serializeFn) => {
+        const raw = rawArgs[key];
+        const explicit = isInt ? hasExplicitIntArg(raw) : hasExplicitStringArg(raw);
+        if (explicit) {
+          const parsed = parseFn(raw);
+          const serialized = serializeFn(parsed);
+          const hadBackup = Object.prototype.hasOwnProperty.call(persistedArgBackup, key);
+          if (hadBackup) {
+            if (persistedArgBackup[key] !== serialized) {
+              persistedArgBackup[key] = serialized;
+              backupDirty = true;
+            }
+          } else if (serialized !== ARG_BACKUP_DEFAULTS[key]) {
+            persistedArgBackup[key] = serialized;
+            backupDirty = true;
+          }
+          return parsed;
+        }
+        if (Object.prototype.hasOwnProperty.call(persistedArgBackup, key)) {
+          const parsed = parseFn(persistedArgBackup[key]);
+          argsToRestore.push([key, serializeFn(parsed)]);
+          return parsed;
+        }
+        return parseFn(raw);
+      };
+
+      config.showFloating = resolveArg('show_floating', false, (v) => parseBoolArg(v, true), (v) => (v ? 'on' : 'off'));
+      config.alertBubble = resolveArg('alert_bubble', false, (v) => parseBoolArg(v, true), (v) => (v ? 'on' : 'off'));
+      config.cacheWarnPct = resolveArg('cache_warn_pct', true, (v) => parseIntArg(v, 30, 5, 95), (v) => v);
+      config.cacheWarnStreak = resolveArg('cache_warn_streak', true, (v) => parseIntArg(v, 3, 1, 10), (v) => v);
+      config.prefixWarnPct = resolveArg('prefix_warn_pct', true, (v) => parseIntArg(v, 70, 20, 99), (v) => v);
+      config.chibiTone = resolveArg('chibi_tone', false, (v) => parseBoolArg(v, true), (v) => (v ? 'on' : 'off'));
+      config.ttlMode = resolveArg('ttl_mode', false, (v) => parseTtlMode(v), (v) => v);
+      if (config.ttlMode !== 'off') lastNonOffTtlMode = config.ttlMode;
+      config.ttlAlarmSec = resolveArg('ttl_alarm', false, (v) => parseTtlAlarmSec(v), (v) => serializeTtlAlarmArg(v));
+      if (config.ttlAlarmSec > 0) lastNonOffAlarmSec = config.ttlAlarmSec;
+      config.collectionMode = resolveArg('monitor_scope', false, (v) => parseMonitorScope(v), (v) => v);
+
+      if (!hasExplicitStringArg(rawArgs.monitor_scope) && !Object.prototype.hasOwnProperty.call(persistedArgBackup, 'monitor_scope') && legacyCollectionMode) {
+        config.collectionMode = parseMonitorScope(legacyCollectionMode);
+        persistedArgBackup.monitor_scope = config.collectionMode;
+        argsToRestore.push(['monitor_scope', config.collectionMode]);
+      }
+
+      if (argsToRestore.length > 0 && typeof Risu.setArgument === 'function') {
+        for (const [argKey, argVal] of argsToRestore) {
+          try {
+            await Risu.setArgument(argKey, argVal);
+          } catch {}
+        }
+      }
+      if (backupDirty && !deviceStorageLoadFailed) {
+        await saveDeviceState();
       }
 
       // 3) 불투명 커스텀 슬롯(xcustom:::...) 모델 힌트 기기 로컬 캐시 로드 (손상 JSON·만료 항목 무시, 오직 { model, format, ts }만 유지)
@@ -26478,17 +26602,19 @@
         config.laneOverrides = pruneLaneOverrides(config.laneOverrides);
         const ls = await loadLocalStore();
         if (!ls || typeof ls.setItem !== 'function') return false;
-        const written = await ls.setItem(
-          STORAGE_KEY_DEVICE,
-          JSON.stringify({
-            posRight: config.posRight,
-            posBottom: config.posBottom,
-            ignoredModels: config.ignoredModels,
-            laneOverrides: config.laneOverrides,
-            keepAliveIntervalMs: config.keepAliveIntervalMs,
-            keepAliveMaxCount: config.keepAliveMaxCount,
-          })
-        );
+        const payload = {
+          posRight: config.posRight,
+          posBottom: config.posBottom,
+          ignoredModels: config.ignoredModels,
+          laneOverrides: config.laneOverrides,
+          keepAliveIntervalMs: config.keepAliveIntervalMs,
+          keepAliveMaxCount: config.keepAliveMaxCount,
+        };
+        const cleanArgBackup = normalizeArgBackupMap(persistedArgBackup);
+        if (Object.keys(cleanArgBackup).length > 0) {
+          payload.argBackup = cleanArgBackup;
+        }
+        const written = await ls.setItem(STORAGE_KEY_DEVICE, JSON.stringify(payload));
         if (written === false) return false;
         if (opts?.forceReset) {
           deviceStorageLoadFailed = false;
@@ -26501,19 +26627,21 @@
     }
 
     async function savePluginArgs() {
+      persistedArgBackup = snapshotConfigArgs();
       try {
         if (typeof Risu.setArgument === 'function') {
-          await Risu.setArgument('show_floating', config.showFloating ? 'on' : 'off');
-          await Risu.setArgument('alert_bubble', config.alertBubble ? 'on' : 'off');
-          await Risu.setArgument('cache_warn_pct', config.cacheWarnPct);
-          await Risu.setArgument('cache_warn_streak', config.cacheWarnStreak);
-          await Risu.setArgument('prefix_warn_pct', config.prefixWarnPct);
-          await Risu.setArgument('chibi_tone', config.chibiTone ? 'on' : 'off');
-          await Risu.setArgument('ttl_mode', config.ttlMode);
-          await Risu.setArgument('ttl_alarm', serializeTtlAlarmArg(config.ttlAlarmSec));
-          await Risu.setArgument('monitor_scope', config.collectionMode);
+          await Risu.setArgument('show_floating', persistedArgBackup.show_floating);
+          await Risu.setArgument('alert_bubble', persistedArgBackup.alert_bubble);
+          await Risu.setArgument('cache_warn_pct', persistedArgBackup.cache_warn_pct);
+          await Risu.setArgument('cache_warn_streak', persistedArgBackup.cache_warn_streak);
+          await Risu.setArgument('prefix_warn_pct', persistedArgBackup.prefix_warn_pct);
+          await Risu.setArgument('chibi_tone', persistedArgBackup.chibi_tone);
+          await Risu.setArgument('ttl_mode', persistedArgBackup.ttl_mode);
+          await Risu.setArgument('ttl_alarm', persistedArgBackup.ttl_alarm);
+          await Risu.setArgument('monitor_scope', persistedArgBackup.monitor_scope);
         }
       } catch {}
+      await saveDeviceState();
     }
 
     let lastKnownChatKey = 'default';
@@ -28491,11 +28619,13 @@
       store.permissionState.mainDom = 'denied';
       mainDomDeniedNotice = true;
       config.showFloating = false;
+      persistedArgBackup.show_floating = 'off';
       try {
         if (typeof Risu.setArgument === 'function') {
           await Risu.setArgument('show_floating', 'off');
         }
       } catch {}
+      await saveDeviceState();
     }
 
     async function mountFloatingWidget() {

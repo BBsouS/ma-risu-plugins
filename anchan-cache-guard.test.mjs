@@ -40329,4 +40329,161 @@ test('T973 B3 R5 legitimate promoted BardWiki baseline stays positive on Gemini 
   }], 'char1:room1', { chatObj: chatSpoofMerged, chatDialogueSig: core.buildChatObjDialogueFingerprint(chatSpoofMerged), nowMs: jan200 + 12000 });
   assert.equal(stSpoof.mainHistory[0].bardWikiStrict, false, 'Recorded user dialogue owning the header must stay false even if merged with trailing text');
 });
+
+// T974. [v2.1.1 hotfix] RisuAI 업데이트 시 //@arg 초기화(빈 문자열/0) 대비 로컬 argBackup 자동 보존·복원 + 명시 //@arg 우선 + mainDom 거부 영속 + 손상 JSON 비파괴
+await asyncTest('T974: v2.1.1 preserves widget/alert //@arg settings across RisuAI plugin updates via local argBackup while respecting explicit host args and corrupt-storage guard', async () => {
+  // 1) User sets non-default widget/alert args via host plugin args (without touching dashboard) -> auto-mirrors into STORAGE_KEY_DEVICE.argBackup
+  const h1 = createMockRuntimeHarness({
+    initialArgs: {
+      show_floating: 'off',
+      alert_bubble: 'off',
+      cache_warn_pct: 45,
+      cache_warn_streak: 5,
+      prefix_warn_pct: 80,
+      chibi_tone: 'off',
+      ttl_mode: '1h',
+      ttl_alarm: '60s',
+      monitor_scope: 'main_only',
+    },
+  });
+  let savedDeviceRaw = '';
+  try {
+    await h1.bootSettle();
+    savedDeviceRaw = h1.localMap.get('anchan_cache_guard_device_v3') || '';
+    assert.ok(savedDeviceRaw, 'Non-default host //@arg values must auto-mirror into STORAGE_KEY_DEVICE');
+    const parsed1 = JSON.parse(savedDeviceRaw);
+    assert.equal(parsed1.argBackup.show_floating, 'off');
+    assert.equal(parsed1.argBackup.alert_bubble, 'off');
+    assert.equal(parsed1.argBackup.cache_warn_pct, 45);
+    assert.equal(parsed1.argBackup.cache_warn_streak, 5);
+    assert.equal(parsed1.argBackup.prefix_warn_pct, 80);
+    assert.equal(parsed1.argBackup.chibi_tone, 'off');
+    assert.equal(parsed1.argBackup.ttl_mode, '1h');
+    assert.equal(parsed1.argBackup.ttl_alarm, '60s');
+    assert.equal(parsed1.argBackup.monitor_scope, 'main_only');
+    assert.equal('collectionMode' in parsed1, false, 'Must keep single-ownership without top-level collectionMode');
+  } finally {
+    await h1.triggerUnload();
+  }
+
+  // 2) Simulated RisuAI updatePlugin()/importPlugin(): all 9 //@arg values reset to '' / 0 while local device storage persists
+  const h2 = createMockRuntimeHarness({
+    initialArgs: {
+      show_floating: '',
+      alert_bubble: '',
+      cache_warn_pct: 0,
+      cache_warn_streak: 0,
+      prefix_warn_pct: 0,
+      chibi_tone: '',
+      ttl_mode: '',
+      ttl_alarm: '',
+      monitor_scope: '',
+    },
+    initialLocalStorage: { anchan_cache_guard_device_v3: savedDeviceRaw },
+  });
+  try {
+    await h2.bootSettle();
+    // All 9 args restored to RisuAI host realArg and floating widget stays unmounted
+    assert.equal(h2.argsStore.show_floating, 'off', 'show_floating=off must survive plugin update');
+    assert.equal(h2.argsStore.alert_bubble, 'off', 'alert_bubble=off must survive plugin update');
+    assert.equal(h2.argsStore.cache_warn_pct, 45, 'cache_warn_pct must survive plugin update');
+    assert.equal(h2.argsStore.cache_warn_streak, 5, 'cache_warn_streak must survive plugin update');
+    assert.equal(h2.argsStore.prefix_warn_pct, 80, 'prefix_warn_pct must survive plugin update');
+    assert.equal(h2.argsStore.chibi_tone, 'off', 'chibi_tone must survive plugin update');
+    assert.equal(h2.argsStore.ttl_mode, '1h', 'ttl_mode must survive plugin update');
+    assert.equal(h2.argsStore.ttl_alarm, '60s', 'ttl_alarm must survive plugin update');
+    assert.equal(h2.argsStore.monitor_scope, 'main_only', 'monitor_scope must survive plugin update');
+    assert.equal(h2.getNode(['x-anchan-avatar', '1']), null, 'Floating widget must remain unmounted after update when show_floating=off');
+  } finally {
+    await h2.triggerUnload();
+  }
+
+  // 3) Negative control: explicit host arg ('on') overrides stale argBackup ('off') and updates backup
+  const h3 = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'on', alert_bubble: '', cache_warn_pct: 0 },
+    initialLocalStorage: { anchan_cache_guard_device_v3: savedDeviceRaw },
+  });
+  try {
+    await h3.bootSettle();
+    assert.equal(h3.argsStore.show_floating, 'on', 'Explicit host show_floating=on must override backup off');
+    assert.ok(h3.getNode(['x-anchan-avatar', '1']), 'Floating widget must mount when explicit host show_floating=on');
+    const parsed3 = JSON.parse(h3.localMap.get('anchan_cache_guard_device_v3'));
+    assert.equal(parsed3.argBackup.show_floating, 'on', 'argBackup must sync to new explicit host value');
+    assert.equal(h3.argsStore.alert_bubble, 'off', 'Other blank args still restore from argBackup');
+  } finally {
+    await h3.triggerUnload();
+  }
+
+  // 4) mainDom denial persists show_floating='off' into argBackup so next update does not re-trigger mainDom popup
+  const h4 = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'on' },
+    returnNullGetRootDocument: true,
+  });
+  let deniedDeviceRaw = '';
+  try {
+    await h4.bootSettle();
+    assert.equal(h4.argsStore.show_floating, 'off');
+    deniedDeviceRaw = h4.localMap.get('anchan_cache_guard_device_v3') || '';
+    assert.equal(JSON.parse(deniedDeviceRaw).argBackup.show_floating, 'off', 'markMainDomDenied must persist show_floating=off in argBackup');
+  } finally {
+    await h4.triggerUnload();
+  }
+  const h4After = createMockRuntimeHarness({
+    initialArgs: { show_floating: '' },
+    initialLocalStorage: { anchan_cache_guard_device_v3: deniedDeviceRaw },
+    trackPermCalls: true,
+  });
+  try {
+    await h4After.bootSettle();
+    assert.equal(h4After.argsStore.show_floating, 'off', 'Denied mainDom show_floating=off must survive update');
+    assert.equal(h4After.containerEvents.includes('getRootDocument'), false, 'Must not re-prompt getRootDocument after update');
+  } finally {
+    await h4After.triggerUnload();
+  }
+
+  // 5) Dashboard settings toggle (savePluginArgs) persists argBackup and survives update
+  const hDash = createMockRuntimeHarness({ initialArgs: { show_floating: 'on' } });
+  let dashDeviceRaw = '';
+  try {
+    await hDash.bootSettle();
+    await hDash.openDashboard();
+    const setTab = hDash.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'settings');
+    await setTab.dispatch('click');
+    await hDash.flushMicrotasks();
+    const floatChk = hDash.mockDocument.getElementById('ag-set-floating');
+    assert.ok(floatChk, '#ag-set-floating checkbox must exist in settings tab');
+    await floatChk.dispatch('change', { checked: false });
+    await hDash.flushMicrotasks();
+    assert.equal(hDash.argsStore.show_floating, 'off', 'Dashboard toggle must set show_floating=off');
+    dashDeviceRaw = hDash.localMap.get('anchan_cache_guard_device_v3') || '';
+    assert.ok(dashDeviceRaw, 'savePluginArgs must persist STORAGE_KEY_DEVICE');
+    assert.equal(JSON.parse(dashDeviceRaw).argBackup.show_floating, 'off', 'savePluginArgs must mirror show_floating=off into argBackup');
+  } finally {
+    await hDash.triggerUnload();
+  }
+  const hDashAfter = createMockRuntimeHarness({
+    initialArgs: { show_floating: '' },
+    initialLocalStorage: { anchan_cache_guard_device_v3: dashDeviceRaw },
+  });
+  try {
+    await hDashAfter.bootSettle();
+    assert.equal(hDashAfter.argsStore.show_floating, 'off', 'Dashboard-saved show_floating=off must survive update');
+    assert.equal(hDashAfter.getNode(['x-anchan-avatar', '1']), null);
+  } finally {
+    await hDashAfter.triggerUnload();
+  }
+
+  // 6) Negative control: corrupted STORAGE_KEY_DEVICE JSON is never overwritten even on non-default host args
+  const corruptRaw = '{bad-json';
+  const h5 = createMockRuntimeHarness({
+    initialArgs: { show_floating: 'off', chibi_tone: 'off' },
+    initialLocalStorage: { anchan_cache_guard_device_v3: corruptRaw },
+  });
+  try {
+    await h5.bootSettle();
+    assert.equal(h5.localMap.get('anchan_cache_guard_device_v3'), corruptRaw, 'Corrupted device storage must never be overwritten by argBackup sync');
+  } finally {
+    await h5.triggerUnload();
+  }
+});
 console.log('\nALL '+passed+' TESTS PASSED!');
