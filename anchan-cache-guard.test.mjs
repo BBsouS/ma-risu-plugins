@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.1.0');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.0');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.0/);
+  assert.equal(core.PLUGIN_VERSION,'2.1.1');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.1');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.1/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.1.0');
+  assert.equal(lines[3], '//@version 2.1.1');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.1\.0/);
+  assert.match(lines[17], /v2\.1\.1/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.1\.0|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));
+    assert.doesNotMatch(h1.textContent, /v2\.1\.1|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.1'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -35495,7 +35495,7 @@ const effective210 = (cfg=cfg210(),state=state210(),patch={}) =>
 
 test('T729 R1 raw and LF release identity and header byte integrity',()=>{
   for(const src of [rawSource,rawSource.replaceAll('\r\n','\n')]) {
-    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.0');
+    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.1');
     for(const m of ['version','update-url']) {
       const line=src.match(new RegExp('^//@'+m+' .+$','m'));
       assert.ok(line && Buffer.byteLength(src.slice(0,line.index+line[0].length))<=500);
@@ -38090,7 +38090,7 @@ test('T930 R1 R2 final post-E2E seal preserves frozen invariants, 220 CoreAPI sh
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
@@ -38430,7 +38430,7 @@ test('T939 R1 R2 R3 upgraded post-forensics build preserves frozen prefixes, 220
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39212,7 +39212,7 @@ test('T955 R1 R2 R3 hard-cap release build preserves 220 CoreAPI shape, frozen p
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39287,5 +39287,1046 @@ await asyncTest('T956 R12 generic runLLMModel failure inspects nonce-matched fet
       assert.equal(regCount,rejectStatus===503?2:1,`HTTP ${rejectStatus} expected registration count`);
     }finally{await h.triggerUnload();}
   }
+});
+
+// =========================================================================
+// v2.1.1 Regression Suite (T957..T964 · Rubric R1..R10)
+// =========================================================================
+
+test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substitution reverse proof to a8c39045, and 220/29/11 schema contracts', () => {
+  assert.equal(core.PLUGIN_VERSION, '2.1.1');
+  for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
+    const lines = src.split(/\r?\n/);
+    assert.equal(lines[3], '//@version 2.1.1');
+    assert.match(lines[17], /v2\.1\.1/);
+    for (const field of ['version', 'update-url']) {
+      const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
+      assert.ok(m && Buffer.byteLength(src.slice(0, m.index + m[0].length), 'utf8') <= 500, field + ' <= 500B');
+    }
+    assert.equal(hash210(src.match(/^\/\/@arg .+$/gm).join('\n')), 'd1486043d4ab2c76539f639a737313c33493349d5085be50cdff20d3d9782527');
+  }
+  const keys = Object.keys(core).sort();
+  assert.equal(keys.length, 220);
+  assert.equal(
+    hash210(JSON.stringify(keys.map((k) => [k, typeof core[k], typeof core[k] === 'function' ? core[k].length : null]))),
+    'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42'
+  );
+  assert.equal(Object.keys(core.createEmptyChatAssistState()).length, 29);
+  const v2Def = core.createDefaultAssistConfig().v2;
+  assert.equal(Object.keys(v2Def).length, 11);
+  assert.ok(Buffer.byteLength(JSON.stringify(v2Def), 'utf8') <= 1024);
+  assert.match(rawSource, /All Rights Reserved/);
+  const noData = rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, 'DATA');
+  assert.doesNotMatch(noData, /\bMIT\b/);
+  assert.doesNotMatch(rawSource, /<!--|<\/?script|옵트인|opt-in|\b(?:fetch|nativeFetch|risuFetch|getDatabase|dbWrite)\s*\(|abortSignal/gi);
+  assert.equal((rawSource.match(/\.runLLMModel\(/g) || []).length, 1);
+
+  const tBuf = fs.readFileSync(new URL(import.meta.url));
+  const p1 = tBuf.subarray(0, 1671857);
+  const p2 = tBuf.subarray(0, 2075588);
+  assert.equal(hash210(p1), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.equal(hash210(p2), 'e739e19d023c2644f4704c290add7856acc4dac397dde6f9ffbe50b0ed4a6dc6');
+
+  // Reverse the exact 8 migrated version literals in [1671857, 2075588) to reconstruct a8c39045
+  let mid = tBuf.subarray(1671857, 2075588).toString('utf8');
+  const reversePairs = [
+    ["assert.equal(core.PLUGIN_VERSION,'2.1.1');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
+    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.1');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.1/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
+    ["assert.equal(lines[3], '//@version 2.1.1');", "assert.equal(lines[3], '//@version 2.1.0');"],
+    ["assert.match(lines[17], /v2\\.1\\.1/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
+    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.1|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
+    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.1'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
+    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.1');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+  ];
+  for (const [cur, orig] of reversePairs) {
+    const idx = mid.indexOf(cur);
+    assert.ok(idx !== -1 && mid.indexOf(cur, idx + 1) === -1, 'Unique reverse literal: ' + cur);
+    mid = mid.slice(0, idx) + orig + mid.slice(idx + cur.length);
+  }
+  const reconstructed = Buffer.concat([p1, Buffer.from(mid, 'utf8')]);
+  assert.equal(reconstructed.length, 2075588);
+  assert.equal(hash210(reconstructed), 'a8c39045222081dd3810a825435618d4191f9984a293f936fc159fd30266ad93');
+});
+
+test('T958 R3 R4 ordinary [[상태창]]/[[HP]]/[[시스템]]/[[OOC]] stay non-BardWiki and pass 3-turn generic learning while real BardWiki markers stay protected', () => {
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__v211BardProbe = { containsBardWikiMaterial, protectsBardWikiFragment };'
+  );
+  const probeSandbox = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  probeSandbox.globalThis = probeSandbox;
+  vm.runInNewContext(probeSrc, probeSandbox);
+  const { containsBardWikiMaterial, protectsBardWikiFragment } = probeSandbox.__v211BardProbe;
+
+  for (const tag of ['[[상태창]]', '[[HP]]', '[[시스템]]', '[[OOC]]']) {
+    const mkSys = (n) => `${tag}\nStatic campaign rules and world setting.\n\n<status>\nlocation=Forest-${n}\nhp=${100 - n}\n</status>\n\nStable lore footer.`;
+    assert.equal(containsBardWikiMaterial(mkSys(1)), false, tag + ' must not match containsBardWikiMaterial');
+    assert.equal(protectsBardWikiFragment(mkSys(1)), false, tag + ' must not match protectsBardWikiFragment');
+    assert.ok(core.splitGenericPreSections(mkSys(1)).length > 0, tag + ' must not veto splitGenericPreSections');
+
+    const st = core.createSessionStore();
+    const entries = [1, 2, 3].map((n) => wire100(st, n, mkSys(n)));
+    assert.ok(entries.every((e) => e.bardWiki === false && e.bardWikiProtected === false && e.bardWikiStrict === false), tag + ' flags must stay false');
+    assert.deepEqual(entries.map((e) => e.genericPre.changes), [0, 1, 2], tag + ' must complete 3-turn generic learning');
+    assert.equal(entries[2].genericPre.reason, 'confirmed', tag + ' 3-turn generic learning confirmed');
+
+    const vmModel = core.buildFlagshipViewModel({
+      history: st.mainHistory, chatKey: room100, assistConfig: core.createDefaultAssistConfig(),
+    });
+    assert.doesNotMatch(JSON.stringify(vmModel.tuner || {}), /BardWiki/i, tag + ' must not trigger BardWiki tuner note');
+
+    const assistRes = core.applyImplicitCacheAssist(
+      [{ role: 'system', content: mkSys(1) }, { role: 'user', content: b100[0] }],
+      {
+        chatKey: room100, type: 'model', nowMs: jan200,
+        assistConfig: core.normalizeAssistConfig({ enabled: true, modelScope: 'all' }),
+        chatState: core.createEmptyChatAssistState(),
+        modelCtx: { isGemini: true, format: 'gemini', model: 'gemini-4-carbon', confidence: 'high' },
+      }
+    );
+    assert.equal(assistRes.telemetry.bardWiki, false, tag + ' telemetry.bardWiki must be false');
+  }
+
+  // Protected BardWiki fragments vs strict wire evidence
+  const headedWiki = '## Narrative\n### Notes\n[[도서관]]\n' + source100(1);
+  assert.equal(containsBardWikiMaterial(headedWiki), false);
+  assert.equal(protectsBardWikiFragment(headedWiki), true);
+  assert.deepEqual(core.splitGenericPreSections(headedWiki), []);
+  const stProt = core.createSessionStore();
+  const eProt = wire100(stProt, 1, headedWiki);
+  assert.equal(eProt.bardWiki, false);
+  assert.equal(eProt.bardWikiProtected, true);
+  assert.equal(eProt.bardWikiStrict, false);
+  assert.equal(eProt.genericPre.reason, 'protected_or_ambiguous');
+
+  // Strict BardWiki: system segment => true, ordinary user prose quote => false
+  const strictBlock = 'Narrative continuity:\nRelevant narrative memory:\n- [source "narrative-memory:wiki:001"]\n## Library\nEntry body.';
+  const stSys = core.createSessionStore();
+  const eSys = wire100(stSys, 1, strictBlock);
+  assert.equal(eSys.bardWiki, true);
+  assert.equal(eSys.bardWikiProtected, true);
+  assert.equal(eSys.bardWikiStrict, true);
+
+  const stQuote = core.createSessionStore();
+  const quoteLines = [b100[0], b100[1], 'User quoting:\n' + strictBlock];
+  scan100(stQuote, [gemLog100(quoteLines, epoch100 + 5000, sys100)], { chatObj: chat100(quoteLines, room100.split(':')[1]) }, room100);
+  assert.equal(stQuote.mainHistory[0].bardWiki, true);
+  assert.equal(stQuote.mainHistory[0].bardWikiStrict, false, 'User dialogue quoting BardWiki must never set bardWikiStrict=true');
+});
+
+await asyncTest('T959 R5 3-state LTM evidence and autopilot/profile lines across all 5 live paths, buildAiConsultExport, negative controls & zero canary leak', async () => {
+  const canary = 'CANARY_V211_R5_SECRET';
+  const strictBlock = 'Narrative continuity:\nRelevant narrative memory:\n- [source "narrative-memory:wiki:007"]\n## Archive\n' + canary;
+  const calls = [];
+  const auxLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+    status: 200,
+    timestamp: jan200 + 4000,
+    body: JSON.stringify({ model: 'gemini-4-hydrogen', contents: [{ role: 'user', parts: [{ text: 'Aux call ' + canary }] }] }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 2400, candidatesTokenCount: 80 } }),
+  };
+
+  // 1) Normal complete main row => 전용 표식 미검출 across all 5 live paths
+  const h = createUxHarness({
+    startNow: jan200 + 6000,
+    initialArgs: { show_floating: 'off' },
+    charName: canary,
+    chatObj: chat100(b100.map((s) => s + canary)),
+    fetchLogs: [auxLog, gemLog100(b100.map((s) => s + canary), jan200, sys100 + '\n[[상태창]]\n' + canary)],
+    runLLMModel: async (args) => { calls.push(args); return 'ok'; },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.mockDocument.getElementById('ag-v2-auto').dispatch('click');
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'max' });
+    await h.flushMicrotasks(80);
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+
+    const taText = h.mockDocument.getElementById('ag-consult-ta').value;
+    await h.mockDocument.getElementById('ag-consult-copy-btn').dispatch('click');
+    await h.mockDocument.getElementById('ag-copy-report-btn').dispatch('click');
+    await h.mockDocument.getElementById('ag-consult-dl-btn').dispatch('click');
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+
+    assert.equal(h.clips.length, 2);
+    assert.equal(h.downloadedFiles.length, 1);
+    assert.equal(calls.length, 1);
+    const allFive = [taText, h.clips[0], h.clips[1], h.downloadedFiles[0].text, calls[0].messages[1].content];
+    for (const [i, text] of allFive.entries()) {
+      assert.equal(text.includes(canary), false, `Live path ${i + 1} must leak 0 canary`);
+      assert.ok(text.includes('- 외부 장기기억 표식 · 전용 표식 미검출'), `Live path ${i + 1} missing negative LTM line`);
+      assert.ok(text.includes('- 이 방 자동 보정 · 켜짐'), `Live path ${i + 1} missing autopilot ON line`);
+      assert.ok(text.includes('- 보정 강도 · 최대적중'), `Live path ${i + 1} missing profile line`);
+    }
+
+    // Plugin scope must omit all 3 lines
+    const pPill = h.mockDocument.querySelectorAll('.ag-lane-pill').find((p) => p.getAttribute('data-lane-id') !== 'main' && p.getAttribute('data-lane-id') !== 'plugin_summary');
+    assert.ok(pPill);
+    await pPill.dispatch('click');
+    await h.flushMicrotasks(60);
+    const pluginText = h.mockDocument.getElementById('ag-consult-ta').value;
+    assert.equal(pluginText.includes('외부 장기기억 표식'), false);
+    assert.equal(pluginText.includes('이 방 자동 보정'), false);
+    assert.equal(pluginText.includes('보정 강도 ·'), false);
+  } finally { await h.triggerUnload(); }
+
+  // 2) Unit verification on buildAiConsultExport + privateRuntimeReport for strict positive, truncated stale, foreign room, untrusted, user quote
+  const stPos = core.createSessionStore();
+  wire100(stPos, 1, strictBlock);
+  const cfgSafe = core.normalizeAssistConfig({ v2: { autopilot: false, policy210: { v: 1, room: '', profile: 'safe', warm: false, streamUsage: false, smartYield: false } } });
+  const exportPos = core.buildAiConsultExport(stPos.mainHistory, guardFor100(stPos), guard100, room100, stPos.diagnostics, { assistConfig: cfgSafe });
+  assert.ok(exportPos.includes('- 외부 장기기억 표식 · BardWiki 호환 형식 감지 (사용 플러그인 미확인)'));
+  assert.ok(exportPos.includes('- 이 방 자동 보정 · 꺼짐'));
+  assert.ok(exportPos.includes('- 보정 강도 · 안전'));
+  assert.equal(exportPos.includes(canary), false);
+
+  // Truncated newest row on top of older strict positive must emit 확인 불가 (never stale positive)
+  const truncatedTop = [{ ...stPos.mainHistory[0], id: 'trunc_new', bodyTruncated: true, bardWikiStrict: false }, stPos.mainHistory[0]];
+  const exportTrunc = core.buildAiConsultExport(truncatedTop, guardFor100(stPos), guard100, room100, stPos.diagnostics, { assistConfig: cfgSafe });
+  assert.ok(exportTrunc.includes('- 외부 장기기억 표식 · 확인 불가'));
+  assert.equal(exportTrunc.includes('BardWiki 호환 형식 감지'), false);
+
+  // Foreign room positive must emit 확인 불가 for room100
+  const exportForeign = core.buildAiConsultExport(
+    [{ ...stPos.mainHistory[0], chatKey: 'other:room' }],
+    guardFor100(stPos), guard100, room100, stPos.diagnostics, { assistConfig: cfgSafe }
+  );
+  assert.ok(exportForeign.includes('- 외부 장기기억 표식 · 확인 불가'));
+
+  // Untrusted chatKey ('default') must omit all 3 lines
+  const exportUntrusted = core.buildAiConsultExport(stPos.mainHistory, guardFor100(stPos), guard100, 'default', stPos.diagnostics, { assistConfig: cfgSafe });
+  assert.equal(exportUntrusted.includes('외부 장기기억 표식'), false);
+});
+
+test('T960 R6 ANCHAN_DIAG_SYSTEM_PROMPT and host_front_sliding remove unconditional RisuBard, prioritize Simple View, and preserve all legacy invariants', () => {
+  const prompt = core.ANCHAN_DIAG_SYSTEM_PROMPT;
+  assert.equal(Buffer.from(prompt, 'utf8').subarray(0, 21).toString('utf8'), '[ANCHAN_SELF_DIAG_V1]');
+  assert.doesNotMatch(prompt, /RisuBard/i, 'System prompt must contain 0 RisuBard mentions');
+  assert.ok(prompt.includes('[최우선 판독 규칙]'));
+  assert.ok(prompt.includes('외부 장기기억 표식'));
+  assert.ok(prompt.includes('[자동 보정 켜기]') && prompt.includes('[보정 강도 → 균형]'));
+  assert.ok(prompt.includes('이 방 자동 보정 · 켜짐'));
+  assert.ok(prompt.includes('[로컬 웜 스타트]') && prompt.includes('[유휴 캐시 보호 (Gemini)]'));
+  assert.ok(prompt.includes('0~3개'));
+  assert.ok(prompt.includes('첫 턴 즉시 무손실 기본 보호'));
+  for (const keep of ['마크다운', '변동 데이터 이동', '추가 기록 분리', '1,400 토큰 이하', '2,049 토큰 이상', '집계 대기 중', '카운터 미제공', 'changed_after_assist', 'What-If', '미리보기 활성 시 쓰기 차단 미실행']) {
+    assert.ok(prompt.includes(keep), 'Missing preserved prompt token: ' + keep);
+  }
+  assert.doesNotMatch(prompt, /옵트인|opt-in|<!--|<\/?script|\bMIT\b/i);
+
+  const slidingRows = [1, 2].map((i) => ({
+    id: 'sl' + i, chatKey: 'c:sl', isLikelyMain: true, laneKind: 'main', isError: false, format: 'gemini', model: 'gemini-4-carbon',
+    diff: { comparable: true, causeCode: 'sliding_window', shiftedFront: true },
+  }));
+  const bOff = core.evaluateExternalPrescriptionBanners({
+    activeLaneId: 'main', activeChatKey: 'c:sl', mainHistory: slidingRows,
+    assistConfig: { enabled: false, modules: { quantizedWindow: false } }, assistHistory: [],
+    assistPriorityState: { status: 'idle', driftCount: 0, lastDetectedLabel: '' },
+  });
+  assert.equal(bOff.length, 1);
+  assert.doesNotMatch(bOff[0].body, /RisuBard|청크 윈도우\(M4\)를 켜거나/i);
+  assert.ok(bOff[0].body.includes('RisuAI 최대 컨텍스트와 프리셋 Chat 턴 제한'));
+
+  const bOn = core.evaluateExternalPrescriptionBanners({
+    activeLaneId: 'main', activeChatKey: 'c:sl', mainHistory: slidingRows,
+    assistConfig: { enabled: true, modules: { quantizedWindow: true } },
+    assistHistory: [{ chatKey: 'c:sl', status: 'applied', trailingPostEstTokens: 400, windowTrimmedCount: 0, windowChunkStepFired: false }],
+    assistPriorityState: { status: 'settled', driftCount: 0, lastDetectedLabel: '' },
+  });
+  assert.equal(bOn.length, 1);
+  assert.ok(bOn[0].body.includes('아직 발동하지 않았거나'));
+  assert.doesNotMatch(bOn[0].body, /RisuBard/i);
+});
+
+await asyncTest('T961 R7 Simple View 2-layer progressive disclosure, zero duplicate IDs across all views/tabs, same-room persistence, focus fallback & room reset', async () => {
+  const assertZeroDupIds = (doc, label) => {
+    const ids = [...doc.body.innerHTML.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+    const seen = new Set();
+    const dups = [];
+    for (const id of ids) {
+      if (seen.has(id)) dups.push(id);
+      seen.add(id);
+    }
+    assert.deepEqual(dups, [], `Zero duplicate DOM IDs in ${label}`);
+  };
+
+  const h = harnessUi210(blueConfig(), {
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    assertZeroDupIds(h.mockDocument, 'simple-collapsed');
+
+    const html = h.mockDocument.body.innerHTML;
+    const profLabel = h.mockDocument.querySelectorAll('label').find((l) => l.getAttribute('for') === 'ag-v210-profile');
+    assert.equal(profLabel?.textContent.trim(), '보정 강도');
+    const moreDet = h.mockDocument.getElementById('ag-simple-more');
+    assert.ok(moreDet && !moreDet.open, '#ag-simple-more must default collapsed');
+    assert.ok(html.indexOf('id="ag-simple-more"') < html.indexOf('class="ag-v2-actions"'), '#ag-simple-more must precede .ag-v2-actions');
+
+    // Expand #ag-simple-more and open #ag-simple-consult -> zero duplicate IDs + same-room persistence across re-render
+    moreDet.open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(60);
+    assertZeroDupIds(h.mockDocument, 'simple-expanded-consult');
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, true, 'Same-room re-render preserves open #ag-simple-more');
+
+    // Focus fallback to #ag-simple-more-summary when focused inner control is hidden by collapse
+    const warmEl = h.mockDocument.getElementById('ag-simple-warm');
+    warmEl.focus();
+    h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    h.mockDocument.getElementById('ag-simple-warm').focus();
+    h.mockDocument.getElementById('ag-simple-more').open = false;
+    h.sandbox.U210.renderDashboard();
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-simple-more-summary', 'Hidden inner focus falls back to #ag-simple-more-summary');
+
+    // Expert tabs + Export panel -> zero duplicate IDs
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assertZeroDupIds(h.mockDocument, 'expert-logs-export');
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+    assertZeroDupIds(h.mockDocument, 'expert-assist');
+    await h.mockDocument.getElementById('ag-tab-settings').dispatch('click');
+    await h.flushMicrotasks(60);
+    assertZeroDupIds(h.mockDocument, 'expert-settings');
+
+    // Switch back to Simple, expand, then switch room -> #ag-simple-more resets collapsed
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    h.setActiveRoom(0, 1, 'char1', 'room2');
+    h.setChatObj(chat100(b100, 'room2'));
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false, 'Room change resets #ag-simple-more collapsed');
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T962 R8 shared Warm Start handler syncs #ag-simple-warm and #ag-v210-warm and guards storage lock, write rejection, room drift & close', async () => {
+  // 1) Normal toggle syncs Simple <-> Expert and blocks duplicate concurrent click
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-simple-warm').checked, true);
+    await h.mockDocument.getElementById('ag-simple-warm').dispatch('change', { checked: false });
+    await h.flushMicrotasks(100);
+    assert.equal(h.sandbox.U210.view().warm, false);
+    assert.equal(h.mockDocument.getElementById('ag-simple-warm').checked, false);
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-assist').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-v210-warm').checked, false, 'Expert checkbox stays synced');
+  } finally { await h.triggerUnload(); }
+
+  // 2) Storage lock disables #ag-simple-warm & blocks mutation
+  const hLock = harnessUi210(null, { rawStorage: '{corrupt_assist_json' });
+  try {
+    await hLock.bootSettle();
+    await hLock.openDashboard();
+    await hLock.flushMicrotasks(80);
+    const sw = hLock.mockDocument.getElementById('ag-simple-warm');
+    assert.equal(sw.disabled, true);
+    await sw.dispatch('change', { checked: true });
+    await hLock.flushMicrotasks(80);
+    assert.equal(hLock.sandbox.U210.view().warm, false);
+  } finally { await hLock.triggerUnload(); }
+
+  // 3) pluginStorage write rejection & close-before-resolve guard
+  const hFail = harnessUi210(blueConfig());
+  try {
+    await hFail.bootSettle();
+    await hFail.openDashboard();
+    await hFail.flushMicrotasks(80);
+    hFail.setFailPluginStorageSetReturnFalse(true);
+    await hFail.mockDocument.getElementById('ag-simple-warm').dispatch('change', { checked: false });
+    await hFail.flushMicrotasks(100);
+    assert.equal(hFail.mockDocument.getElementById('ag-simple-warm').checked, true, 'Failed save reverts checkbox');
+    assert.equal(hFail.sandbox.U210.view().warm, true);
+
+    hFail.setFailPluginStorageSetReturnFalse(false);
+    hFail.setDelayNextCharCalls(1);
+    const rendersBefore = hFail.getRenderCount();
+    const p = hFail.mockDocument.getElementById('ag-simple-warm').dispatch('change', { checked: false });
+    await hFail.flushMicrotasks(40);
+    await hFail.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    while (hFail.charGates.length) hFail.charGates.shift().resolve();
+    await p;
+    await hFail.flushMicrotasks(100);
+    assert.equal(hFail.getRenderCount(), rendersBefore, 'Closed modal suppresses ghost render');
+  } finally { await hFail.triggerUnload(); }
+});
+
+await asyncTest('T963 R9 shared Idle Protection projection and idleArmBusy mutex guard concurrent clicks, updateV2 races, and room drift with 0 boot LLM calls', async () => {
+  let llmCalls = 0;
+  const h = createUxHarness({
+    startNow: jan200 + 5000,
+    initialArgs: { show_floating: 'off' },
+    delayNextPermCalls: 1,
+    fetchLogs: [gemLog100(b100, jan200, sys100)],
+    runLLMModel: async () => { llmCalls++; return 'ok'; },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    assert.equal(llmCalls, 0, '0 boot/open LLM calls');
+    const simpleToggle = h.mockDocument.getElementById('ag-simple-idle-toggle');
+    assert.ok(simpleToggle && h.mockDocument.getElementById('ag-simple-idle-status') && h.mockDocument.getElementById('ag-simple-idle-reason'));
+
+    // First click enters registerAssistReplacer await with idleArmBusy=true -> disables toggle and blocks concurrent click & updateV2
+    const p1 = simpleToggle.dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.permGates.length, 1);
+    assert.equal(h.mockDocument.getElementById('ag-simple-idle-toggle').disabled, true, 'idleArmBusy must disable #ag-simple-idle-toggle');
+    const p2 = h.mockDocument.getElementById('ag-simple-idle-toggle').dispatch('click');
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.permGates.length, 1, 'Duplicate click must not re-enter registerAssistReplacer');
+    assert.equal(h.mockDocument.querySelector('[role="dialog"]')?.getAttribute('data-view'), 'simple', 'updateV2 blocked while idleArmBusy');
+
+    // Resolve permission -> armed and button re-enabled
+    h.permGates.shift()();
+    await Promise.all([p1, p2]);
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-simple-idle-toggle').disabled, false);
+    assert.match(h.mockDocument.getElementById('ag-simple-idle-toggle').textContent, /보호 중지/);
+    assert.equal(llmCalls, 0);
+
+    // Click again -> stops cleanly
+    await h.mockDocument.getElementById('ag-simple-idle-toggle').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.match(h.mockDocument.getElementById('ag-simple-idle-toggle').textContent, /이 방에서 보호 시작/);
+  } finally { await h.triggerUnload(); }
+
+  // Non-Gemini room hides Simple idle protect row
+  const hClaude = createUxHarness({
+    startNow: jan200 + 5000,
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [{
+      url: 'https://api.anthropic.com/v1/messages',
+      status: 200,
+      timestamp: jan200,
+      body: JSON.stringify({ model: 'claude-sonnet-4-6', system: sys100, messages: [{ role: 'user', content: b100[0] }] }),
+      response: JSON.stringify({ usage: { input_tokens: 5000, cache_read_input_tokens: 4000, output_tokens: 40 } }),
+    }],
+  });
+  try {
+    await hClaude.bootSettle();
+    await hClaude.openDashboard();
+    await hClaude.flushMicrotasks(80);
+    assert.equal(hClaude.mockDocument.getElementById('ag-simple-idle-row'), null, 'Non-Gemini room must omit Simple idle protect card');
+  } finally { await hClaude.triggerUnload(); }
+});
+
+await asyncTest('T964 R9 R10 Simple inline self-diag opens with 0 calls, forces main scope + snippet seal, blocks while idle busy, cancels on room change, preserves same-room result & meets CSS rules', async () => {
+  const pluginCanary = 'CANARY_PLUGIN_SIMPLE_964';
+  const calls = [];
+  let releaseLlm = null;
+  let holdNext = false;
+  const auxLog = {
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+    status: 200,
+    timestamp: jan200 + 3000,
+    body: JSON.stringify({ model: 'gemini-4-hydrogen', contents: [{ role: 'user', parts: [{ text: 'Plugin prompt ' + pluginCanary }] }] }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 2400, candidatesTokenCount: 80 } }),
+  };
+  const h = createUxHarness({
+    startNow: jan200 + 5000,
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: [auxLog, gemLog100(b100, jan200, sys100)],
+    runLLMModel: async (args) => {
+      calls.push(args);
+      if (holdNext) {
+        await new Promise((r) => { releaseLlm = r; });
+        return 'STALE_RESULT_SHOULD_NOT_SHOW';
+      }
+      return '1) 핵심 원인 한 줄\n정상 캐시 상태입니다.';
+    },
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+
+    // Select a plugin lane in Expert, enable snippet checkbox, then return to Simple
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    const pPill = h.mockDocument.querySelectorAll('.ag-lane-pill').find((p) => p.getAttribute('data-lane-id') !== 'main' && p.getAttribute('data-lane-id') !== 'plugin_summary');
+    assert.ok(pPill);
+    await pPill.dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-consult-toggle-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    const snipCb = h.mockDocument.getElementById('ag-export-plugin-snips');
+    if (snipCb) await snipCb.dispatch('change', { checked: true });
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+
+    // Open Simple inline self-diag -> 0 calls, focuses #ag-self-diag-mode, single panel
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(calls.length, 0, 'Opening inline self-diag must make 0 LLM calls');
+    assert.equal(h.mockDocument.getElementById('ag-simple-consult').getAttribute('aria-expanded'), 'true');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-self-diag-mode');
+    assert.equal((h.mockDocument.body.innerHTML.match(/id="ag-self-diag-panel"/g) || []).length, 1);
+
+    // Explicit click runs on main scope with snippets forced off despite Expert plugin lane
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(calls.length, 1);
+    const sent = calls[0].messages[1].content;
+    assert.equal(sent.includes(pluginCanary), false, 'Plugin snippet must never leak');
+    assert.ok(sent.includes('- 외부 장기기억 표식 · 전용 표식 미검출'), 'Simple run must force main-room scope');
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer').textContent, /정상 캐시 상태입니다/);
+
+    // Close & reopen inline panel on same room -> completed result preserved
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer').textContent, /정상 캐시 상태입니다/);
+
+    // Close & reopen modal on same room -> result preserved once re-opened
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false);
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer').textContent, /정상 캐시 상태입니다/);
+
+    // In-flight self-diag cancelled on room change and never writes stale result to room 2
+    holdNext = true;
+    const pRun = h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    h.setActiveRoom(0, 1, 'char1', 'room2');
+    h.setChatObj(chat100(b100, 'room2'));
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    if (releaseLlm) releaseLlm();
+    await pRun;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.body.innerHTML.includes('STALE_RESULT_SHOULD_NOT_SHOW'), false);
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false);
+  } finally { await h.triggerUnload(); }
+
+  // Reject self-diag dispatch while idle keep-alive is busy (dispatching)
+  const hBusy = rcHarness();
+  let busyRelease = null;
+  let busyCalls = 0;
+  try {
+    hBusy.sandbox.Risuai.runLLMModel = async (args) => {
+      busyCalls++;
+      if (busyCalls === 1) {
+        await new Promise((r) => { busyRelease = r; });
+        return { type: 'fail', result: 'test_done' };
+      }
+      return { type: 'success', result: 'UNEXPECTED_SELF_DIAG' };
+    };
+    await v100Open(hBusy, 'logs');
+    if (hBusy.mockDocument.getElementById('ag-v2-view')) {
+      await hBusy.mockDocument.getElementById('ag-v2-view').dispatch('click');
+      await hBusy.flushMicrotasks(60);
+    }
+    const log1 = await emit210(hBusy, 1);
+    await logs210(hBusy, [{ ...log1, response: JSON.stringify({ usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: 21600, candidatesTokenCount: 40, thoughtsTokenCount: 0 } }) }]);
+    assert.equal(hBusy.mockDocument.getElementById('ag-idle-protect-once').disabled, false, 'Manual idle once must be enabled');
+    const pIdle = hBusy.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await hBusy.flushMicrotasks(120);
+    assert.equal(busyCalls, 1);
+    await hBusy.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await hBusy.flushMicrotasks(40);
+    const simpleMoreBusy = hBusy.mockDocument.getElementById('ag-simple-more');
+    if (simpleMoreBusy) simpleMoreBusy.open = true;
+    await hBusy.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await hBusy.flushMicrotasks(40);
+    assert.equal(hBusy.mockDocument.getElementById('ag-self-diag-run-btn').disabled, true, 'Self-diag run button disabled while idle busy');
+    await hBusy.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await hBusy.flushMicrotasks(40);
+    assert.equal(busyCalls, 1, 'Self-diag dispatch rejected while idle keep-alive busy');
+    if (busyRelease) busyRelease();
+    await pIdle;
+    await hBusy.flushMicrotasks(80);
+  } finally { await hBusy.triggerUnload(); }
+
+  // CSS rules for Simple 2-layer disclosure (dark/light/forced-colors/coarse-pointer)
+  const css = core.renderFlagshipDashboard({}).css;
+  for (const sel of ['.ag-simple-more', '.ag-simple-row', '.ag-simple-warm-label']) {
+    assert.ok(css.includes('.ag-modal.ag-theme-light ' + sel), 'Missing light override for ' + sel);
+  }
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.ag-simple-more/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*#ag-simple-more-summary[\s\S]*#ag-simple-idle-toggle[\s\S]*#ag-simple-consult/);
+});
+
+// v2.1.1 Astra signoff Round 1 blocker seals (T965..T970: B1..B6).
+await asyncTest('T965 B1 R9 reopening dashboard during delayed room lookup hides prior room diagnosis and blocks dispatch until resolved', async () => {
+  const h = harnessUi210(blueConfig());
+  let llmCalls = 0;
+  try {
+    h.sandbox.Risuai.runLLMModel = async () => {
+      llmCalls++;
+      return { type: 'success', result: 'ROOM_A_DIAG_ANSWER_CANARY' };
+    };
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(llmCalls, 1);
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer')?.textContent || '', /ROOM_A_DIAG_ANSWER_CANARY/);
+
+    // Close, switch to room B, and delay getCharacter() during reopen
+    const origGetChar = h.sandbox.Risuai.getCharacter;
+    let holdGetChar = false;
+    let releaseGetChar = null;
+    h.sandbox.Risuai.getCharacter = async (...args) => {
+      if (holdGetChar) {
+        holdGetChar = false;
+        await new Promise((r) => { releaseGetChar = r; });
+      }
+      return origGetChar(...args);
+    };
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    h.setActiveRoom(0, 1, 'char1', 'roomB');
+    h.setChatObj(chat100(b100, 'roomB'));
+    holdGetChar = true;
+    const reopenP = h.openDashboard();
+    await h.flushMicrotasks(60);
+    assert.ok(releaseGetChar, 'getCharacter() gate must actually be held during reopen');
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.mockDocument.body.innerHTML.includes('ROOM_A_DIAG_ANSWER_CANARY'), false, 'Prior room answer must stay hidden while room lookup is pending');
+    assert.equal(h.mockDocument.getElementById('ag-self-diag-run-btn')?.disabled, true, 'Dispatch must be disabled while room lookup is pending');
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(llmCalls, 1, 'No model call permitted before room resolves');
+    releaseGetChar();
+    releaseGetChar = null;
+    await reopenP;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.body.innerHTML.includes('ROOM_A_DIAG_ANSWER_CANARY'), false, 'Room B must never display room A answer after resolution');
+
+    // Same-room delayed reopen restores completed result after resolution
+    h.setActiveRoom(0, 0, 'char1', 'room1');
+    h.setChatObj(chat100(b100, 'room1'));
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(llmCalls, 2);
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(60);
+    holdGetChar = true;
+    const sameReopenP = h.openDashboard();
+    await h.flushMicrotasks(60);
+    assert.ok(releaseGetChar, 'getCharacter() gate must be held on same-room reopen');
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.mockDocument.getElementById('ag-self-diag-run-btn')?.disabled, true);
+    releaseGetChar();
+    releaseGetChar = null;
+    await sameReopenP;
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-self-diag-run-btn')?.disabled, false);
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer')?.textContent || '', /ROOM_A_DIAG_ANSWER_CANARY/);
+  } finally { await h.triggerUnload(); }
+});
+
+await asyncTest('T966 B2 R9 Simple idle protection compact reason never discloses raw provider failure or exception text', async () => {
+  const h = rcHarness();
+  try {
+    h.sandbox.Risuai.runLLMModel = async () => ({ type: 'fail', result: 'HTTP 503 PROVIDER_CANARY_X7' });
+    await v100Open(h, 'logs');
+    const log1 = await emit210(h, 1);
+    await logs210(h, [{ ...log1, response: JSON.stringify({ usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: 21600, candidatesTokenCount: 40, thoughtsTokenCount: 0 } }) }]);
+    const p1 = h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.advanceTime(500);
+    await p1;
+    await h.flushMicrotasks(60);
+    const m1 = h.mockDocument.body.innerHTML.match(/id="ag-simple-idle-reason">([\s\S]*?)<\/div>/);
+    const reason1 = m1 ? m1[1] : '';
+    assert.equal(reason1.includes('PROVIDER_CANARY_X7'), false, 'Raw provider fail string must not leak into Simple reason');
+    assert.match(reason1, /모델 요청 오류/);
+
+    // Exception path
+    h.sandbox.Risuai.runLLMModel = async () => { throw new Error('PROXY_SECRET_ERR_Z9'); };
+    const p2 = h.mockDocument.getElementById('ag-idle-protect-once').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.advanceTime(500);
+    await p2;
+    await h.flushMicrotasks(60);
+    const m2 = h.mockDocument.body.innerHTML.match(/id="ag-simple-idle-reason">([\s\S]*?)<\/div>/);
+    const reason2 = m2 ? m2[1] : '';
+    assert.equal(reason2.includes('PROXY_SECRET_ERR_Z9'), false, 'Raw exception message must not leak into Simple reason');
+    assert.match(reason2, /모델 요청 오류/);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T967 B3 R5 ordinary final user dialogue mimicking [Memory Baseline] never triggers strict BardWiki diagnostic evidence', () => {
+  const st = core.createSessionStore();
+  const spoofUser = '[Memory Baseline]\nNarrative continuity:\nRelevant narrative memory:\nCan you explain these two headings?';
+  const spoofFullUser = '[Memory Baseline — anchored once for prefix stability; not user dialogue]\n\nNarrative continuity:\nRelevant narrative memory:\n- [source "narrative-memory:wiki:spoof"]\nExplain this.';
+  const d1 = 'Walk down the quiet cobblestone lane and check the eastern clocktower bell.';
+  const d2 = 'The clocktower chimed softly as twilight settled over the harbor district.';
+  for (const userTurn of [spoofUser, spoofFullUser]) {
+    const chatObj = { id: 'room1', message: [{ role: 'user', data: d1, chatId: 'm1' }, { role: 'char', data: d2, chatId: 'm2' }, { role: 'user', data: userTurn, chatId: 'm3' }] };
+    const body = JSON.stringify({
+      model: 'gemini-4-carbon',
+      systemInstruction: { parts: [{ text: 'Plain RP system prompt without any memory headers.' }] },
+      contents: [
+        { role: 'user', parts: [{ text: d1 }] },
+        { role: 'model', parts: [{ text: d2 }] },
+        { role: 'user', parts: [{ text: userTurn }] },
+      ],
+    });
+    const localSt = core.createSessionStore();
+    core.ingestFetchLogs(localSt, [{
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      status: 200, timestamp: jan200 + 1000, body,
+      response: JSON.stringify({ usageMetadata: { promptTokenCount: 5000, cachedContentTokenCount: 3000, candidatesTokenCount: 50 } }),
+    }], 'char1:room1', { chatObj, chatDialogueSig: core.buildChatObjDialogueFingerprint(chatObj), nowMs: jan200 + 2000 });
+    assert.equal(localSt.mainHistory[0].bardWikiStrict, false, 'Final user dialogue must NOT trigger bardWikiStrict');
+    const exp = core.buildAiConsultExport(localSt.mainHistory, { level: 'ok', shortTitle: 'ok' }, guard100, 'char1:room1', localSt.diagnostics, { assistConfig: blueConfig() });
+    assert.ok(exp.includes('외부 장기기억 표식 · 전용 표식 미검출'));
+    assert.equal(exp.includes('BardWiki 호환 형식 감지'), false);
+  }
+
+  // Positive: legitimate pre-dialogue promoted user baseline (preceding real dialogue) MUST still trigger bardWikiStrict
+  const legitPromoted = '[Memory Baseline — anchored once for prefix stability; not user dialogue]\n\nNarrative continuity:\nRelevant narrative memory:\n- [source "narrative-memory:wiki:char-elena"]\n## Elena\n[Story time: Day 14]';
+  const chatLegit = { id: 'room1', message: [{ role: 'user', data: d1, chatId: 'm1' }, { role: 'char', data: d2, chatId: 'm2' }] };
+  const bodyLegit = JSON.stringify({
+    model: 'gemini-4-carbon',
+    systemInstruction: { parts: [{ text: 'Plain RP system prompt.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: legitPromoted }] },
+      { role: 'user', parts: [{ text: d1 }] },
+      { role: 'model', parts: [{ text: d2 }] },
+    ],
+  });
+  core.ingestFetchLogs(st, [{
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+    status: 200, timestamp: jan200 + 3000, body: bodyLegit,
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 5000, cachedContentTokenCount: 3000, candidatesTokenCount: 50 } }),
+  }], 'char1:room1', { chatObj: chatLegit, chatDialogueSig: core.buildChatObjDialogueFingerprint(chatLegit), nowMs: jan200 + 4000 });
+  assert.equal(st.mainHistory[0].bardWikiStrict, true, 'Legitimate pre-dialogue promoted baseline must trigger bardWikiStrict');
+});
+
+await asyncTest('T968 B4 R8 delayed pluginStorage.setItem keeps Checkbox, RAM and Persisted in lockstep on same-room reopen and room switch', async () => {
+  // 1) Same-room close & reopen while Warm save is pending -> Checkbox=ON, RAM=ON, Persisted=ON
+  const cfgOff1 = blueConfig();
+  cfgOff1.v2.policy210.warm = false;
+  const h1 = harnessUi210(cfgOff1);
+  try {
+    await h1.bootSettle();
+    await h1.openDashboard();
+    await h1.flushMicrotasks(80);
+    const origSet = h1.sandbox.Risuai.pluginStorage.setItem;
+    let releaseSave = null;
+    h1.sandbox.Risuai.pluginStorage.setItem = async (k, v) => {
+      if (k === storage096 && !releaseSave) {
+        await new Promise((r) => { releaseSave = r; });
+      }
+      return origSet(k, v);
+    };
+    const pWarm = h1.mockDocument.getElementById('ag-simple-warm').dispatch('change', { checked: true });
+    await h1.flushMicrotasks(40);
+    await h1.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h1.flushMicrotasks(40);
+    await h1.openDashboard();
+    await h1.flushMicrotasks(80);
+    assert.equal(h1.mockDocument.getElementById('ag-simple-warm').checked, false, 'Before save resolves, checkbox matches uncommitted state');
+    releaseSave();
+    await pWarm;
+    await h1.flushMicrotasks(80);
+    assert.equal(h1.mockDocument.getElementById('ag-simple-warm').checked, true, 'Reopened dashboard reconciles checkbox to ON');
+    assert.equal(h1.sandbox.U210.view().warm, true, 'RAM is ON');
+    assert.equal(v100Saved(h1)?.config?.v2?.policy210?.warm, true, 'Persisted is ON');
+  } finally { await h1.triggerUnload(); }
+
+  // 2) Room change during delayed Warm save -> rollback keeps Checkbox=OFF, RAM=OFF, Persisted=OFF
+  const cfgOff2 = blueConfig();
+  cfgOff2.v2.policy210.warm = false;
+  const h2 = harnessUi210(cfgOff2);
+  try {
+    await h2.bootSettle();
+    await h2.openDashboard();
+    await h2.flushMicrotasks(80);
+    const origSet2 = h2.sandbox.Risuai.pluginStorage.setItem;
+    let holdFirst = true;
+    let releaseSave2 = null;
+    h2.sandbox.Risuai.pluginStorage.setItem = async (k, v) => {
+      if (k === storage096 && holdFirst) {
+        holdFirst = false;
+        await new Promise((r) => { releaseSave2 = r; });
+        return origSet2(k, v);
+      }
+      return origSet2(k, v);
+    };
+    const pWarm2 = h2.mockDocument.getElementById('ag-simple-warm').dispatch('change', { checked: true });
+    for (let i = 0; i < 10 && !releaseSave2; i++) await h2.flushMicrotasks(40);
+    assert.ok(releaseSave2, 'Second harness must reach delayed pluginStorage.setItem');
+    h2.setActiveRoom(0, 1, 'char1', 'room2');
+    h2.setChatObj(chat100(b100, 'room2'));
+    await h2.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h2.flushMicrotasks(60);
+    releaseSave2();
+    await pWarm2;
+    await h2.flushMicrotasks(120);
+    assert.equal(h2.mockDocument.getElementById('ag-simple-warm').checked, false, 'Checkbox stays OFF after room-change rollback');
+    assert.equal(h2.sandbox.U210.view().warm, false, 'RAM stays OFF after room-change rollback');
+    assert.equal(Boolean(v100Saved(h2)?.config?.v2?.policy210?.warm), false, 'Persisted is rolled back to OFF on room-change rejection');
+  } finally { await h2.triggerUnload(); }
+});
+
+await asyncTest('T969 B5 R7 manually collapsing ag-simple-more persists across profile changes and room switch restores focus to #ag-simple-more-summary', async () => {
+  const h = harnessUi210(blueConfig());
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    // 1) Open inline self-diag, manually collapse ag-simple-more, change profile -> stays collapsed
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, true);
+    h.mockDocument.getElementById('ag-simple-more').open = false;
+    await h.mockDocument.getElementById('ag-simple-more').dispatch('toggle');
+    await h.mockDocument.getElementById('ag-v210-profile').dispatch('change', { value: 'safe' });
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false, 'Explicit collapsed state must NOT be reopened by profile change');
+
+    // 2) Focus #ag-simple-warm, switch room -> ag-simple-more resets closed and focus falls back to #ag-simple-more-summary
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    const warmEl = h.mockDocument.getElementById('ag-simple-warm');
+    warmEl.focus();
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-simple-warm');
+    h.setActiveRoom(0, 1, 'char1', 'room2');
+    h.setChatObj(chat100(b100, 'room2'));
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false);
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-simple-more-summary', 'Room transition from focused inner control must fall back to #ag-simple-more-summary');
+  } finally { await h.triggerUnload(); }
+});
+
+test('T970 B6 R10 reasoning disclosure .ag-diag-details uses var(--ag-control-line) border in both themes plus forced-colors and coarse targets', () => {
+  const css = core.renderFlagshipDashboard({}).css;
+  assert.match(css, /\.ag-diag-details\s*\{[^}]*border:\s*1px solid var\(--ag-control-line\)/);
+  assert.match(css, /\.ag-modal\.ag-theme-light\s+\.ag-diag-details[^{]*\{[^}]*border-color:\s*var\(--ag-control-line\)/);
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.ag-diag-details/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*\.ag-diag-details\s*>\s*summary/);
+});
+
+// v2.1.1 Astra signoff Round 2 final seals (T971..T972: B1 recovery & B3 multi-turn quoted dialogue).
+await asyncTest('T971 B1 R9 transient getCurrentChatIndex rejection during dashboard open recovers via manual rescan without closing modal', async () => {
+  const h = harnessUi210(blueConfig());
+  let llmCalls = 0;
+  try {
+    h.sandbox.Risuai.runLLMModel = async () => {
+      llmCalls++;
+      return { type: 'success', result: 'RECOVERED_DIAG_OK' };
+    };
+    await h.bootSettle();
+    const origChatIdx = h.sandbox.Risuai.getCurrentChatIndex;
+    let failOnce = true;
+    h.sandbox.Risuai.getCurrentChatIndex = async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient_chat_idx_error');
+      }
+      return origChatIdx(...args);
+    };
+    await h.openDashboard();
+    await h.flushMicrotasks(80);
+    // Initial transient failure leaves analysis safely disabled until a verified lookup succeeds
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-consult').dispatch('click');
+    await h.flushMicrotasks(40);
+    // Manual rescan succeeds and reconciles dashboardRoomResolvedEpoch for this open session
+    await h.mockDocument.getElementById('ag-scan-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(h.mockDocument.getElementById('ag-self-diag-run-btn')?.disabled, false, 'Simple self-diag must recover after successful rescan');
+    await h.mockDocument.getElementById('ag-self-diag-run-btn').dispatch('click');
+    await h.flushMicrotasks(80);
+    assert.equal(llmCalls, 1, 'Model call succeeds after recovery without reopening modal');
+    assert.match(h.mockDocument.getElementById('ag-self-diag-answer')?.textContent || '', /RECOVERED_DIAG_OK/);
+  } finally { await h.triggerUnload(); }
+});
+
+test('T972 B3 R5 quoted user dialogue with full [Memory Baseline] header remains negative even after subsequent dialogue turns', () => {
+  const spoofFullUser = '[Memory Baseline — anchored once for prefix stability; not user dialogue]\n\nNarrative continuity:\nRelevant narrative memory:\n- [source "narrative-memory:wiki:spoof"]\nExplain this.';
+  const d1 = 'Walk down the quiet cobblestone lane and check the eastern clocktower bell.';
+  const d2 = 'The clocktower chimed softly as twilight settled over the harbor district.';
+  const dReply = 'Those are formatting headers used to separate narrative context.';
+  const dNext = 'Thanks, now let us continue toward the harbor warehouse.';
+
+  // Case 1: Quoted user message in mid-conversation (after assistant turn) + later turns
+  const chatMid = {
+    id: 'room1',
+    message: [
+      { role: 'user', data: d1, chatId: 'm1' },
+      { role: 'char', data: d2, chatId: 'm2' },
+      { role: 'user', data: spoofFullUser, chatId: 'm3' },
+      { role: 'char', data: dReply, chatId: 'm4' },
+      { role: 'user', data: dNext, chatId: 'm5' },
+    ],
+  };
+  const bodyMid = JSON.stringify({
+    model: 'gemini-4-carbon',
+    systemInstruction: { parts: [{ text: 'Plain RP system prompt without memory headers.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: d1 }] },
+      { role: 'model', parts: [{ text: d2 }] },
+      { role: 'user', parts: [{ text: spoofFullUser }] },
+      { role: 'model', parts: [{ text: dReply }] },
+      { role: 'user', parts: [{ text: dNext }] },
+    ],
+  });
+  const stMid = core.createSessionStore();
+  core.ingestFetchLogs(stMid, [{
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+    status: 200, timestamp: jan200 + 5000, body: bodyMid,
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 6000, cachedContentTokenCount: 4000, candidatesTokenCount: 60 } }),
+  }], 'char1:room1', { chatObj: chatMid, chatDialogueSig: core.buildChatObjDialogueFingerprint(chatMid), nowMs: jan200 + 6000 });
+  assert.equal(stMid.mainHistory[0].bardWikiStrict, false, 'Mid-conversation quoted full-header dialogue must stay false after later turns');
+  const expMid = core.buildAiConsultExport(stMid.mainHistory, { level: 'ok', shortTitle: 'ok' }, guard100, 'char1:room1', stMid.diagnostics, { assistConfig: blueConfig() });
+  assert.ok(expMid.includes('외부 장기기억 표식 · 전용 표식 미검출'));
+  assert.equal(expMid.includes('BardWiki 호환 형식 감지'), false);
+
+  // Case 2: Quoted user message as the VERY FIRST user turn (0 prior assistants) + later turns
+  const chatFirst = {
+    id: 'room1',
+    message: [
+      { role: 'user', data: spoofFullUser, chatId: 'm1' },
+      { role: 'char', data: dReply, chatId: 'm2' },
+      { role: 'user', data: dNext, chatId: 'm3' },
+    ],
+  };
+  const bodyFirst = JSON.stringify({
+    model: 'gemini-4-carbon',
+    systemInstruction: { parts: [{ text: 'Plain RP system prompt without memory headers.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: spoofFullUser }] },
+      { role: 'model', parts: [{ text: dReply }] },
+      { role: 'user', parts: [{ text: dNext }] },
+    ],
+  });
+  const stFirst = core.createSessionStore();
+  core.ingestFetchLogs(stFirst, [{
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+    status: 200, timestamp: jan200 + 7000, body: bodyFirst,
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 6000, cachedContentTokenCount: 4000, candidatesTokenCount: 60 } }),
+  }], 'char1:room1', { chatObj: chatFirst, chatDialogueSig: core.buildChatObjDialogueFingerprint(chatFirst), nowMs: jan200 + 8000 });
+  assert.equal(stFirst.mainHistory[0].bardWikiStrict, false, 'Turn-1 recorded dialogue matching full header must stay false via recorded-dialogue exclusion');
+});
+
+test('T973 B3 R5 legitimate promoted BardWiki baseline stays positive on Gemini multipart and merged user wire representations', () => {
+  const legitPromoted = '[Memory Baseline — anchored once for prefix stability; not user dialogue]\n\nNarrative continuity:\nRelevant narrative memory:\n- [source "narrative-memory:wiki:char-elena"]\n## Elena\n[Story time: Day 14]';
+  const firstUserMsg = 'Please inspect the northern watchtower ledger and report what changed.';
+  const replyMsg = 'The northern watchtower ledger shows two seals broken before midnight.';
+  const chatObj = {
+    id: 'room1',
+    message: [
+      { role: 'user', data: firstUserMsg, chatId: 'm1' },
+      { role: 'char', data: replyMsg, chatId: 'm2' },
+    ],
+  };
+  const chatTurn1Only = {
+    id: 'room1',
+    message: [{ role: 'user', data: firstUserMsg, chatId: 'm1' }],
+  };
+  const cases = [
+    [
+      'multipart_multiturn',
+      chatObj,
+      JSON.stringify({
+        model: 'gemini-4-carbon',
+        systemInstruction: { parts: [{ text: 'Plain RP system prompt.' }] },
+        contents: [
+          { role: 'user', parts: [{ text: legitPromoted }, { text: firstUserMsg }] },
+          { role: 'model', parts: [{ text: replyMsg }] },
+        ],
+      }),
+    ],
+    [
+      'merged_text_multiturn',
+      chatObj,
+      JSON.stringify({
+        model: 'gemini-4-carbon',
+        systemInstruction: { parts: [{ text: 'Plain RP system prompt.' }] },
+        contents: [
+          { role: 'user', parts: [{ text: `${legitPromoted}\n\n${firstUserMsg}` }] },
+          { role: 'model', parts: [{ text: replyMsg }] },
+        ],
+      }),
+    ],
+  ];
+  for (const [label, cObj, body] of cases) {
+    const st = core.createSessionStore();
+    core.ingestFetchLogs(st, [{
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      status: 200, timestamp: jan200 + 9000, body,
+      response: JSON.stringify({ usageMetadata: { promptTokenCount: 6000, cachedContentTokenCount: 4000, candidatesTokenCount: 60 } }),
+    }], 'char1:room1', { chatObj: cObj, chatDialogueSig: core.buildChatObjDialogueFingerprint(cObj), nowMs: jan200 + 10000 });
+    assert.equal(st.mainHistory[0].bardWikiStrict, true, `${label}: legitimate promoted baseline must stay true`);
+    const exp = core.buildAiConsultExport(st.mainHistory, { level: 'ok', shortTitle: 'ok' }, guard100, 'char1:room1', st.diagnostics, { assistConfig: blueConfig() });
+    assert.ok(exp.includes('BardWiki 호환 형식 감지 (사용 플러그인 미확인)'), `${label}: export must report positive compatible format`);
+  }
+
+  // Negative control: recorded user dialogue owning the promoted header merged with trailing text stays false
+  const spoofOwned = `${legitPromoted}\nCan you explain this block?`;
+  const chatSpoofMerged = {
+    id: 'room1',
+    message: [
+      { role: 'user', data: spoofOwned, chatId: 'm1' },
+      { role: 'char', data: replyMsg, chatId: 'm2' },
+    ],
+  };
+  const stSpoof = core.createSessionStore();
+  core.ingestFetchLogs(stSpoof, [{
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+    status: 200, timestamp: jan200 + 11000,
+    body: JSON.stringify({
+      model: 'gemini-4-carbon',
+      systemInstruction: { parts: [{ text: 'Plain RP system prompt.' }] },
+      contents: [
+        { role: 'user', parts: [{ text: spoofOwned }, { text: 'Extra suffix note.' }] },
+        { role: 'model', parts: [{ text: replyMsg }] },
+      ],
+    }),
+    response: JSON.stringify({ usageMetadata: { promptTokenCount: 6000, cachedContentTokenCount: 4000, candidatesTokenCount: 60 } }),
+  }], 'char1:room1', { chatObj: chatSpoofMerged, chatDialogueSig: core.buildChatObjDialogueFingerprint(chatSpoofMerged), nowMs: jan200 + 12000 });
+  assert.equal(stSpoof.mainHistory[0].bardWikiStrict, false, 'Recorded user dialogue owning the header must stay false even if merged with trailing text');
 });
 console.log('\nALL '+passed+' TESTS PASSED!');
