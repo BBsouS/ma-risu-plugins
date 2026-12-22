@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.1.2');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.2');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.2/);
+  assert.equal(core.PLUGIN_VERSION,'2.1.3');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.3');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.3/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.1.2');
+  assert.equal(lines[3], '//@version 2.1.3');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.1\.2/);
+  assert.match(lines[17], /v2\.1\.3/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.1\.2|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.2'));
+    assert.doesNotMatch(h1.textContent, /v2\.1\.3|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.3'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -35495,7 +35495,7 @@ const effective210 = (cfg=cfg210(),state=state210(),patch={}) =>
 
 test('T729 R1 raw and LF release identity and header byte integrity',()=>{
   for(const src of [rawSource,rawSource.replaceAll('\r\n','\n')]) {
-    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.2');
+    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.3');
     for(const m of ['version','update-url']) {
       const line=src.match(new RegExp('^//@'+m+' .+$','m'));
       assert.ok(line && Buffer.byteLength(src.slice(0,line.index+line[0].length))<=500);
@@ -38090,7 +38090,7 @@ test('T930 R1 R2 final post-E2E seal preserves frozen invariants, 220 CoreAPI sh
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
@@ -38430,7 +38430,7 @@ test('T939 R1 R2 R3 upgraded post-forensics build preserves frozen prefixes, 220
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39212,7 +39212,7 @@ test('T955 R1 R2 R3 hard-cap release build preserves 220 CoreAPI shape, frozen p
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39294,11 +39294,11 @@ await asyncTest('T956 R12 generic runLLMModel failure inspects nonce-matched fet
 // =========================================================================
 
 test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substitution reverse proof to a8c39045, and 220/29/11 schema contracts', () => {
-  assert.equal(core.PLUGIN_VERSION, '2.1.2');
+  assert.equal(core.PLUGIN_VERSION, '2.1.3');
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     const lines = src.split(/\r?\n/);
-    assert.equal(lines[3], '//@version 2.1.2');
-    assert.match(lines[17], /v2\.1\.2/);
+    assert.equal(lines[3], '//@version 2.1.3');
+    assert.match(lines[17], /v2\.1\.3/);
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
       assert.ok(m && Buffer.byteLength(src.slice(0, m.index + m[0].length), 'utf8') <= 500, field + ' <= 500B');
@@ -39325,19 +39325,19 @@ test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substit
   const p1 = tBuf.subarray(0, 1671857);
   const p2 = tBuf.subarray(0, 2075588);
   assert.equal(hash210(p1), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(p2), '473803e3216c8e033ced8166f3db7bece3baf4ea2d26894b4c1076e16bbe7eaf');
+  assert.equal(hash210(p2), 'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
 
   // Reverse the exact 8 migrated version literals in [1671857, 2075588) to reconstruct a8c39045
   let mid = tBuf.subarray(1671857, 2075588).toString('utf8');
   const reversePairs = [
-    ["assert.equal(core.PLUGIN_VERSION,'2.1.2');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
-    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.2');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
-    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.2/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
-    ["assert.equal(lines[3], '//@version 2.1.2');", "assert.equal(lines[3], '//@version 2.1.0');"],
-    ["assert.match(lines[17], /v2\\.1\\.2/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
-    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.2|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
-    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.2'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
-    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.2');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.equal(core.PLUGIN_VERSION,'2.1.3');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
+    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.3');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.3/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
+    ["assert.equal(lines[3], '//@version 2.1.3');", "assert.equal(lines[3], '//@version 2.1.0');"],
+    ["assert.match(lines[17], /v2\\.1\\.3/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
+    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.3|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
+    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.3'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
+    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.3');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
   ];
   for (const [cur, orig] of reversePairs) {
     const idx = mid.indexOf(cur);
@@ -40665,6 +40665,280 @@ await asyncTest('T975: v2.1.2 blocks document-wide SafeElement listener misfires
     assert.equal(showCount(), 4, 'Click inside visible bubble body must open dashboard once');
   } finally {
     await h.triggerUnload();
+  }
+});
+
+// T976. [v2.1.3] 닫기 버튼 우측 상단 모서리 방출 CSS 고정(B1·DOM 순서·T684 포커스·모바일 패딩 유지) + 마스터 보정 OFF 잔류 훅 토스트/배너 정합성(B2·B3·실 beforeRequest 무변조 통과) + 병용 중립 안내 검증
+await asyncTest('T976: v2.1.3 emits overriding top-right #ag-close-btn CSS, reconciles manual idle replacer cleanup, and accurately discloses registered hooks with verified passthrough', async () => {
+  const switchToExpert = async (h) => {
+    if (h.mockDocument.body.innerHTML.includes('data-view="simple"')) {
+      const viewBtn = h.mockDocument.getElementById('ag-v2-view');
+      assert.ok(viewBtn, '#ag-v2-view must exist');
+      await viewBtn.dispatch('click');
+      await h.flushMicrotasks(60);
+    }
+    assert.ok(h.mockDocument.body.innerHTML.includes('data-view="expert"'), 'Dashboard must actually be in expert view');
+  };
+  const openExpertAssist = async (h) => {
+    await h.bootSettle();
+    await h.openDashboard();
+    await switchToExpert(h);
+    const assistTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+    assert.ok(assistTab, 'assist tab must exist');
+    await assistTab.dispatch('click');
+    await h.flushMicrotasks(40);
+  };
+  const sampleMsgs = [
+    { role: 'system', content: sys100 },
+    { role: 'user', memo: 'm0', removable: true, content: 'hello world from room' },
+  ];
+
+  // 1) B1: Inspect ACTUAL emitted runtime CSS by executing getDashboardStyles() (after + FLAGSHIP_STYLES concatenation) + Case A (no aux hooks)
+  {
+    const cssProbeSrc = rawSource.replace(
+      'module.exports = CoreAPI;',
+      'module.exports = CoreAPI; globalThis.__emittedCss976 = getDashboardStyles();'
+    );
+    const cssSb = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+    cssSb.globalThis = cssSb;
+    vm.runInNewContext(cssProbeSrc, cssSb);
+    const emittedCss = cssSb.__emittedCss976 || '';
+    assert.ok(emittedCss.length > 50000, 'Emitted runtime CSS must include base styles and FLAGSHIP_STYLES');
+    const legacyMobileIdx = emittedCss.lastIndexOf('.ag-modal .ag-header { padding: 10px 12px; gap: 9px; }');
+    const cornerDesktopIdx = emittedCss.indexOf('.ag-modal[role="dialog"] .ag-header { position: relative; padding-right: 82px; }');
+    const cornerBtnIdx = emittedCss.indexOf('.ag-modal[role="dialog"] .ag-header #ag-close-btn {');
+    const cornerMobileIdx = emittedCss.indexOf('.ag-modal[role="dialog"] .ag-header { padding: 10px 74px 10px 12px; }');
+    assert.ok(legacyMobileIdx > 0 && cornerDesktopIdx > legacyMobileIdx, `Desktop corner rule (${cornerDesktopIdx}) must come AFTER FLAGSHIP_STYLES legacy header rule (${legacyMobileIdx})`);
+    assert.ok(cornerBtnIdx > cornerDesktopIdx && cornerMobileIdx > cornerBtnIdx, 'Mobile corner rule must follow desktop rule after FLAGSHIP_STYLES');
+    assert.ok(emittedCss.includes('position: absolute; top: 14px; right: 16px; z-index: 2;'), 'Close button must be pinned to top-right corner in emitted CSS');
+    assert.ok(emittedCss.includes('.ag-modal[role="dialog"] .ag-header #ag-close-btn { top: 10px; right: 10px; }'), 'Mobile close button top-right offset must be present in emitted CSS');
+
+    const h = createMockRuntimeHarness({ initialArgs: { show_floating: 'off' } });
+    try {
+      await openExpertAssist(h);
+
+      const closeBtn = h.mockDocument.getElementById('ag-close-btn');
+      const bodyHtml = h.mockDocument.body.innerHTML;
+      assert.ok(closeBtn, '#ag-close-btn must exist');
+      assert.match(bodyHtml, /<div class="ag-actions">[\s\S]*?<button[^>]+id="ag-close-btn"[^>]*>닫기<\/button>\s*<\/div>/, '#ag-close-btn must remain at the end of .ag-actions to preserve T684 focus order');
+      assert.ok(bodyHtml.includes('다른 캐싱 보정 플러그인과 함께 쓰실 때는 안쨩 캐시 보정을 <b>OFF</b>로 두고 감시 전용으로만 사용해 주세요.'), 'Neutral coexistence guidance must render');
+      assert.doesNotMatch(bodyHtml, /더스크|dusk|jevcache/i, 'Coexistence guidance must remain vendor-neutral');
+
+      await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: true });
+      await h.flushMicrotasks(60);
+      assert.equal(h.getActiveReplacerCount(), 1, 'Master ON must register beforeRequest replacer');
+
+      await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: false });
+      await h.flushMicrotasks(60);
+      assert.equal(h.getActiveReplacerCount(), 0, 'Master OFF with no aux hooks must unregister replacer');
+      const toastHtml = h.mockDocument.getElementById('ag-toast-slot')?.innerHTML || '';
+      assert.ok(toastHtml.includes('beforeRequest 훅을 해제해 요청을 100% 무변조 통과시킵니다.'), `Unexpected Case A toast: ${toastHtml}`);
+      assert.equal(h.mockDocument.body.innerHTML.includes('현재 별도 켠 기능('), false, 'No kept-hook warning when all aux hooks are OFF');
+    } finally {
+      await h.triggerUnload();
+    }
+  }
+
+  // 2) Case B (writeShield ON) & Case C (streamUsage ON): master OFF keeps independent hook, verifies actual beforeRequest passthrough, and renders accurate toast + banner
+  for (const scenario of [
+    { name: 'writeShield', patch: { writeShield: true, policy210: { v: 1, room: '', profile: 'balanced', warm: false, streamUsage: false, smartYield: false } }, expectLabel: '쓰기 비용 보호' },
+    { name: 'streamUsage', patch: { writeShield: false, policy210: { v: 1, room: '', profile: 'balanced', warm: false, streamUsage: true, smartYield: false } }, expectLabel: '스트리밍 카운터 보강' },
+  ]) {
+    const initialAssist = {
+      schemaVersion: 2,
+      config: {
+        ...core.createDefaultAssistConfig(),
+        enabled: true,
+        v2: { ...core.createDefaultAssistConfig().v2, view: 'expert', ...scenario.patch },
+      },
+      chats: {},
+    };
+    const h = createMockRuntimeHarness({
+      initialArgs: { show_floating: 'off' },
+      initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify(initialAssist) },
+    });
+    try {
+      await openExpertAssist(h);
+      assert.equal(h.getActiveReplacerCount(), 1, `${scenario.name}: boot must keep replacer active`);
+      await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: false });
+      await h.flushMicrotasks(60);
+      assert.equal(h.getActiveReplacerCount(), 1, `${scenario.name}: master OFF must preserve independent aux hook contract`);
+      const passedOut = await h.runBeforeRequest(sampleMsgs);
+      assert.deepEqual(passedOut, sampleMsgs, `${scenario.name}: messages MUST pass through beforeRequest unmodified`);
+      const toastHtml = h.mockDocument.getElementById('ag-toast-slot')?.innerHTML || '';
+      assert.ok(toastHtml.includes(scenario.expectLabel), `${scenario.name}: toast must name kept hook (${toastHtml})`);
+      assert.ok(toastHtml.includes('이 방의 요청 메시지는 무변조 통과하되 관련 훅은 유지됩니다.'), `${scenario.name}: toast must explain passthrough + kept hook (${toastHtml})`);
+      assert.equal(toastHtml.includes('beforeRequest 훅을 해제'), false, `${scenario.name}: toast must never falsely claim beforeRequest was unregistered`);
+      const htmlAfter = h.mockDocument.body.innerHTML;
+      assert.ok(htmlAfter.includes(`현재 별도 켠 기능(${scenario.expectLabel})`), `${scenario.name}: master card must display kept aux hook banner`);
+    } finally {
+      await h.triggerUnload();
+    }
+  }
+
+  // 3) Case D (idleKeepAlive armed): arming idle protection on logs tab then toggling master OFF keeps replacer, passes messages unmodified, and reports 유휴 캐시 보호
+  {
+    const cfg = core.createDefaultAssistConfig();
+    cfg.enabled = true;
+    cfg.v2.autopilot = false;
+    const h = rcHarness(cfg);
+    try {
+      const origParse = h.sandbox.Risuai.parseRisuChat;
+      h.sandbox.Risuai.parseRisuChat = async (t, o) =>
+        String(t || '').includes('\x1e')
+          ? 'Master\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1epluginmodel:::[PM] gemini-4-carbon (Vertex AI)\x1e\x1e128000'
+          : origParse
+            ? origParse(t, o)
+            : t;
+      h.sandbox.Risuai.runLLMModel = async () => ({ type: 'success', result: 'ACK.' });
+      await v100Open(h, 'logs');
+      await switchToExpert(h);
+      const baseLog = gemLog100(['hello world from room'], h.sandbox.Date.now(), sys100);
+      baseLog.response = JSON.stringify({
+        usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: 21600, candidatesTokenCount: 40, thoughtsTokenCount: 20 },
+      });
+      await logs210(h, [baseLog]);
+      const idleBtn = h.mockDocument.getElementById('ag-idle-protect-toggle');
+      assert.ok(idleBtn, '#ag-idle-protect-toggle must exist on expert logs tab');
+      await idleBtn.dispatch('click');
+      await h.flushMicrotasks(80);
+      assert.ok(h.mockDocument.body.innerHTML.includes('보호 중지'), 'Idle protection must arm cleanly before master OFF');
+
+      const assistTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+      assert.ok(assistTab, 'assist tab must exist');
+      await assistTab.dispatch('click');
+      await h.flushMicrotasks(40);
+      await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: false });
+      await h.flushMicrotasks(60);
+      assert.equal(h.getActiveReplacerCount(), 1, 'idleKeepAlive: master OFF must keep replacer while idle protection is armed');
+      const passedOut = await h.runBeforeRequest(sampleMsgs);
+      assert.deepEqual(passedOut, sampleMsgs, 'idleKeepAlive: main messages MUST pass through beforeRequest unmodified');
+      const toastHtml = h.mockDocument.getElementById('ag-toast-slot')?.innerHTML || '';
+      assert.ok(toastHtml.includes('유휴 캐시 보호'), `idleKeepAlive: toast must mention 유휴 캐시 보호 (${toastHtml})`);
+      assert.equal(toastHtml.includes('beforeRequest 훅을 해제'), false, 'idleKeepAlive: toast must not falsely claim hook removal');
+      assert.ok(h.mockDocument.body.innerHTML.includes('현재 별도 켠 기능(유휴 캐시 보호)'), 'idleKeepAlive: master card must show kept hook banner');
+    } finally {
+      await h.triggerUnload();
+    }
+  }
+
+  // 4) Case E (B2): Manual 1-shot idle refresh in-flight during master OFF discloses temporary retention and reconciles replacer & body intercepter to 0 upon completion
+  {
+    const h = rcHarness();
+    let resolvePing = null;
+    let bodyAdded = 0;
+    let bodyRemoved = 0;
+    try {
+      h.sandbox.Risuai.registerBodyIntercepter = async () => { bodyAdded++; return { id: 'idle_b2' }; };
+      h.sandbox.Risuai.unregisterBodyIntercepter = async (id) => { assert.equal(id, 'idle_b2'); bodyRemoved++; };
+      h.sandbox.Risuai.runLLMModel = () => new Promise((res) => { resolvePing = res; });
+      await v100Open(h, 'logs');
+      await switchToExpert(h);
+      const log1 = await emit210(h, 1);
+      const bigLog = { ...log1, response: JSON.stringify({ usageMetadata: { promptTokenCount: 24000, cachedContentTokenCount: 21600, candidatesTokenCount: 40, thoughtsTokenCount: 20 } }) };
+      await logs210(h, [bigLog]);
+
+      const onceBtn = h.mockDocument.getElementById('ag-idle-protect-once');
+      assert.ok(onceBtn, '#ag-idle-protect-once must exist');
+      const oncePromise = onceBtn.dispatch('click');
+      for (let k = 0; k < 30 && typeof resolvePing !== 'function'; k++) {
+        await h.flushMicrotasks(40);
+        if (typeof resolvePing !== 'function') await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(typeof resolvePing, 'function', 'Manual idle refresh must be in-flight');
+      assert.equal(bodyAdded, 1, 'B2: temporary hard-cap body intercepter must be registered while in-flight');
+
+      const assistTab = h.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+      await assistTab.dispatch('click');
+      await h.flushMicrotasks(40);
+      await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: true });
+      await h.flushMicrotasks(40);
+      await h.mockDocument.getElementById('ag-assist-enabled').dispatch('change', { checked: false });
+      await h.flushMicrotasks(60);
+      assert.equal(h.getActiveReplacerCount(), 1, 'B2: replacer stays active while manual idle nonce is in-flight');
+      const toastHtml = h.mockDocument.getElementById('ag-toast-slot')?.innerHTML || '';
+      assert.ok(toastHtml.includes('유휴 유지 1회 확인 진행 중'), `B2: toast must disclose in-flight manual refresh (${toastHtml})`);
+      assert.equal(toastHtml.includes('beforeRequest 훅을 해제'), false, 'B2: toast must not falsely claim hook removal while refresh is in-flight');
+      assert.ok(h.mockDocument.body.innerHTML.includes('현재 별도 켠 기능(유휴 유지 1회 확인 진행 중)'), 'B2: banner must disclose temporary in-flight retention');
+
+      resolvePing({ type: 'success', result: 'ACK.' });
+      await h.flushMicrotasks(80);
+      await h.advanceTime(4000);
+      await h.flushMicrotasks(120);
+      await oncePromise;
+      await h.flushMicrotasks(120);
+      assert.equal(h.getActiveReplacerCount(), 0, 'B2: replacer MUST be automatically unregistered once manual idle refresh settles with !needsReplacer()');
+      assert.equal(bodyRemoved, 1, 'B2: temporary body intercepter MUST also be unregistered upon settle');
+      assert.equal(h.mockDocument.body.innerHTML.includes('현재 별도 켠 기능('), false, 'B2: kept-hook banner must clear after replacer settles');
+    } finally {
+      if (resolvePing) resolvePing({ type: 'success', result: 'ACK.' });
+      await h.triggerUnload();
+    }
+  }
+
+  // 5) Case F & G (B3): Denied replacer permission never shows false active-hook banner; foreign-room autopilot + streamUsage accurately discloses both on inactive room
+  {
+    const deniedAssist = {
+      schemaVersion: 2,
+      config: {
+        ...core.createDefaultAssistConfig(),
+        enabled: false,
+        v2: {
+          ...core.createDefaultAssistConfig().v2,
+          view: 'expert',
+          writeShield: true,
+          policy210: { v: 1, room: '', profile: 'balanced', warm: false, streamUsage: true, smartYield: false },
+        },
+      },
+      chats: {},
+    };
+    const hDenied = createMockRuntimeHarness({
+      initialArgs: { show_floating: 'off' },
+      denyReplacerPermission: true,
+      initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify(deniedAssist) },
+    });
+    try {
+      await openExpertAssist(hDenied);
+      assert.equal(hDenied.getActiveReplacerCount(), 0, 'B3-denied: 0 active replacers when replacer permission is denied');
+      assert.equal(hDenied.mockDocument.body.innerHTML.includes('현재 별도 켠 기능('), false, 'B3-denied: must NEVER display active-hook banner when no hook is registered');
+    } finally {
+      await hDenied.triggerUnload();
+    }
+  }
+  {
+    const foreignAssist = {
+      schemaVersion: 2,
+      config: {
+        ...core.createDefaultAssistConfig(),
+        enabled: false,
+        v2: {
+          ...core.createDefaultAssistConfig().v2,
+          view: 'expert',
+          autopilot: true,
+          autopilotScope: 'room',
+          policy210: { v: 1, room: hash210('anchan:210:room\0char1:room1'), profile: 'balanced', warm: false, streamUsage: true, smartYield: false },
+        },
+      },
+      chats: {},
+    };
+    const hForeign = rcHarness(foreignAssist.config);
+    try {
+      await v100Open(hForeign, 'logs');
+      hForeign.setActiveRoom(0, 1, 'char1', 'room2');
+      hForeign.setChatObj(chat100(['other room'], 'room2'));
+      await hForeign.mockDocument.getElementById('ag-close-btn').dispatch('click');
+      await hForeign.flushMicrotasks(40);
+      await hForeign.openDashboard();
+      await switchToExpert(hForeign);
+      const assistTab = hForeign.mockDocument.querySelectorAll('.ag-tab').find((b) => b.getAttribute('data-tab') === 'assist');
+      await assistTab.dispatch('click');
+      await hForeign.flushMicrotasks(60);
+      assert.equal(hForeign.getActiveReplacerCount(), 1, 'B3-foreign: replacer remains active for foreign room consent + streamUsage');
+      const htmlForeign = hForeign.mockDocument.body.innerHTML;
+      assert.ok(htmlForeign.includes('다른 방 자동 보정') && htmlForeign.includes('스트리밍 카운터 보강'), 'B3-foreign: inactive room must disclose both foreign autopilot and streamUsage');
+    } finally {
+      await hForeign.triggerUnload();
+    }
   }
 });
 console.log('\nALL '+passed+' TESTS PASSED!');

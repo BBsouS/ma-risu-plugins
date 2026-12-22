@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 2.1.2
+//@version 2.1.3
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.2
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.3
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '2.1.2';
+  const PLUGIN_VERSION = '2.1.3';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -22776,7 +22776,16 @@
           }
           .ag-modal .ag-item-head { min-height: 40px; }
         }
-      ` + FLAGSHIP_STYLES;
+      ` + FLAGSHIP_STYLES + `
+        .ag-modal[role="dialog"] .ag-header { position: relative; padding-right: 82px; }
+        .ag-modal[role="dialog"] .ag-header #ag-close-btn {
+          position: absolute; top: 14px; right: 16px; z-index: 2;
+        }
+        @media (max-width: 680px) {
+          .ag-modal[role="dialog"] .ag-header { padding: 10px 74px 10px 12px; }
+          .ag-modal[role="dialog"] .ag-header #ag-close-btn { top: 10px; right: 10px; }
+        }
+      `;
   }
 
 
@@ -25152,6 +25161,29 @@
     let idleArmBusy = false;
     const needsReplacer = () => assistConfig.enabled || v2Registering || wantsBody210() || idleKeepAlive.armed ||
       assistConfig.v2.autopilot && (!!pilotRoom || assistConfig.v2.autopilotScope === 'all');
+    function getActiveHookRetentionInfo(chatKey = lastKnownChatKey) {
+      const hookRegistered = Boolean(assistReplacerFn || shieldId);
+      const roomPilotActive = Boolean(chatKey && pilotEnabled(chatKey));
+      const reasons = [];
+      if (assistConfig.v2.autopilot && (Boolean(pilotRoom) || assistConfig.v2.autopilotScope === 'all') && !roomPilotActive) {
+        reasons.push('다른 방 자동 보정');
+      }
+      if (assistConfig.v2.writeShield) reasons.push('쓰기 비용 보호');
+      if (assistConfig.v2.policy210?.streamUsage) reasons.push('스트리밍 카운터 보강');
+      if (idleKeepAlive.armed) {
+        reasons.push('유휴 캐시 보호');
+      } else if (idleKeepAlive.inFlightEpoch > 0 && Boolean(idleKeepAlive.activeNonce) && !idleKeepAlive.hardCapDisabled) {
+        reasons.push('유휴 유지 1회 확인 진행 중');
+      }
+      if (hookRegistered && reasons.length === 0 && !assistConfig.enabled && !roomPilotActive) {
+        reasons.push('일시적 훅 유지');
+      }
+      return {
+        hookRegistered,
+        reasons,
+        shouldDiscloseOnInactiveRoom: hookRegistered && !assistConfig.enabled && !roomPilotActive && reasons.length > 0,
+      };
+    }
     const activeAssist210 = key => assistConfig.roomOverrides[key]?.mode !== 'force_off' &&
       (assistConfig.enabled || pilotEnabled(key));
     function roomPilot(key) {
@@ -25729,8 +25761,18 @@
         if (releasedMutex && !isUnloaded && isDashboardOpen) {
           renderDashboard();
         }
-        if (!isUnloaded && !wantsBody210() && shieldId) {
-          unregisterShield().catch(() => {});
+        if (!isUnloaded && !needsReplacer() && assistReplacerFn) {
+          unregisterAssistReplacer()
+            .then(() => {
+              if (!isUnloaded && isDashboardOpen) renderDashboard();
+            })
+            .catch(() => {});
+        } else if (!isUnloaded && !wantsBody210() && shieldId) {
+          unregisterShield()
+            .then(() => {
+              if (!isUnloaded && isDashboardOpen) renderDashboard();
+            })
+            .catch(() => {});
         }
       }
     }
@@ -31085,6 +31127,12 @@
 
         const disabledAttr = !assistConfig.enabled || assistStorageLoadFailed ? 'disabled' : '';
         const focusCls = (key) => (assistFocusModule === key ? ' focused' : '');
+        const hookRetention = getActiveHookRetentionInfo(lastKnownChatKey);
+        const keptAuxHookBannerHtml = hookRetention.shouldDiscloseOnInactiveRoom
+          ? `<div class="ag-setting-desc" style="margin-top:6px;line-height:1.45;color:var(--ag-text-warn);">
+               현재 별도 켠 기능(${escapeHtml(hookRetention.reasons.join(' · '))}) 때문에 관련 훅이 유지 중입니다. 이 방의 요청 메시지 배열은 무변조 통과하며, 완전 해제가 필요하면 해당 기능도 함께 꺼 주세요.
+             </div>`
+          : '';
 
         return `
           ${
@@ -31113,7 +31161,9 @@
                 <div class="ag-setting-desc" style="margin-top:4px;line-height:1.5;">
                   기본값은 <b>OFF</b>입니다. 켤 때만 <code>beforeRequest</code>(<code>replacer</code> 권한)를 동적으로 등록해 Token 0부터 <b>Strict Append-Only</b> 구조를 유지합니다.
                   재배치·주입되는 모든 동적 블록은 Gemini가 <code>systemInstruction</code>으로 끌어올리지 못하도록 항상 <code>role: 'user'</code>로 직렬화됩니다.
+                  다른 캐싱 보정 플러그인과 함께 쓰실 때는 안쨩 캐시 보정을 <b>OFF</b>로 두고 감시 전용으로만 사용해 주세요.
                 </div>
+                ${keptAuxHookBannerHtml}
               </div>
               <label class="ag-check-wrap" style="font-weight:700;white-space:nowrap;">
                 <input type="checkbox" id="ag-assist-enabled" ${assistConfig.enabled ? 'checked' : ''} />
@@ -32581,13 +32631,16 @@
         const nextOn = Boolean(e.target.checked);
         const ok = await setAssistMasterEnabled(nextOn, { interactive: true });
         if (ok) {
-          showTempToast(
-            nextOn
-              ? 'Gemini 암시적 캐싱 보정을 켰습니다. 다음 메인 요청부터 적용됩니다.'
-              : assistConfig.v2.writeShield
-                ? '캐시 보정과 자동 보정을 껐습니다. 별도 허용된 쓰기 보호만 유지됩니다.'
+          if (nextOn) {
+            showTempToast('Gemini 암시적 캐싱 보정을 켰습니다. 다음 메인 요청부터 적용됩니다.');
+          } else {
+            const retention = getActiveHookRetentionInfo(lastKnownChatKey);
+            showTempToast(
+              retention.hookRegistered
+                ? `캐시 보정과 자동 보정을 껐습니다. 별도 활성 기능(${retention.reasons.join(' · ')}) 때문에 이 방의 요청 메시지는 무변조 통과하되 관련 훅은 유지됩니다.`
                 : '캐시 보정과 자동 보정을 껐습니다. beforeRequest 훅을 해제해 요청을 100% 무변조 통과시킵니다.'
-          );
+            );
+          }
         }
       });
 
