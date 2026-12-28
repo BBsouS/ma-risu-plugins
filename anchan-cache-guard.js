@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 2.1.3
+//@version 2.1.4
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.3
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.4
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '2.1.3';
+  const PLUGIN_VERSION = '2.1.4';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -3955,11 +3955,13 @@
     if (diffSegIdx === -1) {
       if (currSegs.length >= prevSegs.length) {
         const samePrefixEstTokens = prevSegs.reduce((acc, s) => acc + estimateTokens(s.text), 0);
+        const currTailEstTokens = currSegs.slice(prevSegs.length).reduce((acc, s) => acc + estimateTokens(s.text), 0);
         return {
           comparable: true,
           prefixMatchPct: 100.0,
           samePrefixChars: prevTotalChars,
           samePrefixEstTokens,
+          currTailEstTokens,
           prevTotalEstTokens: samePrefixEstTokens,
           samePrefixTokenPct: samePrefixEstTokens > 0 ? 100.0 : null,
           shiftedFront: false,
@@ -3977,10 +3979,15 @@
       }
       let samePrefixEstTokens = 0;
       let prevTailEstTokens = 0;
+      let prefixByteOffset = 0;
       for (let i = 0; i < prevSegs.length; i++) {
         const est = estimateTokens(prevSegs[i].text);
-        if (i < currSegs.length) samePrefixEstTokens += est;
-        else prevTailEstTokens += est;
+        if (i < currSegs.length) {
+          samePrefixEstTokens += est;
+          prefixByteOffset += utf8ByteLength(prevSegs[i].text);
+        } else {
+          prevTailEstTokens += est;
+        }
       }
       const prevTotalEstTokens = samePrefixEstTokens + prevTailEstTokens;
       const samePrefixTokenPct =
@@ -3991,6 +3998,7 @@
         prefixMatchPct: pct,
         samePrefixChars: sameChars,
         samePrefixEstTokens,
+        currTailEstTokens: 0,
         prevTotalEstTokens,
         samePrefixTokenPct,
         shiftedFront: false,
@@ -4003,6 +4011,8 @@
           role: prevSegs[currSegs.length]?.role || 'unknown',
           label: prevSegs[currSegs.length]?.label || `세그먼트 #${currSegs.length + 1}`,
           charOffset: 0,
+          byteOffset: 0,
+          prefixByteOffset,
           prevSnippet: snippetAround(prevSegs[currSegs.length]?.text || '', 0, 80),
           currSnippet: '(삭제됨 / 되감기)',
         },
@@ -4054,15 +4064,23 @@
 
     let samePrefixEstTokens = 0;
     let prevTailEstTokens = 0;
+    let prefixBytesBefore = 0;
     for (let i = 0; i < prevSegs.length; i++) {
       if (i < diffSegIdx) {
         samePrefixEstTokens += estimateTokens(prevSegs[i].text);
+        prefixBytesBefore += utf8ByteLength(prevSegs[i].text);
       } else if (i === diffSegIdx) {
         if (diffCharOffset > 0) samePrefixEstTokens += estimateTokens(prevS.text.slice(0, diffCharOffset));
         if (diffCharOffset < prevS.text.length) prevTailEstTokens += estimateTokens(prevS.text.slice(diffCharOffset));
       } else {
         prevTailEstTokens += estimateTokens(prevSegs[i].text);
       }
+    }
+    const diffByteOffset = diffCharOffset > 0 ? utf8ByteLength(prevS.text, diffCharOffset) : 0;
+    const prefixByteOffset = prefixBytesBefore + diffByteOffset;
+    let currTailEstTokens = diffCharOffset < currS.text.length ? estimateTokens(currS.text.slice(diffCharOffset)) : 0;
+    for (let i = diffSegIdx + 1; i < currSegs.length; i++) {
+      currTailEstTokens += estimateTokens(currSegs[i].text);
     }
 
     // 0) 브레이크포인트 뒤쪽 변경 (Anthropic 정석 세팅)
@@ -4234,6 +4252,7 @@
       prefixMatchPct: pct,
       samePrefixChars: sameChars,
       samePrefixEstTokens,
+      currTailEstTokens,
       prevTotalEstTokens,
       samePrefixTokenPct,
       shiftedFront,
@@ -4247,6 +4266,8 @@
         role: currS.role,
         label: currS.label,
         charOffset: diffCharOffset,
+        byteOffset: diffByteOffset,
+        prefixByteOffset,
         prevSnippet: prevSnip,
         currSnippet: currSnip,
         prevCtxText: prevS.text.slice(Math.max(0, diffCharOffset - 24), diffCharOffset + 2000),
@@ -4930,6 +4951,54 @@
       ? '캐시 내역 미확인 추정 요금' : '실측';
   }
 
+  function summarizeWeightedMetrics(rows) {
+    let cached = 0;
+    let prompt = 0;
+    let hitTurns = 0;
+    let same = 0;
+    let currTotal = 0;
+    let reuseTurns = 0;
+    for (const t of Array.isArray(rows) ? rows : []) {
+      if (!t || t.isError) continue;
+      const u = t.usage;
+      if (u?.found && !t.usageSuspicious && hasMeasuredCacheRatio(u)) {
+        const p = u.promptTokens;
+        const c = u.cachedTokens ?? 0;
+        if (Number.isFinite(p) && p > 0 && Number.isFinite(c) && c >= 0 && c <= p) {
+          cached += c;
+          prompt += p;
+          hitTurns++;
+        }
+      }
+      const d = t.diff;
+      if (
+        d?.comparable === true &&
+        Number.isFinite(d.samePrefixEstTokens) &&
+        d.samePrefixEstTokens >= 0 &&
+        Number.isFinite(d.currTailEstTokens) &&
+        d.currTailEstTokens >= 0
+      ) {
+        const turnTotal = d.samePrefixEstTokens + d.currTailEstTokens;
+        if (turnTotal > 0) {
+          same += d.samePrefixEstTokens;
+          currTotal += turnTotal;
+          reuseTurns++;
+        }
+      }
+    }
+    const pct = (a, b) => (b > 0 ? Number(Math.min(100, Math.max(0, (a / b) * 100)).toFixed(1)) : null);
+    return {
+      cached,
+      prompt,
+      hitTurns,
+      hitPct: pct(cached, prompt),
+      samePrefixEstTokens: same,
+      currTotalEstTokens: currTotal,
+      reuseTurns,
+      reusePct: pct(same, currTotal),
+    };
+  }
+
   function evaluateGuardStatus(history, config, activeChatKey, opts) {
     const scope = opts?.scope || 'main';
     const isPluginScope = scope === 'plugin';
@@ -5024,7 +5093,15 @@
       chatUncachedSpendUsd += uncachedTurn;
     }
 
+    const weightedRows = isPluginScope
+      ? allEligible
+      : scope === 'session'
+        ? []
+        : verifiedRoomRows(history, activeChatKey);
+    const weighted = summarizeWeightedMetrics(weightedRows);
+
     const costSummaryFields = {
+      weighted,
       totalSavedTokens,
       totalSavedUsd,
       totalNetSavedUsd,
@@ -9222,7 +9299,321 @@
       (mismatch ? ' (chat_context_mismatch ' + mismatch + '건)' : '')];
   }
 
+  const RECEIPT_MODEL_FAMILY_RE = /^(?:gemini|gemma|claude|gpt|deepseek|grok|glm|kimi|qwen|llama|mistral|sonar|command|o[1-9])$/;
+  const RECEIPT_MODEL_SUFFIX_RE = /^(?:pro|flash|lite|opus|sonnet|haiku|mini|nano|turbo|chat|reasoner|thinking|preview|exp|latest|carbon|neon|helium|hydrogen|astra|terra|sol|fable|fast|high|low|medium|max|coder|instruct|base|[vkr]?\d{1,4}(?:\.\d{1,2})?[a-z]?|20\d{6})$/;
+  const RECEIPT_ALLOWED_FORMATS = new Set(['gemini', 'gemini_interactions', 'anthropic', 'openai', 'openai_responses']);
+  const RECEIPT_ROLE_LABELS = Object.freeze({
+    system: 'system',
+    user: 'user',
+    assistant: 'assistant',
+    model: 'model',
+    tools: 'tools',
+  });
+  const RECEIPT_BOUNDARY_LABELS = Object.freeze({
+    cache_boundary_moved: '캐시 핀 위치 변경',
+    cache_ttl_changed: '캐시 유지 설정 변경',
+    tools_changed: '도구 정의·호출 설정 변경',
+    cache_boundary_removed: '기존 캐시 핀 제거',
+    cache_boundary_unknown: '캐시 경계 확인 불가',
+  });
+  const RECEIPT_CAUSE_BASE = Object.freeze({
+    injected_before_cache: '로어북·블록 삽입',
+    removed_block: '로어북·블록 제거',
+    lorebook_cbs_mutated: '상시 로어북 CBS 변동',
+    depth_shifted: 'Depth 블록 이동',
+    dynamic_memory: '장기기억 앞단 변동',
+    dynamic_macro: '동적 매크로 변동',
+    system_changed: '시스템 앞단 변동',
+    system_appended: '시스템 말미 적층',
+    sliding_window: '앞 대화 슬라이딩 절단',
+    role_changed: '세그먼트 역할 변경',
+    prefix_mutated: '앞부분 변동',
+  });
+
+  function formatCompactTokenCount(n) {
+    const val = Math.max(0, Math.round(Number(n) || 0));
+    if (val >= 1000) return `~${(val / 1000).toFixed(1)}k tok`;
+    return `~${formatNumber(val)} tok`;
+  }
+
+  function sanitizeReceiptModel(rawModel) {
+    const tokens = String(rawModel || '')
+      .toLowerCase()
+      .split(/[^a-z0-9.]+/)
+      .filter(Boolean);
+    const startIdx = tokens.findIndex((t) => RECEIPT_MODEL_FAMILY_RE.test(t));
+    if (startIdx < 0) return '사용자 지정 모델';
+    const picked = [tokens[startIdx]];
+    for (let i = startIdx + 1; i < tokens.length && picked.length < 6; i++) {
+      if (!RECEIPT_MODEL_SUFFIX_RE.test(tokens[i])) break;
+      picked.push(tokens[i]);
+    }
+    return picked.join('-');
+  }
+
+  function sanitizeReceiptProvider(urlHost) {
+    const h = String(urlHost || '').trim();
+    if (!h) return '기타 경로';
+    const hostNoPort = h.startsWith('[') ? h : h.replace(/:\d+$/, '');
+    const lower = hostNoPort.toLowerCase();
+    if (!/^[a-z0-9.-]+$/.test(lower)) return '기타 경로';
+    if (lower === 'generativelanguage.googleapis.com') return 'Google AI Studio';
+    if (lower === 'aiplatform.googleapis.com' || /^[a-z0-9-]+-aiplatform\.googleapis\.com$/.test(lower)) {
+      return 'Vertex AI';
+    }
+    if (lower === 'api.anthropic.com') return 'Anthropic';
+    if (lower === 'api.openai.com') return 'OpenAI';
+    if (lower === 'openrouter.ai') return 'OpenRouter';
+    if (lower === 'api.deepseek.com') return 'DeepSeek';
+    return '기타 경로';
+  }
+
+  function formatClosedCausePhrase(causeCode, loreAlias) {
+    if (loreAlias) {
+      if (causeCode === 'injected_before_cache') return `${loreAlias} 삽입`;
+      if (causeCode === 'removed_block') return `${loreAlias} 제거`;
+      if (causeCode === 'lorebook_cbs_mutated') return `${loreAlias} CBS 변동`;
+      if (causeCode === 'depth_shifted') return `${loreAlias} Depth 이동`;
+    }
+    return Object.hasOwn(RECEIPT_CAUSE_BASE, causeCode) ? RECEIPT_CAUSE_BASE[causeCode] : '앞부분 변동';
+  }
+
+  function classifyBreakFacts(entry, opts = {}) {
+    if (
+      !entry ||
+      entry.isError ||
+      entry.laneKind === 'plugin' ||
+      opts.privateRow ||
+      entry.roomConfidence === 'conflicting' ||
+      (entry.roomConfidence != null && entry.roomConfidence !== 'matched')
+    ) {
+      return { kind: 'unknown' };
+    }
+    const d = entry.diff;
+    if (!d || !d.comparable) {
+      return { kind: d?.causeCode === 'baseline' ? 'baseline' : 'unknown' };
+    }
+    const boundaryEvent = entry.boundaryEvent || d.boundaryEvent || null;
+    if (boundaryEvent) {
+      const textCode = d.textCauseCode || null;
+      const mixedTextBreak = Boolean(
+        d.firstDiff &&
+          textCode &&
+          !BENIGN_PREFIX_CODES.has(textCode) &&
+          Number.isFinite(d.currTailEstTokens) &&
+          d.currTailEstTokens > 0
+      );
+      return { kind: 'boundary', boundaryEvent, mixedTextBreak };
+    }
+    const causeCode = d.causeCode || 'prefix_mutated';
+    const isSmallBenignDepthShift =
+      causeCode === 'depth_shifted' &&
+      !d.culpritLorebook &&
+      (d.prefixMatchPct ?? 0) >= 95 &&
+      (d.prevTailEstTokens ?? 9999) < 500;
+    const currTailEstTokens = Number.isFinite(d.currTailEstTokens) ? d.currTailEstTokens : null;
+    if (
+      BENIGN_PREFIX_CODES.has(causeCode) ||
+      d.afterBreakpoint ||
+      !d.firstDiff ||
+      currTailEstTokens === null ||
+      currTailEstTokens <= 0 ||
+      isSmallBenignDepthShift
+    ) {
+      return { kind: 'benign', causeCode };
+    }
+    const isTransition =
+      opts.isAssistTransition === true ||
+      (Array.isArray(opts.assistHistory) &&
+        Boolean(findAssistTransitionMatch(entry, null, opts.assistHistory, { forAutopsy: true })));
+    if (isTransition) {
+      return { kind: 'transition', causeCode };
+    }
+    const samePrefixEstTokens = Number.isFinite(d.samePrefixEstTokens) && d.samePrefixEstTokens >= 0 ? d.samePrefixEstTokens : 0;
+    const totalEst = samePrefixEstTokens + currTailEstTokens;
+    const recomputePct = totalEst > 0 ? Number(Math.min(100, Math.max(0, (currTailEstTokens / totalEst) * 100)).toFixed(1)) : null;
+    const fd = d.firstDiff;
+    const role = Object.hasOwn(RECEIPT_ROLE_LABELS, fd.role) ? RECEIPT_ROLE_LABELS[fd.role] : '기타';
+    const segIndex = Number.isInteger(fd.segIndex) && fd.segIndex >= 0 ? fd.segIndex : 0;
+    const byteOffset = Number.isFinite(fd.byteOffset) && fd.byteOffset >= 0 ? Math.round(fd.byteOffset) : null;
+    const prefixByteOffset = Number.isFinite(fd.prefixByteOffset) && fd.prefixByteOffset >= 0 ? Math.round(fd.prefixByteOffset) : null;
+    return {
+      kind: 'break',
+      causeCode,
+      role,
+      segIndex,
+      samePrefixEstTokens,
+      currTailEstTokens,
+      recomputePct,
+      byteOffset,
+      prefixByteOffset,
+      culpritLorebook: typeof d.culpritLorebook === 'string' && d.culpritLorebook ? d.culpritLorebook : null,
+    };
+  }
+
+  function withKoreanRo(phrase) {
+    const s = String(phrase || '');
+    if (!s) return '';
+    const code = s.charCodeAt(s.length - 1);
+    if (code >= 0xac00 && code <= 0xd7a3) {
+      const jong = (code - 0xac00) % 28;
+      return s + (jong === 0 || jong === 8 ? '로' : '으로');
+    }
+    return s + '으로';
+  }
+
+  function formatAutopsyLineLocal(facts) {
+    if (!facts || facts.kind !== 'break' || facts.recomputePct === null) return '';
+    const locBytes = facts.prefixByteOffset !== null ? `${formatNumber(facts.prefixByteOffset)} B · ` : '';
+    const causePhrase = formatClosedCausePhrase(facts.causeCode, '');
+    return `부검: 본문 누적 ${formatCompactTokenCount(facts.samePrefixEstTokens)} (${locBytes}#${facts.segIndex + 1} ${facts.role}) 지점 · ${withKoreanRo(causePhrase)} 이번 입력의 ~${formatPct(facts.recomputePct)} 새로 계산 (추정)`;
+  }
+
+  function formatWeightedSummaryClause(weighted) {
+    if (!weighted) return '';
+    const parts = [];
+    if (weighted.hitTurns > 0 && weighted.hitPct != null) {
+      parts.push(`누적 가중 적중률 ${formatPct(weighted.hitPct)} (${formatNumber(weighted.cached)} / ${formatNumber(weighted.prompt)} tok · 실측 ${weighted.hitTurns}턴)`);
+    }
+    if (weighted.reuseTurns > 0 && weighted.reusePct != null) {
+      parts.push(`누적 구조 재사용 추정 ~${formatPct(weighted.reusePct)} (비교 ${weighted.reuseTurns}턴)`);
+    }
+    return parts.join(' · ');
+  }
+
+  function buildCleanShareReceipt(history, config, activeChatKey, diagnostics, opts = {}) {
+    if (opts.scope && opts.scope !== 'main') return '';
+    const rows = verifiedRoomRows(history, activeChatKey);
+    if (rows.length === 0) return '';
+    const roomStatus = evaluateGuardStatus(rows, config || {}, activeChatKey, {
+      assistHistory: opts.assistHistory,
+      nowMs: opts.nowMs,
+    });
+    const w = roomStatus.weighted || summarizeWeightedMetrics(rows);
+    const latest = rows[0];
+    const safeModel = sanitizeReceiptModel(latest.model);
+    const safeFormat = RECEIPT_ALLOWED_FORMATS.has(latest.format) ? latest.format : 'unknown';
+    const safeProvider = sanitizeReceiptProvider(latest.urlHost);
+
+    const recentRows = rows.slice(0, 5);
+    const loreAliases = new Map();
+    const recentFacts = recentRows.map((row) =>
+      classifyBreakFacts(row, { assistHistory: opts.assistHistory })
+    );
+    for (const f of recentFacts) {
+      if (f.kind === 'break' && f.culpritLorebook && !loreAliases.has(f.culpritLorebook)) {
+        loreAliases.set(f.culpritLorebook, `[로어북 #${loreAliases.size + 1}]`);
+      }
+    }
+
+    const latestFacts = recentFacts[0] || { kind: 'unknown' };
+    const hitPart =
+      w.hitTurns > 0 && w.hitPct != null
+        ? `${formatPct(w.hitPct)} (${formatNumber(w.cached)} / ${formatNumber(w.prompt)} tok · 실측 ${w.hitTurns}턴)`
+        : roomStatus.hasOpaqueStream
+          ? '미측정(스트리밍)'
+          : '미측정';
+    const reusePart =
+      w.reuseTurns > 0 && w.reusePct != null ? ` · 구조 재사용 추정 ~${formatPct(w.reusePct)} (비교 ${w.reuseTurns}턴)` : '';
+
+    const latestHitTxt =
+      roomStatus.measuredHitPct != null
+        ? `실측 ${formatPct(roomStatus.measuredHitPct)}`
+        : roomStatus.hasOpaqueStream
+          ? '실측 미측정(스트리밍)'
+          : '실측 미측정';
+    const latestPfTxt =
+      latest.diff?.causeCode === 'truncated_log_measured_only'
+        ? '프리픽스 비교 생략(2MB 절단)'
+        : roomStatus.lastPrefixPct != null
+          ? `프리픽스 ${formatPct(roomStatus.lastPrefixPct)}`
+          : '프리픽스 기준 턴';
+
+    let statusLine = '';
+    if (latestFacts.kind === 'break' && latestFacts.recomputePct !== null) {
+      const loreAlias = latestFacts.culpritLorebook ? loreAliases.get(latestFacts.culpritLorebook) || '[로어북 #1]' : '';
+      const locBytes = latestFacts.prefixByteOffset !== null ? `${formatNumber(latestFacts.prefixByteOffset)} B · ` : '';
+      const causePhrase = formatClosedCausePhrase(latestFacts.causeCode, loreAlias);
+      statusLine = `- 파손 부검: 본문 누적 ${formatCompactTokenCount(latestFacts.samePrefixEstTokens)} (${locBytes}세그먼트 #${latestFacts.segIndex + 1} ${latestFacts.role}) 지점 · ${withKoreanRo(causePhrase)} 이번 입력의 ~${formatPct(latestFacts.recomputePct)} 새로 계산 (추정)`;
+    } else if (latestFacts.kind === 'boundary') {
+      const bLabel = Object.hasOwn(RECEIPT_BOUNDARY_LABELS, latestFacts.boundaryEvent)
+        ? RECEIPT_BOUNDARY_LABELS[latestFacts.boundaryEvent]
+        : '캐시 경계 확인 불가';
+      statusLine = `- 캐시 경계: ${bLabel}${latestFacts.mixedTextBreak ? ' (앞부분 변동 동반)' : ''}`;
+    } else if (latestFacts.kind === 'benign') {
+      statusLine = '- 프리픽스 상태: 최근 턴 파손 없음';
+    } else if (latestFacts.kind === 'baseline') {
+      statusLine = '- 프리픽스 상태: 기준 턴 (다음 턴부터 비교)';
+    } else if (latestFacts.kind === 'transition') {
+      statusLine = '- 프리픽스 상태: 보정 전환 첫 턴';
+    }
+
+    let costLine = '- 비용 추정: 미측정';
+    if ((roomStatus.chatUsageCount || 0) > 0) {
+      const spendLabel = aggregateSpendLabel(roomStatus, true);
+      const spendUsd = roomStatus.chatSpendUsd || 0;
+      const uncachedUsd = roomStatus.chatUncachedSpendUsd || 0;
+      const savedUsd = roomStatus.chatSavedUsd || 0;
+      const netUsd = roomStatus.chatNetSavedUsd;
+      const hasBounded = Boolean(roomStatus.chatHasBoundedNet);
+      const writeExtra = roomStatus.chatWriteExtraUsd || 0;
+      const measured = (roomStatus.chatMeasuredCount || 0) > 0;
+      const savePct =
+        measured && uncachedUsd > 0.00001 && !hasBounded && netUsd != null && netUsd > 0
+          ? Math.round((netUsd / uncachedUsd) * 100)
+          : 0;
+      const netNote = !measured
+        ? ''
+        : hasBounded
+          ? ` (순절감 범위 ${formatUsd(roomStatus.chatNetSavedMinUsd)} ~ ${formatUsd(roomStatus.chatNetSavedMaxUsd)})`
+          : writeExtra > 0.0001 && netUsd != null
+            ? ` (순절감 ${formatUsd(netUsd)})`
+            : '';
+      const uncachedPart = uncachedUsd > 0.00001 ? ` / 비캐시 ${formatUsd(uncachedUsd)}` : '';
+      const savedPart = measured ? `절감 ${formatUsd(savedUsd)}${savePct > 0 ? ` (-${savePct}%)` : ''}${netNote}` : '절감 미측정';
+      costLine = `- 비용 추정: ${spendLabel} ${formatUsd(spendUsd)}${uncachedPart} · ${savedPart}`;
+    }
+
+    const breakCount = recentFacts.filter((f) => f.kind === 'break').length;
+    const aliasList = [...loreAliases.values()];
+    const historyParts = [
+      `최근 ${recentRows.length}턴 파손 ${breakCount}건${aliasList.length > 0 ? ` (${aliasList.join(', ')})` : ''}`,
+    ];
+    if (opts.v2Summary || opts.assistConfig) {
+      const v2Sum = opts.v2Summary;
+      const pilotOn =
+        v2Sum?.pilot?.enabledHere != null
+          ? Boolean(v2Sum.pilot.enabledHere)
+          : v2Sum?.flags?.autopilot != null
+            ? Boolean(v2Sum.flags.autopilot)
+            : Boolean(
+                opts.assistConfig?.v2?.autopilot &&
+                  (!opts.assistConfig.v2.policy210?.room || opts.assistConfig.v2.policy210.room === roomDigest210(activeChatKey))
+              );
+      const rawProf = opts.assistConfig?.v2?.policy210?.profile;
+      const profLabel = rawProf === 'safe' ? '안전' : rawProf === 'max' ? '최대적중' : '균형';
+      historyParts.push(`자동 보정 ${pilotOn ? '켜짐' : '꺼짐'} (${profLabel})`);
+    }
+    if (diagnostics?.possibleMissingLogs) {
+      historyParts.push('일부 기록 누락 가능');
+    }
+
+    const lines = [
+      `[캐시 감시관 안쨩 v${PLUGIN_VERSION} 공유 영수증 · 본문·로어북명 익명화]`,
+      `- 모델·경로: ${safeModel} (${safeFormat} · ${safeProvider})`,
+      `- 누적 적중률: ${hitPart}${reusePart}`,
+      `- 최근 턴: ${latestHitTxt} · ${latestPfTxt}`,
+      ...(statusLine ? [statusLine] : []),
+      costLine,
+      `- 이력·보정: ${historyParts.join(' · ')}`,
+    ];
+    return lines.join('\n');
+  }
+
   function buildSafeDiagnosticReport(history, status, config, activeChatKey, diagnostics, opts) {
+    if (opts?.receipt === true) {
+      return buildCleanShareReceipt(history, config, activeChatKey, diagnostics, opts);
+    }
     const scope = opts?.scope || 'main';
     const storeRef = opts?.store || null;
     const laneRef = opts?.lane || null;
@@ -9276,11 +9667,13 @@
       : effWriteExtraUsd > 0.0001 && effNetSavedUsd != null
         ? ` (순절감 ${formatUsd(effNetSavedUsd)})`
         : '';
+    const weightedClause = formatWeightedSummaryClause(status?.weighted);
     const lines = [
       `[캐시 감시관 안쨩 v${PLUGIN_VERSION} ${scopeTitle} (본문·사설 주소 마스킹됨)]`,
       `- 상태: ${redactSensitiveText(status.shortTitle)}`,
       `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : status.hasOpaqueStream ? '미측정(스트리밍)' : '미측정'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
+      ...(weightedClause ? [`- ${weightedClause}`] : []),
       `- 연속 저적중: ${status.lowStreak} / ${config.cacheWarnStreak}턴 · 세션 절감 추정: ${(useChatScope ? status.chatMeasuredCount : status.totalMeasuredCount) === 0 ? '미측정' : formatUsd(effSavedUsd)}${effNetNote}${effUncachedUsd > 0.00001 ? ` · ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 ${formatUsd(effUncachedUsd)}` : ''}`,
     ];
     lines.push(...formatScanDiagnosticsLines(diagnostics, { consult: false, includeHook: true, includeExtras: true }));
@@ -9553,6 +9946,7 @@
     const effSavePct =
       effUncachedUsd > 0.00001 && !effHasBoundedNet && effNetSavedUsd != null && effNetSavedUsd > 0 ? Math.round((effNetSavedUsd / effUncachedUsd) * 100) : 0;
 
+    const consultWeightedClause = formatWeightedSummaryClause(status?.weighted);
     const lines = [
       isPluginLaneScope
         ? `# 캐시 감시관 안쨩 v${PLUGIN_VERSION} — 플러그인 레인 [${safePluginLaneName(laneRef)}] KV 캐시 프로파일링 로그`
@@ -9573,6 +9967,7 @@
       `- 현재 상태: ${redactSensitiveText(status.shortTitle)}`,
       `- 최근 실측 캐시 적중률: ${status.measuredHitPct != null ? formatPct(status.measuredHitPct) : '미측정 (스트리밍 응답 미기록 또는 기준 턴)'}`,
       `- 최근 프리픽스 일치율: ${status.lastPrefixPct != null ? formatPct(status.lastPrefixPct) : '-'}`,
+      ...(consultWeightedClause ? [`- ${consultWeightedClause}`] : []),
       `- 연속 저적중 경보: ${status.lowStreak} / ${config.cacheWarnStreak}턴 (기준 ${config.cacheWarnPct}% 미만)`,
       `- ${useChatScope ? '이번 챗' : '세션'} 누적 캐시 히트: ${cacheUnknown ? '미측정' : formatNumber(effSavedTokens) + ' tok'} · 추정 절감액: ${cacheUnknown ? '미측정' : formatUsd(effSavedUsd)}${effUncachedUsd > 0.00001 ? ` · 지출: ${aggregateSpendLabel(status, useChatScope)} ${formatUsd(effSpendUsd)} / 비캐시 가정 ${formatUsd(effUncachedUsd)}${effSavePct > 0 ? ` (-${effSavePct}%)` : ''}` : ''}${effHasBoundedNet ? ` (순절감 범위 ${formatUsd(effNetMinUsd)} ~ ${formatUsd(effNetMaxUsd)})` : effWriteExtraUsd > 0.0001 && effNetSavedUsd != null ? ` (쓰기 추가 ${formatUsd(effWriteExtraUsd)} · 순절감 ${formatUsd(effNetSavedUsd)})` : ''}`,
     ];
@@ -10681,16 +11076,17 @@
       prevTexts.length !== nextTexts.length || prevTexts.some((text, i) => text !== nextTexts[i]);
   }
 
-  function utf8ByteLength(str) {
+  function utf8ByteLength(str, end) {
     const s = String(str ?? '');
+    const limit = typeof end === 'number' && end >= 0 && end < s.length ? end : s.length;
     let bytes = 0;
-    for (let i = 0; i < s.length; i++) {
+    for (let i = 0; i < limit; i++) {
       const code = s.charCodeAt(i);
       if (code < 0x80) {
         bytes += 1;
       } else if (code < 0x800) {
         bytes += 2;
-      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < limit) {
         const next = s.charCodeAt(i + 1);
         if (next >= 0xdc00 && next <= 0xdfff) {
           bytes += 4;
@@ -20599,15 +20995,16 @@
     return out;
   }
 
-  function findAssistTransitionMatch(latest, deadzoneDiag, assistHistory) {
+  function findAssistTransitionMatch(latest, deadzoneDiag, assistHistory, opts = {}) {
     if (!latest || latest.isError) return null;
+    const forAutopsy = Boolean(opts?.forAutopsy);
     const hasDeadzoneDiag = Boolean(deadzoneDiag?.detected);
     if (!hasDeadzoneDiag) {
       if (latest.laneKind === 'plugin' || latest.isLikelyMain === false) return null;
       if (
         !latest.diff?.comparable ||
         typeof latest.diff.prefixMatchPct !== 'number' ||
-        latest.diff.prefixMatchPct >= 80 ||
+        (!forAutopsy && latest.diff.prefixMatchPct >= 80) ||
         !latest.diff.firstDiff
       ) {
         return null;
@@ -20644,6 +21041,7 @@
     if (!curTel || curTel.status !== 'applied') return null;
     const isGeminiFormat = latest.format === 'gemini' || latest.format === 'gemini_interactions';
     if (
+      !forAutopsy &&
       (hasDeadzoneDiag || isGeminiFormat) &&
       (typeof curTel.trailingPostEstTokens !== 'number' || curTel.trailingPostEstTokens >= GEMINI4_DEADZONE_TOKENS)
     ) {
@@ -22752,6 +23150,38 @@
             scroll-behavior: auto !important;
           }
         }
+        .ag-autopsy-line {
+          margin-top: 6px; padding-top: 5px; border-top: 1px dashed var(--ag-border-sub);
+          font-size: 11.5px; color: var(--ag-text-strong); font-variant-numeric: tabular-nums;
+          line-height: 1.45; overflow-wrap: anywhere;
+        }
+        .ag-v2-sub-hit {
+          display: block; margin-top: 3px; font-size: 11px; font-weight: 500;
+          color: var(--ag-text-muted); font-variant-numeric: tabular-nums;
+        }
+        .ag-receipt-fallback {
+          display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px 10px;
+          border-radius: 8px; border: 1px solid var(--ag-border-sub); background: var(--ag-surface-sub);
+          max-width: 100%; box-sizing: border-box;
+        }
+        .ag-receipt-fallback-head {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+          font-size: 11.5px; color: var(--ag-text-secondary);
+        }
+        .ag-receipt-fallback-ta {
+          width: 100%; max-width: 100%; box-sizing: border-box; min-height: 126px; resize: vertical;
+          border-radius: 6px; border: 1px solid var(--ag-control-line); background: var(--ag-surface-main);
+          color: var(--ag-text-primary); padding: 8px; font-family: monospace; font-size: 16px; line-height: 1.45;
+        }
+        .ag-modal.ag-theme-light .ag-receipt-fallback, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-receipt-fallback {
+          background: #f8fafc; border-color: var(--ag-control-line);
+        }
+        .ag-modal.ag-theme-light .ag-receipt-fallback-ta, :root[data-theme="light"] .ag-modal:not(.ag-theme-dark) .ag-receipt-fallback-ta {
+          background: #ffffff; color: #0f172a; border-color: var(--ag-control-line);
+        }
+        @media (forced-colors: active) {
+          .ag-receipt-fallback, .ag-receipt-fallback-ta { border: 2px solid canvastext; }
+        }
         @media (pointer: coarse) {
           .ag-modal .ag-btn, .ag-modal .ag-btn-sm, .ag-modal .ag-tab, .ag-modal .ag-help-btn,
           .ag-modal .ag-chip-remove-btn, .ag-modal .ag-lane-pill, .ag-modal .ag-link-chip,
@@ -22759,6 +23189,7 @@
           .ag-modal .ag-check-wrap, .ag-modal .ag-plugin-jump-btn, .ag-modal #ag-ttl-alarm-toggle,
           .ag-modal #ag-simple-more-summary, .ag-modal .ag-simple-warm-label,
           .ag-modal #ag-simple-idle-toggle, .ag-modal #ag-simple-consult,
+          .ag-modal #ag-copy-receipt-btn, .ag-modal #ag-simple-copy-receipt-btn, .ag-modal #ag-receipt-fallback-close,
           .ag-modal .ag-diag-details > summary {
             min-height: 36px; min-width: 36px;
           }
@@ -25230,6 +25661,9 @@
     let loreScanBusy = false;
     const loreScanByRoom = new Map();
     let showConsultExport = false;
+    let receiptFallback = null; // { surface: 'expert'|'simple', room: string, openEpoch: number, text: string }
+    let receiptCopyEpoch = 0;
+    let lastRenderedReceiptCtx = null;
     let includePluginDiffSnippets = false;
     let simpleSelfDiagOpen = false;
     let selfDiagMode = 'otherAx';
@@ -26220,6 +26654,10 @@
         selfDiagResultRoom = '';
         selfDiagResultScope = 'main';
       }
+      if (receiptFallback && receiptFallback.room !== nextKey) {
+        receiptFallback = null;
+      }
+      receiptCopyEpoch++;
       simpleSelfDiagOpen = false;
     }
 
@@ -30400,6 +30838,18 @@
       return bannersHtml;
     }
 
+    function renderReceiptFallbackHtml(surface) {
+      if (!receiptFallback || receiptFallback.surface !== surface || !receiptFallback.text) return '';
+      return `
+        <div class="ag-receipt-fallback" id="ag-receipt-fallback-box">
+          <div class="ag-receipt-fallback-head">
+            <label for="ag-receipt-fallback-ta">클립보드 자동 복사가 차단되었습니다. 아래 영수증을 직접 복사(Ctrl+C)해 주세요.</label>
+            <button type="button" class="ag-btn ag-btn-sm" id="ag-receipt-fallback-close">닫기</button>
+          </div>
+          <textarea class="ag-receipt-fallback-ta" id="ag-receipt-fallback-ta" aria-label="아카라이브 공유용 익명 영수증" rows="7" readonly>${escapeHtml(receiptFallback.text)}</textarea>
+        </div>`;
+    }
+
     function buildDashboardLogsTabHtml(ctx, bannersHtml) {
       const { activePluginLane, isPluginSummaryView, isPluginSubLaneView, st, isPrefixWatchMode, pluginSummary, activeMainModels, visibleLogs } = ctx;
       // Progressive-disclosure: 플러그인 레인이 1개 이상일 때만 .ag-body 내부 단일 행 가로 스크롤 스위처 노출
@@ -30542,6 +30992,10 @@
             assistSubText = watchElig.label || '현재 방 적용 대상 외';
           }
 
+          const watchReuseSub =
+            st.weighted?.reuseTurns > 0 && st.weighted?.reusePct != null
+              ? `<div class="ag-card-sub">누적 구조 재사용 추정 ~${formatPct(st.weighted.reusePct)} (비교 ${st.weighted.reuseTurns}턴)</div>`
+              : '';
           prefixWatchCardsHtml = `
             <div class="ag-watch-bar" id="ag-prefix-watch-bar">
               <span><strong>프리픽스 감시 모드 · 서버 실측 미기록</strong></span>
@@ -30552,6 +31006,7 @@
                 <div class="ag-card-label">프리픽스 일치율 (로컬 비교)</div>
                 <div class="ag-card-val" style="color:${pfValColor};">${escapeHtml(pfValText)}</div>
                 <div class="ag-card-sub">문자 기준${st.lastPrefixTokenPct != null ? ` · 추정 ~${formatPct(st.lastPrefixTokenPct)} (토큰)` : ''} · 기준 ${config.prefixWarnPct}% 미만 경보 · 서버 실측 아님</div>
+                ${watchReuseSub}
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">유지 프리픽스 (추정)</div>
@@ -30570,6 +31025,19 @@
               </div>
             </div>`;
         }
+
+        const mainHitWeightedSub =
+          !isPluginSubLaneView && st.weighted?.hitTurns >= 2 && st.weighted?.hitPct != null
+            ? `누적 가중 ${formatPct(st.weighted.hitPct)} (실측 ${st.weighted.hitTurns}턴)`
+            : '';
+        const mainReuseWeightedSub =
+          !isPluginSubLaneView && st.weighted?.reuseTurns >= 1 && st.weighted?.reusePct != null
+            ? `구조 재사용 추정 ~${formatPct(st.weighted.reusePct)} (비교 ${st.weighted.reuseTurns}턴)`
+            : '';
+        const mainWeightedSubHtml =
+          mainHitWeightedSub || mainReuseWeightedSub
+            ? `<div class="ag-card-sub">${escapeHtml([mainHitWeightedSub, mainReuseWeightedSub].filter(Boolean).join(' · '))}</div>`
+            : '';
 
         const cardsHtml = isPluginSummaryView
           ? `
@@ -30604,6 +31072,7 @@
                 <div class="ag-card-label">최근 실측 캐시 적중률</div>
                 <div class="ag-card-val">${st.measuredHitPct != null ? formatPct(st.measuredHitPct) : '미측정'}</div>
                 <div class="ag-card-sub">토큰 실측 · 저적중 연속 ${st.lowStreak} / ${config.cacheWarnStreak}턴</div>
+                ${mainWeightedSubHtml}
               </div>
               <div class="ag-card">
                 <div class="ag-card-label">최근 프리픽스 일치율</div>
@@ -30680,8 +31149,15 @@
             config.collectionMode === 'main_only' && (diag.skippedPluginCount || 0) > 0
               ? ` · 플러그인 생략: ${diag.skippedPluginCount}건`
               : '';
+          const roomPending = isDashboardOpen && dashboardRoomResolvedEpoch !== dashboardOpenEpoch;
+          const verifiedMainCount = verifiedRoomRows(store.mainHistory, lastKnownChatKey).length;
+          const receiptDisabled = roomPending || verifiedMainCount === 0;
+          const receiptDisabledTitle = roomPending
+            ? '현재 채팅방을 확인 중입니다.'
+            : '현재 방의 검증된 메인 기록이 없어 공유 영수증을 만들 수 없습니다.';
           const rightControls = !isPluginSubLaneView
             ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                 <button type="button" class="ag-btn ag-btn-sm" id="ag-copy-receipt-btn"${receiptDisabled ? ` disabled title="${escapeHtml(receiptDisabledTitle)}"` : ' title="로어북 이름과 본문을 제외하고 핵심 수치만 6~8줄로 복사합니다."'}>공유 영수증 복사</button>
                  ${
                    pluginSummary.laneCount > 0
                      ? `<button type="button" class="ag-link-chip" id="ag-jump-plugins-chip">분리된 플러그인 레인 ${pluginSummary.laneCount}개 보기 →</button>`
@@ -30698,13 +31174,14 @@
                </div>`
             : `<div style="font-size:11.5px;color:var(--ag-text-muted);">서브레인: <b style="color:var(--ag-text-heading);">${escapeHtml(safePluginLaneName(activePluginLane))}</b></div>`;
 
+          const expertReceiptFallbackHtml = !isPluginSubLaneView ? renderReceiptFallbackHtml('expert') : '';
           const filterBar = `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <div style="font-size:12px;color:var(--ag-text-muted);">
                 기록 ${visibleLogs.length}건 · 마지막 스캔 ${store.lastScanAt ? formatTimeLocal(store.lastScanAt) : '없음'}${escapeHtml(mediaNote)}${escapeHtml(skippedPluginNote)}
               </div>
               ${rightControls}
-            </div>`;
+            </div>${expertReceiptFallbackHtml}`;
 
           let listHtml = '';
           if (visibleLogs.length === 0) {
@@ -30755,6 +31232,7 @@
                 </div>
               </div>`;
           } else {
+            const scopedAssistHistoryForList = isPluginSubLaneView ? null : getScopedAssistTelemetryHistory(lastKnownChatKey);
             listHtml = `<div class="ag-list">${visibleLogs
               .map((item) => {
                 const privateRow = item.roomConfidence != null &&
@@ -30847,6 +31325,10 @@
                     : item.laneKind === 'plugin' ? safePluginLaneName(activePluginLane) : item.laneLabel || item.model || '';
 
                 const detailId = `ag-item-detail-${escapeHtml(item.id)}`;
+                const itemBreakFacts = isExpanded
+                  ? classifyBreakFacts(item, { privateRow, assistHistory: scopedAssistHistoryForList })
+                  : null;
+                const itemAutopsyLine = itemBreakFacts?.kind === 'break' ? formatAutopsyLineLocal(itemBreakFacts) : '';
                 const detailHtml = isExpanded
                   ? `
                     <div class="ag-detail" id="${detailId}">
@@ -30885,6 +31367,7 @@
                       <div class="ag-banner ${d.comparable && d.prefixMatchPct < config.prefixWarnPct && !benignCause ? 'ag-banner-danger' : ''}">
                         <b>진단:</b> ${escapeHtml(d.causeLabel || '-')}
                         ${d.culpritLorebook ? ` <span class="ag-badge ag-badge-amber">로어북: ${escapeHtml(d.culpritLorebook)}</span>` : ''}
+                        ${itemAutopsyLine ? `<div class="ag-autopsy-line">${escapeHtml(itemAutopsyLine)}</div>` : ''}
                         ${
                           d.comparable &&
                           (d.prefixMatchPct ?? 0) >= 99.9 &&
@@ -30958,9 +31441,13 @@
                       ${(() => {
                         if (!d.firstDiff || item.roomConfidence==='conflicting') return '';
                         const hl = highlightDiffPair(d.firstDiff.prevSnippet, d.firstDiff.currSnippet);
+                        const byteOffSuffix =
+                          typeof d.firstDiff.byteOffset === 'number' && typeof d.firstDiff.prefixByteOffset === 'number'
+                            ? ` · 텍스트 UTF-8 ${formatNumber(d.firstDiff.byteOffset)} B (누적 ${formatNumber(d.firstDiff.prefixByteOffset)} B)`
+                            : '';
                         return `
                             <div style="font-size:11.5px;color:var(--ag-text-muted);">
-                              최초 분기 지점: <b>세그먼트 #${d.firstDiff.segIndex + 1} (${escapeHtml(d.firstDiff.label)})</b> · 오프셋 ${formatNumber(d.firstDiff.charOffset)}자
+                              최초 분기 지점: <b>세그먼트 #${d.firstDiff.segIndex + 1} (${escapeHtml(d.firstDiff.label)})</b> · 오프셋 ${formatNumber(d.firstDiff.charOffset)}자${byteOffSuffix}
                             </div>
                             <div class="ag-diff-grid">
                               <div>
@@ -31592,7 +32079,7 @@
       document.getElementById('ag-close-btn')?.addEventListener('click', () => closeDashboard());
       document.getElementById('ag-scan-btn')?.addEventListener('click', () => scanFetchLogsNow({ retryIfOpaque: false }));
 
-      const copyTextToClipboard = async (text) => {
+      const copyTextToClipboard = async (text, isStillValid) => {
         let ok = false;
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -31600,6 +32087,9 @@
             ok = true;
           }
         } catch {}
+        if (typeof isStillValid === 'function' && !isStillValid()) {
+          return null;
+        }
         if (!ok) {
           const ta = document.createElement('textarea');
           ta.value = text;
@@ -31878,6 +32368,85 @@
         );
       });
 
+      const handleCopyReceiptClick = async (surface) => {
+        if (isUnloaded || !isDashboardOpen) return;
+        if (dashboardRoomResolvedEpoch !== dashboardOpenEpoch) {
+          showTempToast('현재 채팅방을 확인 중입니다. 잠시 후 다시 시도해 주세요.');
+          return;
+        }
+        const snap = {
+          openEpoch: dashboardOpenEpoch,
+          tabEpoch: tabNavEpoch,
+          room: lastKnownChatKey,
+          view: assistConfig.v2.view,
+          lane: activeLaneId,
+          tab: activeTab,
+        };
+        if (surface === 'expert' && (snap.view !== 'expert' || snap.lane !== 'main' || snap.tab !== 'logs')) return;
+        if (surface === 'simple' && snap.view !== 'simple') return;
+        const text = buildSafeDiagnosticReport(store.mainHistory, null, config, snap.room, store.diagnostics, {
+          receipt: true,
+          scope: 'main',
+          assistConfig,
+          assistHistory: getScopedAssistTelemetryHistory(snap.room),
+          v2Summary: buildRuntimeV2Summary(snap.room),
+        });
+        if (!text) {
+          showTempToast('현재 방의 검증된 메인 기록이 없어 공유 영수증을 만들 수 없습니다.');
+          return;
+        }
+        const myReceiptEpoch = ++receiptCopyEpoch;
+        const isStillValid = () =>
+          !isUnloaded &&
+          isDashboardOpen &&
+          receiptCopyEpoch === myReceiptEpoch &&
+          dashboardOpenEpoch === snap.openEpoch &&
+          tabNavEpoch === snap.tabEpoch &&
+          dashboardRoomResolvedEpoch === snap.openEpoch &&
+          lastKnownChatKey === snap.room &&
+          assistConfig.v2.view === snap.view &&
+          verifiedRoomRows(store.mainHistory, snap.room).length > 0 &&
+          (surface === 'simple'
+            ? Boolean(document.getElementById('ag-simple-more')?.open)
+            : activeLaneId === snap.lane && activeTab === snap.tab);
+        const res = await copyTextToClipboard(text, isStillValid);
+        if (res === null || !isStillValid()) return;
+        if (res) {
+          if (receiptFallback) {
+            receiptFallback = null;
+            renderDashboard({
+              focusId: surface === 'simple' ? 'ag-simple-copy-receipt-btn' : 'ag-copy-receipt-btn',
+              ensureSimpleMoreOpen: surface === 'simple',
+            });
+          }
+          showTempToast('아카라이브 공유용 익명 영수증을 복사했습니다 (본문·로어북명·사설 주소 제외).');
+        } else {
+          receiptFallback = { surface, room: snap.room, openEpoch: snap.openEpoch, text };
+          renderDashboard({
+            focusId: 'ag-receipt-fallback-ta',
+            ensureSimpleMoreOpen: surface === 'simple',
+          });
+          const ta = document.getElementById('ag-receipt-fallback-ta');
+          if (ta && typeof ta.select === 'function') {
+            try {
+              ta.select();
+            } catch {}
+          }
+          showTempToast('클립보드 복사가 차단되었습니다. 아래 상자에서 직접 복사(Ctrl+C)해 주세요.');
+        }
+      };
+
+      document.getElementById('ag-copy-receipt-btn')?.addEventListener('click', () => handleCopyReceiptClick('expert'));
+      document.getElementById('ag-simple-copy-receipt-btn')?.addEventListener('click', () => handleCopyReceiptClick('simple'));
+      document.getElementById('ag-receipt-fallback-close')?.addEventListener('click', () => {
+        const backSurface = receiptFallback?.surface || (assistConfig.v2.view === 'simple' ? 'simple' : 'expert');
+        receiptFallback = null;
+        renderDashboard({
+          focusId: backSurface === 'simple' ? 'ag-simple-copy-receipt-btn' : 'ag-copy-receipt-btn',
+          ensureSimpleMoreOpen: backSurface === 'simple',
+        });
+      });
+
       document.getElementById('ag-clear-btn')?.addEventListener('click', async () => {
         let currentLogs = [];
         try {
@@ -31897,6 +32466,8 @@
         }
         expandedEntryId = null;
         activeLaneId = 'main';
+        receiptCopyEpoch++;
+        receiptFallback = null;
         await updateFloatingWidget();
         renderDashboard({ resetScroll: true });
         showTempToast('전체 기록(메인 + 플러그인)을 초기화했습니다.');
@@ -32019,6 +32590,10 @@
         const changed = nextTab !== activeTab;
         activeTab = nextTab;
         openHelpId = '';
+        if (nextTab !== 'logs') {
+          receiptCopyEpoch++;
+          receiptFallback = null;
+        }
         if (nextTab !== 'assist') {
           assistFocusModule = '';
           pendingAssistJumpTarget = '';
@@ -32070,6 +32645,8 @@
           e.stopPropagation();
           const myTabEpoch = ++tabNavEpoch;
           const myOpenEpoch = dashboardOpenEpoch;
+          receiptCopyEpoch++;
+          receiptFallback = null;
           const mod = btn.getAttribute('data-module') || '';
           assistFocusModule = mod;
           pendingAssistJumpTarget = mod;
@@ -32087,6 +32664,9 @@
       document.querySelectorAll('.ag-diag-enable-assist-btn').forEach((btn) => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
+          tabNavEpoch++;
+          receiptCopyEpoch++;
+          receiptFallback = null;
           const mod = btn.getAttribute('data-module') || '';
           assistFocusModule = mod;
           pendingAssistJumpTarget = mod;
@@ -32104,6 +32684,8 @@
         activeLaneId = nextLaneId;
         expandedEntryId = null;
         includePluginDiffSnippets = false;
+        receiptCopyEpoch++;
+        receiptFallback = null;
         renderDashboard({ resetScroll: true });
       };
 
@@ -33084,7 +33666,19 @@
       const key = lastKnownChatKey, v = assistConfig.v2;
       const proj = dashboardProjection210();
       lastProj210Token = { configRevision: proj.configRevision, evidenceDigest: proj.evidenceDigest };
-      const row = verifiedRoomRows(store.mainHistory, key)[0];
+      const simpleVerifiedRows = verifiedRoomRows(store.mainHistory, key);
+      const row = simpleVerifiedRows[0];
+      const simpleWeighted = summarizeWeightedMetrics(simpleVerifiedRows);
+      const simpleWeightedSub =
+        simpleWeighted.hitTurns >= 2 && simpleWeighted.hitPct != null
+          ? `<span class="ag-v2-sub-hit">누적 ${escapeHtml(formatPct(simpleWeighted.hitPct))} (${simpleWeighted.hitTurns}턴)</span>`
+          : '';
+      const simpleRoomPending = isDashboardOpen && dashboardRoomResolvedEpoch !== dashboardOpenEpoch;
+      const simpleReceiptDisabled = simpleRoomPending || simpleVerifiedRows.length === 0;
+      const simpleReceiptDisabledTitle = simpleRoomPending
+        ? '현재 채팅방을 확인 중입니다.'
+        : '현재 방의 검증된 메인 기록이 없어 공유 영수증을 만들 수 없습니다.';
+      const simpleReceiptFallbackHtml = renderReceiptFallbackHtml('simple');
       const state = roomPilot(key);
       const paired = findPairedRoomTelemetry(row, key);
       const model = buildSimpleDashboardModel({
@@ -33140,7 +33734,7 @@
         ${storageWarn}
         ${model.onboardingNote ? `<div class="ag-v2-onboard" id="ag-v2-onboard">${escapeHtml(model.onboardingNote)}</div>` : ''}
         <div class="ag-v2-stats">
-          <div>실측 캐시 적중률<strong>${escapeHtml(model.hit)}</strong></div>
+          <div>실측 캐시 적중률<strong>${escapeHtml(model.hit)}</strong>${simpleWeightedSub}</div>
           <div>이번 요청 예상 순절감액<strong>${escapeHtml(model.net)}</strong></div>
         </div>
         <div><div id="ag-v2-time">${escapeHtml(model.time)}</div>
@@ -33175,6 +33769,13 @@
                 <button type="button" class="ag-btn ag-btn-sm" id="ag-simple-consult" aria-expanded="${simpleSelfDiagOpen ? 'true' : 'false'}">${simpleSelfDiagOpen ? '내 AI 분석 닫기' : '내 AI로 바로 분석'}</button>
               </div>
               ${simpleSelfDiagHtml}
+            </div>
+            <div class="ag-simple-row ag-simple-receipt-row">
+              <div class="ag-simple-row-head">
+                <span class="ag-simple-row-title">커뮤니티 공유</span>
+                <button type="button" class="ag-btn ag-btn-sm" id="ag-simple-copy-receipt-btn"${simpleReceiptDisabled ? ` disabled title="${escapeHtml(simpleReceiptDisabledTitle)}"` : ' title="로어북 이름과 본문을 제외하고 핵심 수치만 6~8줄로 복사합니다."'}>공유 영수증 복사</button>
+              </div>
+              ${simpleReceiptFallbackHtml}
             </div>
             <div class="ag-v210-summary" id="ag-v210-summary">
               <div class="ag-v210-chip-row">
@@ -33414,8 +34015,16 @@
     function bindV2Controls() {
       const bind = (key, event, fn) => document.getElementById('ag-v2-' + key)?.addEventListener(event, fn);
       const bind210 = (key, event, fn) => document.getElementById('ag-v210-' + key)?.addEventListener(event, fn);
-      bind('view', 'click', () => updateV2('view', assistConfig.v2.view === 'simple' ? 'expert' : 'simple'));
-      bind('open-expert-assist', 'click', () => updateV2('view', 'expert', { nextTab: 'assist' }));
+      bind('view', 'click', () => {
+        receiptCopyEpoch++;
+        receiptFallback = null;
+        return updateV2('view', assistConfig.v2.view === 'simple' ? 'expert' : 'simple');
+      });
+      bind('open-expert-assist', 'click', () => {
+        receiptCopyEpoch++;
+        receiptFallback = null;
+        return updateV2('view', 'expert', { nextTab: 'assist' });
+      });
       bind('auto', 'click', () => updateV2('autopilot', !pilotEnabled(lastKnownChatKey)));
       bind('rollback', 'click', async () => {
         const key = lastKnownChatKey;
@@ -33451,10 +34060,20 @@
       });
       document.getElementById('ag-simple-more')?.addEventListener('toggle', (e) => {
         const det = e.currentTarget || document.getElementById('ag-simple-more');
-        if (det && !det.open && openHelpId) {
-          const panel = document.getElementById(`ag-help-panel-${openHelpId}`);
-          if (panel && typeof panel.closest === 'function' && panel.closest('#ag-simple-more')) {
-            closeHelpInPlace(false);
+        if (det && !det.open) {
+          receiptCopyEpoch++;
+          const hadSimpleFallback = receiptFallback?.surface === 'simple';
+          if (hadSimpleFallback) {
+            receiptFallback = null;
+          }
+          if (openHelpId) {
+            const panel = document.getElementById(`ag-help-panel-${openHelpId}`);
+            if (panel && typeof panel.closest === 'function' && panel.closest('#ag-simple-more')) {
+              closeHelpInPlace(false);
+            }
+          }
+          if (hadSimpleFallback && isDashboardOpen && !isUnloaded) {
+            renderDashboard({ focusId: 'ag-simple-more-summary' });
           }
         }
       });
@@ -33677,6 +34296,33 @@
       if (simpleRoomChanged) {
         handleSelfDiagRoomTransition(lastKnownChatKey);
       }
+      if (
+        lastRenderedReceiptCtx &&
+        (lastRenderedReceiptCtx.room !== lastKnownChatKey ||
+          lastRenderedReceiptCtx.openEpoch !== dashboardOpenEpoch ||
+          lastRenderedReceiptCtx.tab !== activeTab ||
+          lastRenderedReceiptCtx.lane !== activeLaneId ||
+          lastRenderedReceiptCtx.view !== assistConfig.v2.view)
+      ) {
+        receiptCopyEpoch++;
+        receiptFallback = null;
+      }
+      if (
+        receiptFallback &&
+        (receiptFallback.room !== lastKnownChatKey ||
+          receiptFallback.openEpoch !== dashboardOpenEpoch ||
+          receiptFallback.surface !== (assistConfig.v2.view === 'simple' ? 'simple' : 'expert') ||
+          (receiptFallback.surface === 'expert' && (activeTab !== 'logs' || activeLaneId !== 'main')))
+      ) {
+        receiptFallback = null;
+      }
+      lastRenderedReceiptCtx = {
+        room: lastKnownChatKey,
+        openEpoch: dashboardOpenEpoch,
+        tab: activeTab,
+        lane: activeLaneId,
+        view: assistConfig.v2.view,
+      };
       if (resetSimpleMore) {
         prevDetailsState.delete('ag-simple-more');
       }
@@ -34007,6 +34653,9 @@
         : null;
       isDashboardOpen = true;
       openHelpId = '';
+      receiptCopyEpoch++;
+      receiptFallback = null;
+      lastRenderedReceiptCtx = null;
       activeTab = openOpts?.tab || 'logs';
       if (activeTab !== 'assist') assistFocusModule = '';
       stopWidgetTtlTimer();
@@ -34074,6 +34723,9 @@
       v2ScanBusy = false;
       isDashboardOpen = false;
       simpleSelfDiagOpen = false;
+      receiptCopyEpoch++;
+      receiptFallback = null;
+      lastRenderedReceiptCtx = null;
       lastRenderedSimpleRoomKey = '';
       lastSimpleMoreOpenEpoch = -1;
       openHelpId = '';

@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.1.3');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.3');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.3/);
+  assert.equal(core.PLUGIN_VERSION,'2.1.4');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.4');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.4/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.1.3');
+  assert.equal(lines[3], '//@version 2.1.4');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.1\.3/);
+  assert.match(lines[17], /v2\.1\.4/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.1\.3|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.3'));
+    assert.doesNotMatch(h1.textContent, /v2\.1\.4|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.4'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -35495,7 +35495,7 @@ const effective210 = (cfg=cfg210(),state=state210(),patch={}) =>
 
 test('T729 R1 raw and LF release identity and header byte integrity',()=>{
   for(const src of [rawSource,rawSource.replaceAll('\r\n','\n')]) {
-    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.3');
+    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.4');
     for(const m of ['version','update-url']) {
       const line=src.match(new RegExp('^//@'+m+' .+$','m'));
       assert.ok(line && Buffer.byteLength(src.slice(0,line.index+line[0].length))<=500);
@@ -38090,7 +38090,7 @@ test('T930 R1 R2 final post-E2E seal preserves frozen invariants, 220 CoreAPI sh
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
@@ -38430,7 +38430,7 @@ test('T939 R1 R2 R3 upgraded post-forensics build preserves frozen prefixes, 220
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39212,7 +39212,7 @@ test('T955 R1 R2 R3 hard-cap release build preserves 220 CoreAPI shape, frozen p
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39294,11 +39294,11 @@ await asyncTest('T956 R12 generic runLLMModel failure inspects nonce-matched fet
 // =========================================================================
 
 test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substitution reverse proof to a8c39045, and 220/29/11 schema contracts', () => {
-  assert.equal(core.PLUGIN_VERSION, '2.1.3');
+  assert.equal(core.PLUGIN_VERSION, '2.1.4');
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     const lines = src.split(/\r?\n/);
-    assert.equal(lines[3], '//@version 2.1.3');
-    assert.match(lines[17], /v2\.1\.3/);
+    assert.equal(lines[3], '//@version 2.1.4');
+    assert.match(lines[17], /v2\.1\.4/);
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
       assert.ok(m && Buffer.byteLength(src.slice(0, m.index + m[0].length), 'utf8') <= 500, field + ' <= 500B');
@@ -39325,19 +39325,19 @@ test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substit
   const p1 = tBuf.subarray(0, 1671857);
   const p2 = tBuf.subarray(0, 2075588);
   assert.equal(hash210(p1), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(p2), 'eb6639f74a57cf239f9e466be37d0a19f91513638a782e56bb8fd499856924ea');
+  assert.equal(hash210(p2), 'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
 
   // Reverse the exact 8 migrated version literals in [1671857, 2075588) to reconstruct a8c39045
   let mid = tBuf.subarray(1671857, 2075588).toString('utf8');
   const reversePairs = [
-    ["assert.equal(core.PLUGIN_VERSION,'2.1.3');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
-    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.3');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
-    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.3/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
-    ["assert.equal(lines[3], '//@version 2.1.3');", "assert.equal(lines[3], '//@version 2.1.0');"],
-    ["assert.match(lines[17], /v2\\.1\\.3/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
-    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.3|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
-    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.3'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
-    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.3');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.equal(core.PLUGIN_VERSION,'2.1.4');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
+    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.4');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.4/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
+    ["assert.equal(lines[3], '//@version 2.1.4');", "assert.equal(lines[3], '//@version 2.1.0');"],
+    ["assert.match(lines[17], /v2\\.1\\.4/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
+    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.4|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
+    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.4'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
+    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.4');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
   ];
   for (const [cur, orig] of reversePairs) {
     const idx = mid.indexOf(cur);
@@ -40941,4 +40941,566 @@ await asyncTest('T976: v2.1.3 emits overriding top-right #ag-close-btn CSS, reco
     }
   }
 });
+
+// =========================================================================
+// v2.1.4 Regression Suite (T977..T983 · Rubric R1..R12)
+// =========================================================================
+
+test('T977 R3 R4: v2.1.4 weighted measured hit rate and Option-1 current-turn structural reuse math exclude invalid/missing/suspicious/error rows', () => {
+  const mkRow = (id, patch = {}) => ({
+    id,
+    ts: jan200 + 1000,
+    isLikelyMain: true,
+    laneKind: 'main',
+    isError: false,
+    roomConfidence: 'matched',
+    chatKey: 'char1:roomA',
+    format: 'gemini',
+    model: 'gemini-4-carbon',
+    urlHost: 'generativelanguage.googleapis.com',
+    usage: { found: true, promptTokens: 100, cachedTokens: 100, hitPct: 100, outputTokens: 20, cacheEvidence: { ratioEligible: true, read: 'reported' } },
+    diff: { comparable: true, prefixMatchPct: 100, samePrefixEstTokens: 10000, currTailEstTokens: 2000, prevTotalEstTokens: 10000, samePrefixTokenPct: 100, firstDiff: null, causeCode: 'append_ok', causeLabel: '정상 누적' },
+    ...patch,
+  });
+
+  // 1) Mixed measured eligibility fixture: 100/100 + 0/900 = 100/1000 = 10.0%, N=2
+  const mixedRows = [
+    mkRow('t1', { usage: { found: true, promptTokens: 100, cachedTokens: 100, hitPct: 100, outputTokens: 10, cacheEvidence: { ratioEligible: true, read: 'reported' } }, diff: { comparable: true, prefixMatchPct: 100, samePrefixEstTokens: 10000, currTailEstTokens: 2000, prevTotalEstTokens: 10000, causeCode: 'append_ok', firstDiff: null } }),
+    mkRow('t2', { usage: { found: true, promptTokens: 900, cachedTokens: 0, hitPct: 0, outputTokens: 10, cacheEvidence: { ratioEligible: true, read: 'reported' } }, diff: { comparable: true, prefixMatchPct: 90, samePrefixEstTokens: 900, currTailEstTokens: 100, prevTotalEstTokens: 1000, causeCode: 'prefix_mutated', firstDiff: null } }),
+    mkRow('t3-missing', { usage: { found: true, promptTokens: 10000, cachedTokens: 0, hitPct: null, outputTokens: 10, cacheEvidence: { ratioEligible: false, read: 'missing' } }, diff: { comparable: false, causeCode: 'baseline', firstDiff: null } }),
+    mkRow('t4-suspicious', { usageSuspicious: true, usage: { found: true, promptTokens: 1000, cachedTokens: 800, hitPct: 80, outputTokens: 10, cacheEvidence: { ratioEligible: true, read: 'reported' } }, diff: { comparable: false, causeCode: 'stateful_chain', firstDiff: null } }),
+    mkRow('t5-invalid-over', { usage: { found: true, promptTokens: 1000, cachedTokens: 1200, hitPct: 100, outputTokens: 10, cacheEvidence: { ratioEligible: true, read: 'reported' } }, diff: { comparable: false, causeCode: 'truncated_log_measured_only', firstDiff: null } }),
+    mkRow('t6-error', { isError: true, usage: { found: true, promptTokens: 1000, cachedTokens: 500, hitPct: 50, outputTokens: 10, cacheEvidence: { ratioEligible: true, read: 'reported' } } }),
+  ];
+  const stMixed = core.evaluateGuardStatus(mixedRows, { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'char1:roomA');
+  assert.equal(stMixed.weighted.hitPct, 10.0, 'Weighted hit rate must be exact Σcached/Σprompt = 10.0%');
+  assert.equal(stMixed.weighted.cached, 100);
+  assert.equal(stMixed.weighted.prompt, 1000);
+  assert.equal(stMixed.weighted.hitTurns, 2);
+  // Option-1 current-turn structural reuse: (10000 + 900) / ((10000+2000) + (900+100)) = 10900 / 13000 = 83.8%
+  assert.equal(stMixed.weighted.reuseTurns, 2);
+  assert.equal(stMixed.weighted.samePrefixEstTokens, 10900);
+  assert.equal(stMixed.weighted.currTotalEstTokens, 13000);
+  assert.equal(stMixed.weighted.reusePct, 83.8, 'Option-1 structural reuse uses Σsame/Σ(same+currTail)');
+
+  // 2) All missing usage + opaque stream still computes structural reuse independently and keeps hitPct=null (never 0%)
+  const opaqueRows = [
+    mkRow('op1', { usage: { found: false, mode: 'stream_opaque' }, diff: { comparable: true, prefixMatchPct: 100, samePrefixEstTokens: 10000, currTailEstTokens: 2000, prevTotalEstTokens: 10000, causeCode: 'append_ok', firstDiff: null } }),
+    mkRow('op2', { usage: { found: true, promptTokens: 5000, cachedTokens: 0, hitPct: null, cacheEvidence: { ratioEligible: false, read: 'missing' } }, diff: { comparable: true, prefixMatchPct: 50, samePrefixEstTokens: 4000, currTailEstTokens: 4000, prevTotalEstTokens: 8000, causeCode: 'prefix_mutated', firstDiff: null } }),
+  ];
+  const stOpaque = core.evaluateGuardStatus(opaqueRows, { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'char1:roomA');
+  assert.equal(stOpaque.weighted.hitPct, null, 'Missing read counters must yield null, never 0%');
+  assert.equal(stOpaque.weighted.hitTurns, 0);
+  assert.equal(stOpaque.weighted.reuseTurns, 2);
+  assert.equal(stOpaque.weighted.reusePct, 70.0, '(10000+4000)/(12000+8000) = 70.0%');
+
+  // 3) Real computeTextPrefixDiff append_ok (10k -> 12k) populates currTailEstTokens cleanly
+  const prevSegs = [{ role: 'system', label: 'System', text: 'A'.repeat(3800) }];
+  const currSegs = [{ role: 'system', label: 'System', text: 'A'.repeat(3800) }, { role: 'user', label: 'User #1', text: 'B'.repeat(760) }];
+  const appendDiff = core.computePrefixDiff(prevSegs, currSegs, { format: 'gemini' });
+  assert.equal(appendDiff.causeCode, 'append_ok');
+  assert.equal(appendDiff.samePrefixEstTokens, 1000);
+  assert.equal(appendDiff.currTailEstTokens, 200);
+  const stAppend = core.evaluateGuardStatus([mkRow('ap1', { diff: appendDiff })], { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'char1:roomA');
+  assert.equal(stAppend.weighted.reusePct, 83.3, '1000 / (1000 + 200) = 83.3%');
+});
+
+test('T978 R5: v2.1.4 strict room isolation prevents cross-room leakage across empty, baseline, missing-read, unresolved, conflicting, legacy, default and plugin scopes', () => {
+  const roomBRows = [
+    {
+      id: 'b1', ts: jan200 + 2000, isLikelyMain: true, laneKind: 'main', isError: false,
+      roomConfidence: 'matched', chatKey: 'char1:roomB', format: 'gemini', model: 'gemini-4-carbon', urlHost: 'generativelanguage.googleapis.com',
+      usage: { found: true, promptTokens: 50000, cachedTokens: 45000, hitPct: 90, outputTokens: 100, cacheEvidence: { ratioEligible: true, read: 'reported' } },
+      diff: { comparable: true, prefixMatchPct: 95, samePrefixEstTokens: 45000, currTailEstTokens: 5000, prevTotalEstTokens: 47000, causeCode: 'injected_before_cache', culpritLorebook: 'CANARY_ROOM_B_LORE', firstDiff: { segIndex: 0, role: 'system', charOffset: 10, byteOffset: 10, prefixByteOffset: 10 } },
+    },
+  ];
+  const cfg = { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 };
+
+  // Empty Room A with Room B present
+  const stEmptyA = core.evaluateGuardStatus(roomBRows, cfg, 'char1:roomA');
+  assert.equal(stEmptyA.weighted.hitPct, null);
+  assert.equal(stEmptyA.weighted.reusePct, null);
+  assert.equal(core.buildSafeDiagnosticReport(roomBRows, stEmptyA, cfg, 'char1:roomA', null, { receipt: true }), '');
+
+  // Baseline-only Room A with Room B present
+  const baseA = {
+    id: 'a-base', ts: jan200 + 3000, isLikelyMain: true, laneKind: 'main', isError: false,
+    roomConfidence: 'matched', chatKey: 'char1:roomA', format: 'gemini', model: 'gemini-4-carbon', urlHost: 'generativelanguage.googleapis.com',
+    usage: { found: true, promptTokens: 4000, cachedTokens: 0, hitPct: 0, outputTokens: 40, cacheEvidence: { ratioEligible: true, read: 'reported' } },
+    diff: { comparable: false, causeCode: 'baseline', firstDiff: null },
+  };
+  const stBaseA = core.evaluateGuardStatus([baseA, ...roomBRows], cfg, 'char1:roomA');
+  assert.equal(stBaseA.weighted.hitPct, 0.0);
+  assert.equal(stBaseA.weighted.hitTurns, 1);
+  assert.equal(stBaseA.weighted.reusePct, null, 'Baseline-only Room A must NOT inherit Room B reusePct');
+
+  // Missing-read-only Room A
+  const missA = { ...baseA, id: 'a-miss', usage: { found: true, promptTokens: 6000, cachedTokens: 0, hitPct: null, cacheEvidence: { ratioEligible: false, read: 'missing' } }, diff: { comparable: true, prefixMatchPct: 100, samePrefixEstTokens: 4000, currTailEstTokens: 1000, prevTotalEstTokens: 4000, causeCode: 'append_ok', firstDiff: null } };
+  const stMissA = core.evaluateGuardStatus([missA, ...roomBRows], cfg, 'char1:roomA');
+  assert.equal(stMissA.weighted.hitPct, null, 'Missing-read Room A must NOT inherit Room B hitPct');
+  assert.equal(stMissA.weighted.reusePct, 80.0);
+
+  // Unresolved, conflicting, legacy (roomConfidence=undefined), default key, and session scope
+  const badRoomRows = [
+    { ...roomBRows[0], id: 'unres', chatKey: 'char1:roomA', roomConfidence: 'unresolved' },
+    { ...roomBRows[0], id: 'conf', chatKey: 'char1:roomA', roomConfidence: 'conflicting' },
+    { ...roomBRows[0], id: 'legacy', chatKey: 'char1:roomA', roomConfidence: undefined },
+    ...roomBRows,
+  ];
+  const stBadA = core.evaluateGuardStatus(badRoomRows, cfg, 'char1:roomA');
+  assert.equal(stBadA.weighted.hitPct, null);
+  assert.equal(stBadA.weighted.reusePct, null);
+  assert.equal(core.buildSafeDiagnosticReport(badRoomRows, stBadA, cfg, 'char1:roomA', null, { receipt: true }), '');
+
+  const stDefault = core.evaluateGuardStatus(roomBRows, cfg, 'default');
+  assert.equal(stDefault.weighted.hitPct, null);
+  assert.equal(stDefault.weighted.reusePct, null);
+  assert.equal(core.buildSafeDiagnosticReport(roomBRows, stDefault, cfg, 'default', null, { receipt: true }), '');
+
+  const stSession = core.evaluateGuardStatus(roomBRows, cfg, 'char1:roomB', { scope: 'session' });
+  assert.equal(stSession.weighted.hitPct, null, 'Session fallback scope must not aggregate room weighted metrics');
+
+  // Non-main receipt scope explicitly rejected
+  assert.equal(core.buildSafeDiagnosticReport(roomBRows, stBadA, cfg, 'char1:roomB', null, { receipt: true, scope: 'plugin_summary' }), '');
+  assert.equal(core.buildSafeDiagnosticReport(roomBRows, stBadA, cfg, 'char1:roomB', null, { receipt: true, scope: 'plugin:lane1' }), '');
+});
+
+test('T979 R6 R7: v2.1.4 UTF-8 byte offsets work without TextEncoder across ASCII/Korean/emoji/shared-high-surrogate/lone-surrogate/role-change/shrink and current-tail recompute handles all 4 denominator cases', () => {
+  // Run inside a sandbox explicitly WITHOUT global TextEncoder
+  const sb = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  sb.globalThis = sb;
+  vm.runInNewContext(rawSource, sb);
+  const vmCore = sb.module.exports;
+
+  // 1) ASCII (1B) + Korean (3B each) + Emoji (4B surrogate pair) + shared high surrogate (😀 U+1F600 vs 😁 U+1F601)
+  const seg0 = { role: 'system', label: 'System', text: '가나다' }; // 9B UTF-8
+  const prev1 = { role: 'user', label: 'User #1', text: 'ab한😀끝' }; // a(1)+b(1)+한(3)=5B before 😀
+  const curr1 = { role: 'user', label: 'User #1', text: 'ab한😁끝' }; // shares high surrogate 0xD83D -> adjustSurrogateStart keeps offset at char 3 (5B)
+  const d1 = vmCore.computePrefixDiff([seg0, prev1], [seg0, curr1], { format: 'gemini' });
+  assert.equal(d1.firstDiff.segIndex, 1);
+  assert.equal(d1.firstDiff.charOffset, 3);
+  assert.equal(d1.firstDiff.byteOffset, 5, 'ab(2B) + 한(3B) = 5B');
+  assert.equal(d1.firstDiff.prefixByteOffset, 14, 'seg0(9B) + 5B = 14B');
+
+  // 2) Lone surrogate counts as 3B (U+FFFD)
+  const lonePrev = { role: 'system', label: 'System', text: 'A\uD800X' };
+  const loneCurr = { role: 'system', label: 'System', text: 'A\uD800Y' };
+  const dLone = vmCore.computePrefixDiff([lonePrev], [loneCurr], { format: 'gemini' });
+  assert.equal(dLone.firstDiff.charOffset, 2);
+  assert.equal(dLone.firstDiff.byteOffset, 4, 'A(1B) + lone surrogate(3B) = 4B');
+  assert.equal(dLone.firstDiff.prefixByteOffset, 4);
+
+  // 3) Role-only change (non-tail/non-reroll segment): local byteOffset=0, cumulative prefixByteOffset retains preceding segments
+  const dRole = vmCore.computePrefixDiff(
+    [seg0, { role: 'user', label: 'U1', text: 'same' }, { role: 'model', label: 'M1', text: 'mid' }, { role: 'user', label: 'U2', text: 'tail' }],
+    [seg0, { role: 'assistant', label: 'A1', text: 'same' }, { role: 'model', label: 'M1', text: 'mid' }, { role: 'user', label: 'U2', text: 'tail' }],
+    { format: 'gemini' }
+  );
+  assert.equal(dRole.causeCode, 'role_changed');
+  assert.equal(dRole.firstDiff.byteOffset, 0);
+  assert.equal(dRole.firstDiff.prefixByteOffset, 9);
+  assert.ok(dRole.currTailEstTokens > 0);
+
+  // 4) Shrink/rewind path: byteOffset=0, prefixByteOffset=remaining segments, currTailEstTokens=0
+  const dShrink = vmCore.computePrefixDiff([seg0, prev1], [seg0], { format: 'gemini' });
+  assert.equal(dShrink.causeCode, 'rewind_or_reroll');
+  assert.equal(dShrink.currTailEstTokens, 0);
+  assert.equal(dShrink.firstDiff.byteOffset, 0);
+  assert.equal(dShrink.firstDiff.prefixByteOffset, 9);
+
+  // 5) 4 denominator scenarios for current-tail recompute % via receipt/autopsy
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__v214Probe = { classifyBreakFacts, formatAutopsyLineLocal };'
+  );
+  const psb = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  psb.globalThis = psb;
+  vm.runInNewContext(probeSrc, psb);
+  const { classifyBreakFacts, formatAutopsyLineLocal } = psb.__v214Probe;
+  const mkEntry = (same, prevTail, currTail, patch = {}) => ({
+    id: 'e1', ts: jan200 + 5000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'char1:room1',
+    diff: {
+      comparable: true, prefixMatchPct: 50, samePrefixEstTokens: same, prevTailEstTokens: prevTail, currTailEstTokens: currTail,
+      prevTotalEstTokens: same + prevTail, causeCode: 'injected_before_cache', afterBreakpoint: false,
+      firstDiff: { segIndex: 0, role: 'system', charOffset: 100, byteOffset: 200, prefixByteOffset: 200 },
+      ...patch,
+    },
+  });
+  assert.equal(classifyBreakFacts(mkEntry(800, 200, 200)).recomputePct, 20.0, 'Equal-length edit: 200/1000=20%');
+  assert.equal(classifyBreakFacts(mkEntry(800, 200, 3200)).recomputePct, 80.0, 'Large new suffix: 3200/4000=80%');
+  assert.equal(classifyBreakFacts(mkEntry(800, 3200, 200)).recomputePct, 20.0, 'Large removal: 200/1000=20%');
+  assert.equal(classifyBreakFacts(mkEntry(800, 200, 0)).kind, 'benign', 'Complete suffix removal (currTail=0) emits no misleading recompute autopsy');
+  assert.equal(formatAutopsyLineLocal(classifyBreakFacts(mkEntry(800, 200, 0))), '');
+});
+
+test('T980 R8: v2.1.4 autopsy 6-kind classifier enforces boundary precedence, late lore enrichment reflection, 85% transition suppression and segment-0 protection', () => {
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__v214Probe8 = { classifyBreakFacts, formatAutopsyLineLocal };'
+  );
+  const psb = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  psb.globalThis = psb;
+  vm.runInNewContext(probeSrc, psb);
+  const { classifyBreakFacts, formatAutopsyLineLocal } = psb.__v214Probe8;
+
+  // 1) Mixed boundary + text diff: boundary MUST take precedence even after late lore enrichment overwrites causeCode
+  const mixedBoundaryEntry = {
+    id: 'b1', ts: jan200 + 5000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'char1:room1',
+    boundaryEvent: 'tools_changed',
+    diff: {
+      comparable: true, prefixMatchPct: 60, samePrefixEstTokens: 1000, currTailEstTokens: 500, prevTotalEstTokens: 1500,
+      causeCode: 'injected_before_cache', boundaryEvent: 'tools_changed', textCauseCode: 'after_breakpoint_ok', afterBreakpoint: false,
+      firstDiff: { segIndex: 2, role: 'user', charOffset: 10, byteOffset: 10, prefixByteOffset: 400 },
+    },
+  };
+  const bfBound = classifyBreakFacts(mixedBoundaryEntry);
+  assert.equal(bfBound.kind, 'boundary');
+  assert.equal(bfBound.boundaryEvent, 'tools_changed');
+  assert.equal(bfBound.mixedTextBreak, false, 'after_breakpoint_ok textCauseCode is benign');
+  assert.equal(formatAutopsyLineLocal(bfBound), '', 'Boundary-only event does not emit text byte-offset autopsy');
+
+  // 2) Benign suppression: append_ok, rewind_or_reroll, tail_edit, after_breakpoint_ok, small tail depth shift
+  for (const code of ['append_ok', 'rewind_or_reroll', 'tail_edit', 'after_breakpoint_ok']) {
+    const e = {
+      id: 'ok-' + code, ts: jan200 + 5000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'char1:room1',
+      diff: { comparable: true, prefixMatchPct: 90, samePrefixEstTokens: 2000, currTailEstTokens: 200, prevTotalEstTokens: 2200, causeCode: code, firstDiff: { segIndex: 1, role: 'user', charOffset: 5, byteOffset: 5, prefixByteOffset: 500 } },
+    };
+    assert.equal(classifyBreakFacts(e).kind, 'benign', code + ' must be benign');
+  }
+  const smallDepth = {
+    id: 'sd', ts: jan200 + 5000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'char1:room1',
+    diff: { comparable: true, prefixMatchPct: 96.5, samePrefixEstTokens: 10000, currTailEstTokens: 300, prevTailEstTokens: 300, prevTotalEstTokens: 10300, causeCode: 'depth_shifted', culpritLorebook: null, firstDiff: { segIndex: 4, role: 'user', charOffset: 0, byteOffset: 0, prefixByteOffset: 25000 } },
+  };
+  assert.equal(classifyBreakFacts(smallDepth).kind, 'benign');
+
+  // 3) Assist transition suppression: 85% transition suppressed in autopsy while existing 3-arg alert matcher still returns null at 85%
+  const assistHist = [{ ts: jan200 + 4000, chatKey: 'char1:room1', status: 'applied', trailingPostEstTokens: 2600, staticAnchorPromotedCount: 1 }];
+  const trans85 = {
+    id: 'tr85', ts: jan200 + 5000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'char1:room1', format: 'gemini',
+    diff: { comparable: true, prefixMatchPct: 85.0, samePrefixEstTokens: 8500, currTailEstTokens: 1500, prevTotalEstTokens: 10000, causeCode: 'depth_shifted', firstDiff: { segIndex: 2, role: 'user', charOffset: 0, byteOffset: 0, prefixByteOffset: 12000 } },
+  };
+  assert.equal(core.findAssistTransitionMatch.length, 3, 'Exported arity MUST stay 3 (b3487ec7)');
+  assert.equal(core.findAssistTransitionMatch(trans85, null, assistHist), null, 'Existing 3-arg matcher keeps 80% / Gemini-tail alert thresholds unchanged');
+  assert.equal(classifyBreakFacts(trans85, { assistHistory: assistHist }).kind, 'transition', 'Autopsy suppresses 85% assist transition');
+
+  // 4) Segment-0 real system break with deadzone MUST NOT be suppressed as transition
+  const seg0Break = {
+    id: 's0', ts: jan200 + 5000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'char1:room1', format: 'gemini',
+    geminiDeadzoneDiag: { detected: true, level: 'confirmed', prevTailEstTokens: 2500, deadzoneTokens: 2049 },
+    diff: { comparable: true, prefixMatchPct: 40.0, samePrefixEstTokens: 2100, currTailEstTokens: 7900, prevTotalEstTokens: 10000, causeCode: 'system_changed', firstDiff: { segIndex: 0, role: 'system', charOffset: 500, byteOffset: 1200, prefixByteOffset: 1200 } },
+  };
+  const bfSeg0 = classifyBreakFacts(seg0Break, { assistHistory: assistHist });
+  assert.equal(bfSeg0.kind, 'break', 'Segment-0 system break must NEVER be masked by deadzone transition');
+  const lineSeg0 = formatAutopsyLineLocal(bfSeg0);
+  assert.ok(lineSeg0.includes('~2.1k tok') && lineSeg0.includes('1,200 B') && lineSeg0.includes('79.0% 새로 계산'), lineSeg0);
+
+  // 5) Late lorebook enrichment reflected dynamically + Korean particle 로/으로 check
+  seg0Break.diff.causeCode = 'injected_before_cache';
+  seg0Break.diff.culpritLorebook = 'SecretLore';
+  const lineAfterEnrich = formatAutopsyLineLocal(classifyBreakFacts(seg0Break));
+  assert.ok(lineAfterEnrich.includes('로어북·블록 삽입으로') && !lineAfterEnrich.includes('SecretLore'), lineAfterEnrich);
+  seg0Break.diff.causeCode = 'removed_block';
+  const lineRemoved = formatAutopsyLineLocal(classifyBreakFacts(seg0Break));
+  assert.ok(lineRemoved.includes('로어북·블록 제거로') && !lineRemoved.includes('제거으로'), lineRemoved);
+});
+
+test('T981 R9: v2.1.4 clean share receipt guarantees zero canary leakage across 14 fields, deterministic lorebook aliases, closed model/provider allowlists, bounded cost accounting and 6-8 line output', () => {
+  const canaries = [
+    'CANARY_MODEL_SECRET',
+    'canary-private-sub.api.openai.com',
+    '8443',
+    'CANARY_LORE_ALPHA',
+    'CANARY_LORE_BETA',
+    'CANARY_SEG_LABEL',
+    'CANARY_RAW_SNIPPET',
+    'CANARY_HEADER_HINT',
+    'CANARY_ROOM_SECRET',
+    'CANARY_CHAR_SECRET',
+    'CANARY_PLUGIN_NAME',
+    'CANARY_ASSIST_SUMMARY',
+    'CANARY_DIAG_ERR',
+    'CANARY_UNKNOWN_CAUSE',
+  ];
+  const rows = [
+    {
+      id: 'r1', ts: jan200 + 9000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'CANARY_CHAR_SECRET:CANARY_ROOM_SECRET',
+      format: 'gemini', model: 'pluginmodel:::[PM] gemini-4-carbon (CANARY_MODEL_SECRET)', urlHost: 'canary-private-sub.api.openai.com:8443',
+      usage: { found: true, promptTokens: 20000, cachedTokens: 4000, hitPct: 20.0, outputTokens: 100, cacheCreationTokens: 0, cacheEvidence: { ratioEligible: true, read: 'reported' } },
+      diff: {
+        comparable: true, prefixMatchPct: 21.6, samePrefixEstTokens: 2100, currTailEstTokens: 7900, prevTotalEstTokens: 10000,
+        causeCode: 'injected_before_cache', causeLabel: '로어북 [CANARY_LORE_ALPHA] 항목이 [CANARY_HEADER_HINT] 위치에 끼어듦', culpritLorebook: 'CANARY_LORE_ALPHA',
+        firstDiff: { segIndex: 0, role: 'system', label: 'CANARY_SEG_LABEL', charOffset: 300, byteOffset: 7420, prefixByteOffset: 7420, prevSnippet: 'CANARY_RAW_SNIPPET', currSnippet: 'CANARY_RAW_SNIPPET' },
+      },
+    },
+    {
+      id: 'r2', ts: jan200 + 6000, isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'CANARY_CHAR_SECRET:CANARY_ROOM_SECRET',
+      format: 'gemini', model: 'pluginmodel:::[PM] CANARY_MODEL_SECRET', urlHost: 'generativelanguage.googleapis.com',
+      usage: { found: true, promptTokens: 20000, cachedTokens: 16000, hitPct: 80.0, outputTokens: 100, cacheCreationTokens: 0, cacheEvidence: { ratioEligible: true, read: 'reported' } },
+      diff: {
+        comparable: true, prefixMatchPct: 50.0, samePrefixEstTokens: 5000, currTailEstTokens: 5000, prevTotalEstTokens: 10000,
+        causeCode: 'removed_block', causeLabel: '로어북 [CANARY_LORE_BETA] 제거', culpritLorebook: 'CANARY_LORE_BETA',
+        firstDiff: { segIndex: 1, role: 'CANARY_ROLE', label: 'CANARY_SEG_LABEL', charOffset: 10, byteOffset: 10, prefixByteOffset: 100 },
+      },
+    },
+  ];
+  const receipt = core.buildSafeDiagnosticReport(
+    rows,
+    null,
+    { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 },
+    'CANARY_CHAR_SECRET:CANARY_ROOM_SECRET',
+    { lastScanError: 'CANARY_DIAG_ERR', possibleMissingLogs: true },
+    {
+      receipt: true,
+      assistSummary: 'CANARY_ASSIST_SUMMARY',
+      assistConfig: { ...core.createDefaultAssistConfig(), v2: { ...core.createDefaultAssistConfig().v2, autopilot: true, policy210: { v: 1, room: '', profile: 'balanced', warm: false, streamUsage: false, smartYield: false } } },
+    }
+  );
+  const lines = receipt.split('\n');
+  assert.ok(lines.length >= 6 && lines.length <= 8, 'Receipt must be 6-8 lines, got ' + lines.length + ':\n' + receipt);
+  for (const c of canaries) {
+    assert.equal(receipt.includes(c), false, 'Receipt MUST NOT leak canary: ' + c);
+  }
+  assert.ok(receipt.includes('gemini-4-carbon (gemini · 기타 경로)'), 'Standard model prefix extracted, subdomain host mapped to 기타 경로: ' + receipt);
+  assert.ok(receipt.includes('50.0% (20,000 / 40,000 tok · 실측 2턴)'), 'True weighted hit rate exact: ' + receipt);
+  assert.ok(receipt.includes('구조 재사용 추정 ~35.5% (비교 2턴)'), 'Option-1 structural reuse exact: ' + receipt);
+  assert.ok(receipt.includes('[로어북 #1] 삽입으로') && receipt.includes('([로어북 #1], [로어북 #2])'), 'Deterministic lorebook aliases & Korean particle: ' + receipt);
+  assert.ok(receipt.includes('79.0% 새로 계산 (추정)') && receipt.includes('7,420 B'), receipt);
+  const removedReceipt = core.buildSafeDiagnosticReport([rows[1]], null, { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'CANARY_CHAR_SECRET:CANARY_ROOM_SECRET', null, { receipt: true });
+  assert.ok(removedReceipt.includes('[로어북 #1] 제거로') && !removedReceipt.includes('제거으로'), 'Korean vowel-ending particle 로 for 제거: ' + removedReceipt);
+  assert.ok(receipt.includes('일부 기록 누락 가능'), receipt);
+  assert.doesNotMatch(receipt, /5분\s*TTL|TTL\s*만료|옵트인|opt-in/i);
+
+  // Fully custom model & unknown causeCode & official provider allowlist check
+  const customRow = [{
+    ...rows[1],
+    diff: { ...rows[1].diff, causeCode: 'CANARY_UNKNOWN_CAUSE', culpritLorebook: null },
+  }];
+  const customReceipt = core.buildSafeDiagnosticReport(customRow, null, { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'CANARY_CHAR_SECRET:CANARY_ROOM_SECRET', null, { receipt: true });
+  assert.ok(customReceipt.includes('사용자 지정 모델 (gemini · Google AI Studio)'), customReceipt);
+  assert.ok(customReceipt.includes('앞부분 변동') && !customReceipt.includes('CANARY_UNKNOWN_CAUSE') && !customReceipt.includes('CANARY_MODEL_SECRET'), customReceipt);
+  assert.equal(customReceipt.includes('자동 보정'), false, 'Must omit assist clause when assistConfig/v2Summary is absent');
+
+  // Missing-read row must show 절감 미측정 rather than $0.00000
+  const missRow = [{
+    ...rows[1],
+    model: 'claude-sonnet-4-5-20250929',
+    format: 'anthropic',
+    urlHost: 'api.anthropic.com',
+    usage: { found: true, promptTokens: 12000, cachedTokens: 0, hitPct: null, outputTokens: 100, cacheEvidence: { ratioEligible: false, read: 'missing' } },
+  }];
+  const missReceipt = core.buildSafeDiagnosticReport(missRow, null, { cacheWarnPct: 30, cacheWarnStreak: 3, prefixWarnPct: 70 }, 'CANARY_CHAR_SECRET:CANARY_ROOM_SECRET', null, { receipt: true });
+  assert.ok(missReceipt.includes('claude-sonnet-4-5-20250929 (anthropic · Anthropic)'), missReceipt);
+  assert.ok(missReceipt.includes('절감 미측정'), missReceipt);
+});
+
+await asyncTest('T982 R10 R11: v2.1.4 receipt UI copy success, clipboard fallback textarea with focus restore, async stale race cancellation, pending-room guard and Simple/Expert coexistence', async () => {
+  const twoLogs = [
+    gemLog100([...b100, 'turn 2 follow-up'], jan200 + 5000, sys100.slice(0, 20) + '\n[EXTRA_BREAK]\n' + sys100.slice(20)),
+    gemLog100(b100, jan200, sys100),
+  ];
+  twoLogs[0].response = JSON.stringify({ usageMetadata: { promptTokenCount: 20000, cachedContentTokenCount: 4000, candidatesTokenCount: 50 } });
+  twoLogs[1].response = JSON.stringify({ usageMetadata: { promptTokenCount: 18000, cachedContentTokenCount: 14000, candidatesTokenCount: 50 } });
+
+  // 1) Normal copy + fallback textarea + focus restore + 2-turn cumulative sub-line in both Simple & Expert
+  const h = createUxHarness({
+    startNow: jan200 + 8000,
+    initialArgs: { show_floating: 'off' },
+    charName: 'CANARY_CHAR_982',
+    chatObj: chat100([...b100, 'turn 2 follow-up']),
+    fetchLogs: twoLogs,
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+
+    // Simple view: 2-turn cumulative sub-line + #ag-simple-more collapsed by default + #ag-simple-copy-receipt-btn
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false, '#ag-simple-more stays collapsed by default');
+    assert.ok(h.mockDocument.body.innerHTML.includes('누적 47.4% (2턴)'), 'Simple view shows 2-turn weighted hit rate (18000/38000=47.4%)');
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    const simpleBtn = h.mockDocument.getElementById('ag-simple-copy-receipt-btn');
+    assert.ok(simpleBtn && !simpleBtn.disabled, '#ag-simple-copy-receipt-btn enabled on verified room');
+    await simpleBtn.dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.clips.length, 1);
+    assert.ok(h.clips[0].includes('[캐시 감시관 안쨩 v2.1.4 공유 영수증') && !h.clips[0].includes('CANARY_CHAR_982'));
+
+    // Switch to Expert: Card 1 cumulative sub-line + #ag-copy-receipt-btn + broken turn autopsy line
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    const expertHtml = h.mockDocument.body.innerHTML;
+    assert.ok(expertHtml.includes('누적 가중 47.4% (실측 2턴)'), 'Expert Card 1 displays weighted hit rate');
+    assert.ok(expertHtml.includes('구조 재사용 추정 ~'), 'Expert Card 1 displays Option-1 structural reuse');
+    assert.ok(expertHtml.includes('id="ag-copy-receipt-btn"'));
+    // Expand latest broken turn to check .ag-autopsy-line
+    const firstHead = h.mockDocument.querySelectorAll('.ag-item-head')[0];
+    if (firstHead && firstHead.getAttribute('aria-expanded') !== 'true') {
+      await firstHead.dispatch('click');
+      await h.flushMicrotasks(40);
+    }
+    assert.ok(h.mockDocument.body.innerHTML.includes('class="ag-autopsy-line"'), 'Broken turn detail shows 1-line autopsy');
+    assert.ok(h.mockDocument.body.innerHTML.includes('텍스트 UTF-8'), 'firstDiff header includes UTF-8 byte offsets');
+
+    // Clipboard failure -> fallback textarea opens with zero duplicate IDs, close restores focus
+    h.sandbox.navigator = { clipboard: { writeText: async () => { throw new Error('denied'); } } };
+    h.mockDocument.execCommand = () => false;
+    await h.mockDocument.getElementById('ag-copy-receipt-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    const fbBoxes = h.mockDocument.querySelectorAll('#ag-receipt-fallback-box');
+    assert.equal(fbBoxes.length, 1, 'Exactly one fallback box in DOM');
+    const fbTa = h.mockDocument.getElementById('ag-receipt-fallback-ta');
+    assert.ok(fbTa && fbTa.value.includes('공유 영수증') && !fbTa.value.includes('CANARY_CHAR_982'));
+    await h.mockDocument.getElementById('ag-receipt-fallback-close').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Close clears fallback box');
+    assert.equal(h.mockDocument.activeElement?.id, 'ag-copy-receipt-btn', 'Close restores focus to trigger button');
+
+    // 2) Delayed clipboard rejection across close, clear-history and Simple-collapse MUST NOT run execCommand or mount stale fallback
+    let rejectClip = null;
+    let execCalls = 0;
+    h.sandbox.navigator = { clipboard: { writeText: () => new Promise((_, rej) => { rejectClip = rej; }) } };
+    h.mockDocument.execCommand = () => { execCalls++; return false; };
+    const pendingClick = h.mockDocument.getElementById('ag-copy-receipt-btn').dispatch('click');
+    await h.flushMicrotasks(20);
+    assert.equal(typeof rejectClip, 'function');
+    // Close dashboard before clipboard rejects
+    await h.mockDocument.getElementById('ag-close-btn').dispatch('click');
+    await h.flushMicrotasks(20);
+    rejectClip(new Error('late reject close'));
+    await pendingClick;
+    await h.flushMicrotasks(40);
+    assert.equal(execCalls, 0, 'Stale clipboard rejection after close MUST NOT invoke execCommand');
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Stale rejection after close MUST NOT mount fallback');
+
+    // 2B) Reopen in Simple view: existing fallback removed on #ag-simple-more collapse & delayed rejection after collapse cancelled
+    await h.openDashboard();
+    if (h.mockDocument.body.innerHTML.includes('data-view="expert"')) {
+      await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+      await h.flushMicrotasks(60);
+    }
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    h.sandbox.navigator = { clipboard: { writeText: async () => { throw new Error('denied'); } } };
+    h.mockDocument.execCommand = () => false;
+    await h.mockDocument.getElementById('ag-simple-copy-receipt-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.ok(h.mockDocument.getElementById('ag-receipt-fallback-box'), 'Simple fallback box mounts on copy failure');
+    // Collapse #ag-simple-more -> removes fallback DOM immediately and stays gone on reopen
+    h.mockDocument.getElementById('ag-simple-more').open = false;
+    await h.mockDocument.getElementById('ag-simple-more').dispatch('toggle');
+    await h.flushMicrotasks(20);
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Collapsing #ag-simple-more MUST remove existing fallback DOM');
+    h.mockDocument.getElementById('ag-simple-more').open = true;
+    await h.mockDocument.getElementById('ag-simple-more').dispatch('toggle');
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Reopening #ag-simple-more MUST NOT resurrect cleared fallback');
+
+    // Delayed rejection during Simple collapse
+    let rejectSimple = null;
+    let execSimpleCalls = 0;
+    h.sandbox.navigator = { clipboard: { writeText: () => new Promise((_, rej) => { rejectSimple = rej; }) } };
+    h.mockDocument.execCommand = () => { execSimpleCalls++; return false; };
+    const pendSimpleClick = h.mockDocument.getElementById('ag-simple-copy-receipt-btn').dispatch('click');
+    await h.flushMicrotasks(20);
+    assert.equal(typeof rejectSimple, 'function');
+    h.mockDocument.getElementById('ag-simple-more').open = false;
+    await h.mockDocument.getElementById('ag-simple-more').dispatch('toggle');
+    await h.flushMicrotasks(20);
+    rejectSimple(new Error('late reject simple collapse'));
+    await pendSimpleClick;
+    await h.flushMicrotasks(40);
+    assert.equal(execSimpleCalls, 0, 'Delayed rejection after Simple collapse MUST NOT invoke execCommand');
+    assert.equal(h.mockDocument.getElementById('ag-simple-more').open, false, 'Delayed rejection MUST NOT reopen collapsed #ag-simple-more');
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Delayed rejection after Simple collapse MUST NOT mount fallback');
+
+    // 2D) Diagnostic shortcut jump (Logs -> Assist via .ag-diag-enable-assist-btn/.ag-diag-jump-assist-btn -> return to Logs) cancels pending clipboard rejection
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(60);
+    const firstHead2d = h.mockDocument.querySelectorAll('.ag-item-head')[0];
+    if (firstHead2d && firstHead2d.getAttribute('aria-expanded') !== 'true') {
+      await firstHead2d.dispatch('click');
+      await h.flushMicrotasks(40);
+    }
+    const diagBtn =
+      h.mockDocument.querySelector('.ag-diag-jump-assist-btn') ||
+      h.mockDocument.querySelector('.ag-diag-enable-assist-btn');
+    assert.ok(diagBtn, 'Expanded broken turn must expose a diagnostic assist shortcut button');
+    let rejectDiag = null;
+    let execDiagCalls = 0;
+    h.sandbox.navigator = { clipboard: { writeText: () => new Promise((_, rej) => { rejectDiag = rej; }) } };
+    h.mockDocument.execCommand = () => { execDiagCalls++; return false; };
+    const pendDiagClick = h.mockDocument.getElementById('ag-copy-receipt-btn').dispatch('click');
+    await h.flushMicrotasks(20);
+    assert.equal(typeof rejectDiag, 'function');
+    await diagBtn.dispatch('click');
+    await h.flushMicrotasks(60);
+    await h.mockDocument.getElementById('ag-tab-logs').dispatch('click');
+    await h.flushMicrotasks(60);
+    rejectDiag(new Error('late reject after diag shortcut round-trip'));
+    await pendDiagClick;
+    await h.flushMicrotasks(40);
+    assert.equal(execDiagCalls, 0, 'Delayed rejection after diagnostic shortcut round-trip MUST NOT invoke execCommand');
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Delayed rejection after diagnostic shortcut round-trip MUST NOT mount fallback');
+
+    // 2C) Delayed rejection during #ag-clear-btn (history reset) MUST NOT invoke execCommand or resurrect cleared receipt
+    let rejectClear = null;
+    let execClearCalls = 0;
+    h.sandbox.navigator = { clipboard: { writeText: () => new Promise((_, rej) => { rejectClear = rej; }) } };
+    h.mockDocument.execCommand = () => { execClearCalls++; return false; };
+    const pendClearClick = h.mockDocument.getElementById('ag-copy-receipt-btn').dispatch('click');
+    await h.flushMicrotasks(20);
+    assert.equal(typeof rejectClear, 'function');
+    await h.mockDocument.getElementById('ag-clear-btn').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.equal(h.mockDocument.getElementById('ag-copy-receipt-btn').disabled, true, 'Clear disables receipt button');
+    rejectClear(new Error('late reject clear'));
+    await pendClearClick;
+    await h.flushMicrotasks(40);
+    assert.equal(execClearCalls, 0, 'Delayed rejection after clear MUST NOT invoke execCommand');
+    assert.equal(h.mockDocument.getElementById('ag-receipt-fallback-box'), null, 'Delayed rejection after clear MUST NOT resurrect cleared receipt');
+  } finally {
+    await h.triggerUnload();
+  }
+
+  // 3) Pending room resolution blocks receipt copy button
+  let releaseCharIdx = null;
+  const hPend = createUxHarness({
+    startNow: jan200 + 8000,
+    initialArgs: { show_floating: 'off' },
+    fetchLogs: twoLogs,
+  });
+  try {
+    await hPend.bootSettle();
+    const origGetCharIdx = hPend.sandbox.Risuai.getCurrentCharacterIndex;
+    hPend.sandbox.Risuai.getCurrentCharacterIndex = () => new Promise((res) => { releaseCharIdx = () => res(0); });
+    const openP = hPend.openDashboard();
+    await hPend.flushMicrotasks(30);
+    const pendSimpleBtn = hPend.mockDocument.getElementById('ag-simple-copy-receipt-btn');
+    assert.ok(pendSimpleBtn && pendSimpleBtn.disabled, 'Receipt button MUST be disabled while room resolution is pending');
+    hPend.sandbox.Risuai.getCurrentCharacterIndex = origGetCharIdx;
+    if (releaseCharIdx) releaseCharIdx();
+    await openP;
+    await hPend.flushMicrotasks(40);
+    assert.equal(hPend.mockDocument.getElementById('ag-simple-copy-receipt-btn').disabled, false, 'Button re-enables once room resolves');
+  } finally {
+    if (releaseCharIdx) releaseCharIdx();
+    await hPend.triggerUnload();
+  }
+});
+
+test('T983 R1 R2 R11 R12: v2.1.4 CSS coarse-pointer/forced-colors coverage, close-button DOM/CSS invariants and 1-turn cumulative suppression', () => {
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__css983 = getDashboardStyles();'
+  );
+  const sb = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  sb.globalThis = sb;
+  vm.runInNewContext(probeSrc, sb);
+  const css = sb.__css983 || '';
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.ag-receipt-fallback/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*#ag-copy-receipt-btn[\s\S]*#ag-simple-copy-receipt-btn[\s\S]*#ag-receipt-fallback-close/);
+  assert.ok(css.indexOf('.ag-receipt-fallback') < css.indexOf('.ag-modal[role="dialog"] .ag-header #ag-close-btn'), 'New CSS must precede v2.1.3 #ag-close-btn pin override');
+  assert.equal(core.PLUGIN_VERSION, '2.1.4');
+  const tBuf = fs.readFileSync(new URL(import.meta.url));
+  assert.equal(hash210(tBuf.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
+  assert.equal(hash210(tBuf.subarray(0, 2075588)), 'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
+});
+
 console.log('\nALL '+passed+' TESTS PASSED!');
