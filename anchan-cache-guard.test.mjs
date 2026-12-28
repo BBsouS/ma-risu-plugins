@@ -31128,9 +31128,9 @@ test('T651 R1 R2 R3 R4: offline file, frozen prefix, header bytes and 51 public 
   const sha=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
   assert.equal(sha(fs.readFileSync(fileURLToPath(import.meta.url)).subarray(0,1671857)),
     'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(core.PLUGIN_VERSION,'2.1.4');
-  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.4');
-  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.4/);
+  assert.equal(core.PLUGIN_VERSION,'2.1.5');
+  assert.equal(rawSource.split(/\r?\n/)[3],'//@version 2.1.5');
+  assert.match(rawSource.split(/\r?\n/)[17],/v2\.1\.5/);
   for(const s of [rawSource,rawSource.replaceAll('\r\n','\n')])for(const field of ['version','update-url']){
     const m=s.match(new RegExp('^//@'+field+' .+$','m'));
     assert.ok(Buffer.byteLength(s.slice(0,m.index+m[0].length))<=500);
@@ -32609,9 +32609,9 @@ test('T679 U1: CoreAPI 220-key shape SHA, frozen test prefix SHA, JS:1-20 header
   const testBytes = fs.readFileSync(fileURLToPath(import.meta.url));
   assert.equal(sha(testBytes.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
   const lines = rawSource.split(/\r?\n/);
-  assert.equal(lines[3], '//@version 2.1.4');
+  assert.equal(lines[3], '//@version 2.1.5');
   assert.equal(lines[4], '//@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js');
-  assert.match(lines[17], /v2\.1\.4/);
+  assert.match(lines[17], /v2\.1\.5/);
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
@@ -32670,8 +32670,8 @@ await asyncTest('T681 U2: single named modal dialog with semantic h1 outside ver
     assert.ok(h1 && h1.tag === 'h1');
     assert.equal(h1.getAttribute('tabindex'), '-1');
     assert.equal(h1.textContent.trim(), '캐시 감시관 안쨩');
-    assert.doesNotMatch(h1.textContent, /v2\.1\.4|만료알람/, 'Version and TTL badges must stay outside h1');
-    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.4'));
+    assert.doesNotMatch(h1.textContent, /v2\.1\.5|만료알람/, 'Version and TTL badges must stay outside h1');
+    assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.5'));
     assert.equal(h.permRequests.length, 0);
     assert.equal(h.getDbCallCount(), 0);
     assert.equal(h.containerEvents.includes('getRootDocument'), false);
@@ -35495,7 +35495,7 @@ const effective210 = (cfg=cfg210(),state=state210(),patch={}) =>
 
 test('T729 R1 raw and LF release identity and header byte integrity',()=>{
   for(const src of [rawSource,rawSource.replaceAll('\r\n','\n')]) {
-    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.4');
+    assert.equal(src.split(/\r?\n/)[3],'//@version 2.1.5');
     for(const m of ['version','update-url']) {
       const line=src.match(new RegExp('^//@'+m+' .+$','m'));
       assert.ok(line && Buffer.byteLength(src.slice(0,line.index+line[0].length))<=500);
@@ -38090,7 +38090,7 @@ test('T930 R1 R2 final post-E2E seal preserves frozen invariants, 220 CoreAPI sh
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'ba8aeacfcd55532b537492f4ca4fbc0fb0f3db4bce5bd30444bc097b69488706');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   const noData=rawSource.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g,'DATA');
@@ -38430,7 +38430,7 @@ test('T939 R1 R2 R3 upgraded post-forensics build preserves frozen prefixes, 220
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'ba8aeacfcd55532b537492f4ca4fbc0fb0f3db4bce5bd30444bc097b69488706');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39212,7 +39212,7 @@ test('T955 R1 R2 R3 hard-cap release build preserves 220 CoreAPI shape, frozen p
   assert.equal(hash210(JSON.stringify(keys.map(k=>[k,typeof core[k],typeof core[k]==='function'?core[k].length:null]))),'b3487ec761bda54f18ebd1e1578b070d0b97c64483ed3e479f9bfa37183d8b42');
   const tBuf=fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0,1671857)),'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0,2075588)),'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
+  assert.equal(hash210(tBuf.subarray(0,2075588)),'ba8aeacfcd55532b537492f4ca4fbc0fb0f3db4bce5bd30444bc097b69488706');
   assert.equal(Object.keys(core.createEmptyChatAssistState()).length,29);
   assert.equal(Object.keys(core.createDefaultAssistConfig().v2).length,11);
   assert.equal((rawSource.match(/\brunLLMModel\s*\(/g)||[]).length,1);
@@ -39294,11 +39294,11 @@ await asyncTest('T956 R12 generic runLLMModel failure inspects nonce-matched fet
 // =========================================================================
 
 test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substitution reverse proof to a8c39045, and 220/29/11 schema contracts', () => {
-  assert.equal(core.PLUGIN_VERSION, '2.1.4');
+  assert.equal(core.PLUGIN_VERSION, '2.1.5');
   for (const src of [rawSource, rawSource.replaceAll('\r\n', '\n')]) {
     const lines = src.split(/\r?\n/);
-    assert.equal(lines[3], '//@version 2.1.4');
-    assert.match(lines[17], /v2\.1\.4/);
+    assert.equal(lines[3], '//@version 2.1.5');
+    assert.match(lines[17], /v2\.1\.5/);
     for (const field of ['version', 'update-url']) {
       const m = src.match(new RegExp('^//@' + field + ' .+$', 'm'));
       assert.ok(m && Buffer.byteLength(src.slice(0, m.index + m[0].length), 'utf8') <= 500, field + ' <= 500B');
@@ -39325,19 +39325,19 @@ test('T957 R1 R2 v2.1.1 release identity, frozen prefix digests, exact 8-substit
   const p1 = tBuf.subarray(0, 1671857);
   const p2 = tBuf.subarray(0, 2075588);
   assert.equal(hash210(p1), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(p2), 'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
+  assert.equal(hash210(p2), 'ba8aeacfcd55532b537492f4ca4fbc0fb0f3db4bce5bd30444bc097b69488706');
 
   // Reverse the exact 8 migrated version literals in [1671857, 2075588) to reconstruct a8c39045
   let mid = tBuf.subarray(1671857, 2075588).toString('utf8');
   const reversePairs = [
-    ["assert.equal(core.PLUGIN_VERSION,'2.1.4');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
-    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.4');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
-    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.4/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
-    ["assert.equal(lines[3], '//@version 2.1.4');", "assert.equal(lines[3], '//@version 2.1.0');"],
-    ["assert.match(lines[17], /v2\\.1\\.4/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
-    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.4|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
-    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.4'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
-    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.4');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.equal(core.PLUGIN_VERSION,'2.1.5');", "assert.equal(core.PLUGIN_VERSION,'2.1.0');"],
+    ["assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.5');", "assert.equal(rawSource.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
+    ["assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.5/);", "assert.match(rawSource.split(/\\r?\\n/)[17],/v2\\.1\\.0/);"],
+    ["assert.equal(lines[3], '//@version 2.1.5');", "assert.equal(lines[3], '//@version 2.1.0');"],
+    ["assert.match(lines[17], /v2\\.1\\.5/);", "assert.match(lines[17], /v2\\.1\\.0/);"],
+    ["assert.doesNotMatch(h1.textContent, /v2\\.1\\.5|만료알람/,", "assert.doesNotMatch(h1.textContent, /v2\\.1\\.0|만료알람/,"],
+    ["assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.5'));", "assert.ok(h.mockDocument.querySelector('.ag-version-tag')?.textContent.includes('v2.1.0'));"],
+    ["assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.5');", "assert.equal(src.split(/\\r?\\n/)[3],'//@version 2.1.0');"],
   ];
   for (const [cur, orig] of reversePairs) {
     const idx = mid.indexOf(cur);
@@ -41322,7 +41322,7 @@ await asyncTest('T982 R10 R11: v2.1.4 receipt UI copy success, clipboard fallbac
     await simpleBtn.dispatch('click');
     await h.flushMicrotasks(40);
     assert.equal(h.clips.length, 1);
-    assert.ok(h.clips[0].includes('[캐시 감시관 안쨩 v2.1.4 공유 영수증') && !h.clips[0].includes('CANARY_CHAR_982'));
+    assert.ok(h.clips[0].includes('[캐시 감시관 안쨩 v2.1.5 공유 영수증') && !h.clips[0].includes('CANARY_CHAR_982'));
 
     // Switch to Expert: Card 1 cumulative sub-line + #ag-copy-receipt-btn + broken turn autopsy line
     await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
@@ -41497,10 +41497,1125 @@ test('T983 R1 R2 R11 R12: v2.1.4 CSS coarse-pointer/forced-colors coverage, clos
   assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.ag-receipt-fallback/);
   assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*#ag-copy-receipt-btn[\s\S]*#ag-simple-copy-receipt-btn[\s\S]*#ag-receipt-fallback-close/);
   assert.ok(css.indexOf('.ag-receipt-fallback') < css.indexOf('.ag-modal[role="dialog"] .ag-header #ag-close-btn'), 'New CSS must precede v2.1.3 #ag-close-btn pin override');
-  assert.equal(core.PLUGIN_VERSION, '2.1.4');
+  assert.equal(core.PLUGIN_VERSION, '2.1.5');
   const tBuf = fs.readFileSync(new URL(import.meta.url));
   assert.equal(hash210(tBuf.subarray(0, 1671857)), 'ce38baeee8f4795089d693d298b368b08449bf0c83f7ee9e3c67db84c758fb71');
-  assert.equal(hash210(tBuf.subarray(0, 2075588)), 'b696fddddd6bf2a635f0b86af3caca01dab2b29706834e8218928ad5401ce3d3');
+  assert.equal(hash210(tBuf.subarray(0, 2075588)), 'ba8aeacfcd55532b537492f4ca4fbc0fb0f3db4bce5bd30444bc097b69488706');
+});
+
+// =========================================================================
+// v2.1.5 Regression Suite (T984..T991 · AC2 Reciprocal Compat + Preset · Rubric R1..R10)
+// =========================================================================
+
+test('T984 R2: AC2 v1.11-v2.2.0 hashed/fixed headers, KO/EN/date-only groups (LF/CRLF), inline composite extraction, negative prose controls, and orphan secrecy guard', () => {
+  const mkDateComposite = (nl) =>
+    [
+      'Static narrator lead.',
+      '',
+      '[Archive Center: records of earlier turns of this story]',
+      '[2026/04/24, 2일 전]',
+      '- (T1) Found the silver key in the study.',
+      '- (T2) Spoke with the archivist.',
+      '',
+      '[2026/04/26, 2 days ago]',
+      '(T5) Opened the sealed vault door.',
+      '',
+      '[2026/04/28]',
+      '[T9] Discovered the ledger.',
+      '',
+      'You are the game master of a fantasy RPG. Never break character.',
+    ].join(nl);
+
+  for (const nl of ['\n', '\r\n']) {
+    const src = mkDateComposite(nl);
+    const spans = core.extractInlineLtmSpans(src);
+    assert.equal(spans.length, 1, '3 date groups must extract as one contiguous AC2 span (' + JSON.stringify(nl) + ')');
+    assert.equal(spans[0].label, 'Archive Center');
+    assert.equal(spans[0].splittableKind, 'ac2_lines');
+    assert.ok(spans[0].text.includes('[2026/04/24, 2일 전]'));
+    assert.ok(spans[0].text.includes('[2026/04/26, 2 days ago]'));
+    assert.ok(spans[0].text.includes('[2026/04/28]'));
+    assert.ok(spans[0].text.includes('[T9] Discovered the ledger.'));
+    assert.equal(spans[0].text.includes('You are the game master'), false, 'Following prose must never be swallowed');
+    const rem = src.slice(0, spans[0].start) + src.slice(spans[0].end);
+    assert.ok(rem.includes('You are the game master of a fantasy RPG. Never break character.'));
+
+    const standaloneOnly = spans[0].text;
+    assert.equal(core.isStandaloneLtmMessage({ role: 'system', content: standaloneOnly }), true, 'Date-grouped AC2 alone must be standalone');
+    assert.equal(core.isStandaloneLtmMessage({ role: 'system', content: src }), false, 'Composite AC2 + prose must not be standalone');
+  }
+
+  // Hashed records + fixed & hashed narrative guides
+  const hashedAndGuide =
+    '[Archive Center: records of earlier turns of this story | 1937514b096287e7]\n[2026/04/24, 1일 전]\n(T3) Key retrieved.\n\n' +
+    '[Archive Center: narrative guide]\n[Plan for this reply]\n- Keep tension subtle.\n\n' +
+    '[2026/04/29] diary text that belongs to ordinary prose.\n\n' +
+    '[2026/04/30]\nYou are the narrator. Always keep tone serious.';
+  const hgSpans = core.extractInlineLtmSpans(hashedAndGuide);
+  assert.equal(hgSpans.length, 2);
+  assert.equal(hgSpans[0].label, 'Archive Center');
+  assert.equal(hgSpans[1].label, 'Archive Center (Guide)');
+  assert.equal(hgSpans[1].isMutableDirective, true);
+  assert.equal(hgSpans.some((sp) => sp.text.includes('diary text') || sp.text.includes('You are the narrator')), false);
+
+  // Date header followed by ordinary non-AC2 prose must NOT be consumed
+  const dateProseTrap =
+    '[Archive Center: records of earlier turns]\n(T1) Arrived at harbor.\n\n[2026/04/24, 2 days ago]\nShe wrote in her diary quietly without any turn marker.';
+  const trapSpans = core.extractInlineLtmSpans(dateProseTrap);
+  assert.equal(trapSpans.length, 1);
+  assert.equal(trapSpans[0].text.includes('diary quietly'), false, 'Date header before ordinary prose must not be consumed');
+
+  // Orphan [for the lines below] trailing boundary must be left untouched (fail-closed)
+  const orphanSecrecy = '[Archive Center: records of earlier turns]\n[for the lines below (only Alice knows)]';
+  assert.equal(core.extractInlineLtmSpans(orphanSecrecy).length, 0, 'Orphan secrecy header without body must not be extracted');
+});
+
+test('T985 R3: AC2 [for the lines below] shared secrecy block stays indivisible across auto/tail/smart_split, LF/CRLF, multiple dates/turns, and retires prior frozen baseline', () => {
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const makeSecretBlock = (t6Body, nl, pad = 320) =>
+    [
+      '[Archive Center: records of earlier turns of this story]',
+      '[for the lines below (only Alice knows)]',
+      '[2026/04/24, 3일 전]',
+      '(T1) Alice hid the cipher ' + 'A'.repeat(pad),
+      '(T2) Alice burned the envelope ' + 'B'.repeat(pad),
+      '',
+      '[2026/04/26, 1 day ago]',
+      '(T3) Alice met the courier ' + 'C'.repeat(pad),
+      '(T4) Alice locked the drawer ' + 'D'.repeat(pad),
+      '(T5) Alice noted the code ' + 'E'.repeat(pad),
+      `(T6) ${t6Body} ` + 'F'.repeat(pad),
+      '',
+      '[for the lines below (Alice and Bob know)]',
+      '(T7) Shared tavern meeting details.',
+    ].join(nl);
+
+  for (const strategy of ['auto', 'tail', 'smart_split']) {
+    for (const nl of ['\n', '\r\n']) {
+      const cfg = {
+        ...core.createDefaultAssistConfig(),
+        enabled: true,
+        ltmStrategy: strategy,
+        modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+      };
+      // Seed Turn 1 with non-secret smart_split baseline to verify secrecy transition retires frozen slot!
+      const nonSecretSeed =
+        '[Archive Center: records of earlier turns of this story]\n' +
+        Array.from({ length: 6 }, (_, i) => `(T${i + 1}) SEED_NONSECRET_${i + 1} ` + 'S'.repeat(280)).join('\n\n');
+      const r0 = core.applyImplicitCacheAssist(
+        [
+          { role: 'system', content: 'Base system rules.' },
+          { role: 'system', content: nonSecretSeed },
+          { role: 'user', memo: 'u0', removable: true, content: 'turn 0' },
+        ],
+        { type: 'model', chatKey: `c:sec:${strategy}:${nl.length}`, assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+      );
+
+      const secV1 = makeSecretBlock('OLD_SECRET_T6_ALPHA', nl, 320);
+      const r1 = core.applyImplicitCacheAssist(
+        [
+          { role: 'system', content: 'Base system rules.' },
+          { role: 'system', content: secV1 },
+          { role: 'user', memo: 'u0', removable: true, content: 'turn 0' },
+          { role: 'assistant', memo: 'a0', removable: true, content: 'reply 0' },
+          { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+        ],
+        { type: 'model', chatKey: `c:sec:${strategy}:${nl.length}`, assistConfig: cfg, chatState: r0.nextChatState, modelCtx: gem, nowMs: 2000 }
+      );
+      const secV2 = makeSecretBlock('NEW_SECRET_T6_BETA', nl, 320);
+      const r2 = core.applyImplicitCacheAssist(
+        [
+          { role: 'system', content: 'Base system rules.' },
+          { role: 'system', content: secV2 },
+          { role: 'user', memo: 'u0', removable: true, content: 'turn 0' },
+          { role: 'assistant', memo: 'a0', removable: true, content: 'reply 0' },
+          { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+          { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+          { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+        ],
+        { type: 'model', chatKey: `c:sec:${strategy}:${nl.length}`, assistConfig: cfg, chatState: r1.nextChatState, modelCtx: gem, nowMs: 3000 }
+      );
+
+      const all2 = r2.messages.map((m) => String(m.content || '')).join('\n===\n');
+      assert.equal(all2.includes('SEED_NONSECRET_1'), false, `${strategy}: prior non-secret baseline must be retired`);
+      assert.equal(all2.includes('OLD_SECRET_T6_ALPHA'), false, `${strategy}: retired secret T6 must appear 0 times`);
+      assert.equal((all2.match(/NEW_SECRET_T6_BETA/g) || []).length, 1, `${strategy}: current secret T6 must appear once`);
+      assert.equal((all2.match(/\[for the lines below \(only Alice knows\)\]/g) || []).length, 1, `${strategy}: secrecy header must appear once`);
+      assert.equal((all2.match(/\[for the lines below \(Alice and Bob know\)\]/g) || []).length, 1, `${strategy}: second awareness header must appear once`);
+      const tail2 = r2.messages.find((m) => m.memo === 'anchan_assist_tail');
+      assert.ok(tail2 && tail2.content.includes('[for the lines below (only Alice knows)]') && tail2.content.includes('NEW_SECRET_T6_BETA'));
+      assert.equal(r2.messages[0].content.includes('for the lines below'), false, `${strategy}: no orphan header or body in prefix`);
+      assert.equal(Object.keys(r2.nextChatState.ltmFrozenSlots || {}).length, 0, `${strategy}: secrecy block must leave 0 frozen AC2 slots`);
+    }
+  }
+});
+
+test('T986 R4: AC2 retrieval policy across 599-2000 tok (auto always-tail, zero stale replay) and strict ordered-prefix smart_split (append/replace/delete/reorder/duplicate) preserving HypaV3', () => {
+  const probeSrc = rawSource.replace(
+    'module.exports = CoreAPI;',
+    'module.exports = CoreAPI; globalThis.__v215EstTok = estimateTokens;'
+  );
+  const sb = { module: { exports: {} }, exports: {}, console, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Date, RegExp, Error, URL };
+  sb.globalThis = sb;
+  vm.runInNewContext(probeSrc, sb);
+  const estTok = sb.__v215EstTok;
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const makeSizedAc2 = (targetTok, tag) => {
+    const header = '[Archive Center: records of earlier turns of this story]';
+    const lines = [header];
+    for (let n = 1; n <= 6; n++) {
+      lines.push(`(T${n}) ${tag}_ITEM_${n} ` + 'x'.repeat(240));
+    }
+    let idx = 7;
+    while (estTok(lines.join('\n\n')) < targetTok) {
+      lines.push(`(T${idx}) ${tag}_ITEM_${idx} ` + 'y'.repeat(180));
+      idx++;
+    }
+    // Trim last line so estimated token count lands right at targetTok
+    while (estTok(lines.join('\n\n')) > targetTok && lines[lines.length - 1].length > 24) {
+      lines[lines.length - 1] = lines[lines.length - 1].slice(0, -4);
+    }
+    return lines.join('\n\n');
+  };
+
+  // 1) auto: across 599, 600, 1000, 1399, 1400, 1401, 2000 tok -> always relocate whole current block to tail, 0 stale replay
+  const cfgAuto = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'auto',
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+  for (const targetTok of [599, 600, 1000, 1399, 1400, 1401, 2000]) {
+    const b1 = makeSizedAc2(targetTok, 'TURN1_OLD');
+    const b2 = makeSizedAc2(targetTok, 'TURN2_NEW');
+    const r1 = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Base rules.' },
+        { role: 'system', content: b1 },
+        { role: 'system', content: '[Archive Center: narrative guide]\n- SIBLING_DYNAMIC_OK' },
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+      ],
+      { type: 'model', chatKey: `c:auto:${targetTok}`, assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+    );
+    const r2 = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Base rules.' },
+        { role: 'system', content: b2 },
+        { role: 'system', content: '[Archive Center: narrative guide]\n- SIBLING_DYNAMIC_OK' },
+        { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+        { role: 'assistant', memo: 'a1', removable: true, content: 'hi' },
+        { role: 'user', memo: 'u2', removable: true, content: 'next' },
+      ],
+      { type: 'model', chatKey: `c:auto:${targetTok}`, assistConfig: cfgAuto, chatState: r1.nextChatState, modelCtx: gem, nowMs: 2000 }
+    );
+    const serialized = r2.messages.map((m) => String(m.content || '')).join('\n');
+    assert.equal(serialized.includes('TURN1_OLD_ITEM_1'), false, `auto@${targetTok}: zero stale Turn-1 replay`);
+    assert.equal((serialized.match(/TURN2_NEW_ITEM_1\b/g) || []).length, 1, `auto@${targetTok}: Turn-2 appears once`);
+    assert.equal(r2.messages[0].content, 'Base rules.', `auto@${targetTok}: prefix stays clean`);
+    const tail = r2.messages.find((m) => m.memo === 'anchan_assist_tail');
+    assert.ok(tail && tail.content.includes('TURN2_NEW_ITEM_1') && tail.content.includes('SIBLING_DYNAMIC_OK'));
+    assert.ok(r2.telemetry.formattedTailTokens > estTok(b2), `auto@${targetTok}: formatted tail tracks overhead`);
+  }
+
+  // 2) explicit smart_split: strict ordered-prefix append-only vs replace/delete/reorder/duplicate-multiplicity
+  const cfgSplit = { ...cfgAuto, ltmStrategy: 'smart_split' };
+  const mkList = (items) => '[Archive Center: records of earlier turns of this story]\n' + items.join('\n\n');
+  const runSplit = (items, prevState, turn) =>
+    core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Base rules.' },
+        { role: 'system', content: mkList(items) },
+        { role: 'user', memo: `u${turn}`, removable: true, content: `turn ${turn}` },
+      ],
+      { type: 'model', chatKey: 'c:ac2split', assistConfig: cfgSplit, chatState: prevState, modelCtx: gem, nowMs: turn * 1000 }
+    );
+  const i1 = '(T1) First clue ' + 'A'.repeat(120);
+  const i2 = '(T2) Second clue ' + 'B'.repeat(120);
+  const i3 = '(T3) Third clue ' + 'C'.repeat(120);
+  const i3Edit = '(T3) Third clue EDITED ' + 'C'.repeat(120);
+
+  const s1 = runSplit([i1, i2], core.createEmptyChatAssistState(), 1);
+  assert.equal(s1.telemetry.ltmSplitStatus, 'baselined');
+  const s2 = runSplit([i1, i2, i3], s1.nextChatState, 2);
+  assert.equal(s2.telemetry.ltmSplitStatus, 'split_delta', 'Pure ordered append must split_delta');
+  assert.ok(s2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content.includes('Third clue'));
+  // Replace i2 -> i3Edit: must rebaseline, 0 stale i2
+  const s3 = runSplit([i1, i3Edit], s2.nextChatState, 3);
+  assert.equal(s3.telemetry.ltmSplitStatus, 'rebaselined', 'Replacement must retire stale baseline');
+  assert.equal(s3.messages.map((m) => m.content).join('\n').includes('Second clue'), false);
+  // Delete i3Edit -> [i1, i3]: must rebaseline
+  const s4 = runSplit([i1, i3], s3.nextChatState, 4);
+  assert.equal(s4.telemetry.ltmSplitStatus, 'rebaselined');
+  // Reorder [i3, i1]: must rebaseline
+  const s5 = runSplit([i3, i1], s4.nextChatState, 5);
+  assert.equal(s5.telemetry.ltmSplitStatus, 'rebaselined');
+  // Duplicate multiplicity shrinkage [i1, i1, i2] -> [i1, i2, i3]: must rebaseline with i1 strictly once
+  const d1 = runSplit([i1, i1, i2], core.createEmptyChatAssistState(), 1);
+  const d2 = runSplit([i1, i2, i3], d1.nextChatState, 2);
+  assert.equal(d2.telemetry.ltmSplitStatus, 'rebaselined', 'Duplicate multiplicity shrinkage must rebaseline');
+  const d2All = d2.messages.map((m) => String(m.content || '')).join('\n');
+  assert.equal((d2All.match(/First clue/g) || []).length, 1, 'First clue must appear strictly once after duplicate shrink');
+
+  // 3) Control: non-AC2 large HypaV3 under auto still baselines/smart_splits unchanged
+  const hypaLarge =
+    '<Past Events Summary>\n' +
+    Array.from({ length: 6 }, (_, i) => `Summary chapter ${i + 1}: ` + 'H'.repeat(550)).join('\n\n') +
+    '\n</Past Events Summary>';
+  const rh = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base' }, { role: 'system', memo: 'hypaMemory', content: hypaLarge }, { role: 'user', memo: 'u1', removable: true, content: 'go' }],
+    { type: 'model', chatKey: 'c:hypaCtrl', assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.equal(rh.telemetry.ltmSplitStatus, 'baselined', 'HypaV3 auto smart_split behavior must remain untouched');
+});
+
+test('T987 R5: standalone role:user AC2 across pre/chat/post with and without IDs, exact byte relocation, zero chat/post baseline, genuine dialogue/prefill/squash protection', () => {
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const cfg = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'smart_split',
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+  const ac2UserBody =
+    '[Archive Center: records of earlier turns of this story]\n[2026/04/24, 2일 전]\n(T1) PocketRisu user-role memory line.\n\n[2026/04/26, 1일 전]\n(T2) Second user-role memory line.';
+
+  for (const withIds of [true, false]) {
+    const u1 = withIds ? { role: 'user', memo: 'u1', removable: true, content: 'Hello there.' } : { role: 'user', content: 'Hello there.' };
+    const a1 = withIds ? { role: 'assistant', memo: 'a1', removable: true, content: 'Welcome back.' } : { role: 'assistant', content: 'Welcome back.' };
+    const u2 = withIds ? { role: 'user', memo: 'u2', removable: true, content: 'What happened earlier?' } : { role: 'user', content: 'What happened earlier?' };
+    const tailPrefill = withIds ? [{ role: 'assistant', content: 'Let me recall:' }] : [];
+
+    // pre / chat / post regions: must relocate to tail with exact bytes, never freeze in ltmFrozenSlots, preserve prefill when present
+    for (const region of ['pre', 'chat', 'post']) {
+      const msgs =
+        region === 'pre'
+          ? [{ role: 'system', content: 'Sys' }, { role: 'user', content: ac2UserBody }, u1, a1, u2, ...tailPrefill]
+          : region === 'chat'
+            ? [{ role: 'system', content: 'Sys' }, u1, { role: 'user', content: ac2UserBody }, a1, u2, ...tailPrefill]
+            : [{ role: 'system', content: 'Sys' }, u1, a1, u2, { role: 'user', content: ac2UserBody }, ...tailPrefill];
+      const r = core.applyImplicitCacheAssist(msgs, {
+        type: 'model',
+        chatKey: `c:uac2:${withIds}:${region}`,
+        assistConfig: region === 'pre' ? { ...cfg, ltmStrategy: 'auto' } : cfg,
+        chatState: core.createEmptyChatAssistState(),
+        modelCtx: gem,
+        nowMs: 1000,
+      });
+      assert.equal(r.modified, true, `user AC2 in ${region} (ids=${withIds}) must relocate`);
+      const all = r.messages.map((m) => String(m.content || '')).join('\n');
+      assert.equal((all.match(/PocketRisu user-role memory line\./g) || []).length, 1);
+      const tail = r.messages.find((m) => m.memo === 'anchan_assist_tail');
+      assert.ok(tail && tail.content.includes(ac2UserBody), `Exact AC2 bytes preserved in ${region}`);
+      if (withIds) {
+        assert.equal(r.messages.at(-1).content, 'Let me recall:', `Prefill preserved in ${region}`);
+      } else {
+        assert.ok(r.messages.some((m) => m.content === 'What happened earlier?'), `Dialogue preserved in ${region}`);
+      }
+      assert.equal(Object.keys(r.nextChatState.ltmFrozenSlots || {}).length, 0, `No frozen baseline for ${region}`);
+    }
+  }
+
+  // Genuine user dialogue mentioning AC2 + single-message Squash negative controls
+  const genuineUser = { role: 'user', memo: 'u-real', removable: true, content: ac2UserBody + '\n\nWait, why did AC2 say this?' };
+  const rGen = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Sys' }, genuineUser],
+    { type: 'model', chatKey: 'c:genUser', assistConfig: { ...cfg, ltmStrategy: 'auto' }, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.equal(rGen.messages.some((m) => m.content === genuineUser.content), true, 'Genuine user dialogue must stay untouched');
+
+  const rSquash = core.applyImplicitCacheAssist(
+    [{ role: 'user', content: ac2UserBody }],
+    { type: 'model', chatKey: 'c:squash', assistConfig: { ...cfg, ltmStrategy: 'auto' }, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.equal(rSquash.modified, false, 'Single-message Squash must remain untouched');
+});
+
+test('T988 R6: records-already-in-tail retry guide sync preserves siblings, T480 CRLF, chatState, clean retry idempotency, and protects genuine user dialogue', () => {
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const cfg = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'auto',
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false, genericTailStrip: true },
+  };
+  const recs =
+    '[Archive Center: records of earlier turns]\n[2026/04/24, 2일 전]\n' +
+    Array.from({ length: 6 }, (_, i) => `(T${i + 1}) Record detail ${i + 1} ` + 'R'.repeat(300)).join('\n\n');
+  const g1 = '[Archive Center: narrative guide | aaaa1111]\n[Plan for this reply]\n- Guide V1 OLD_G1.';
+  const g2 = '[Archive Center: narrative guide | bbbb2222]\n[Plan for this reply]\n- Guide V2 MID_G2.';
+  const g3 = '[Archive Center: narrative guide | cccc3333]\n- Guide V3 LATEST_G3.';
+  const genericCrlf = '\r\n<state>\r\n  HP=99\r\n</state>';
+
+  // Pass 1: records + guide V1 + sibling depth all land in anchan_assist_tail
+  const p1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base Sys.' },
+      { role: 'system', content: recs },
+      { role: 'system', content: g1 },
+      { role: 'user', memo: 'u0', removable: true, content: 'Hi' },
+      { role: 'assistant', memo: 'a0', removable: true, content: 'Hello' },
+      { role: 'system', content: '[Scene Note]\nSIBLING_988_OK' },
+      { role: 'user', memo: 'u1', removable: true, content: 'Go' },
+    ],
+    { type: 'model', chatKey: 'c:t988', assistConfig: cfg, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  const tailIdx1 = p1.messages.findIndex((m) => m.memo === 'anchan_assist_tail');
+  assert.ok(tailIdx1 >= 0 && p1.messages[tailIdx1].content.includes('Record detail 1'));
+
+  // Inject generic CRLF payload + append g2 directly onto anchan_assist_tail (records-in-tail retry!)
+  const msgsWithTailAppend = p1.messages.map((m, idx) =>
+    idx === tailIdx1
+      ? {
+          ...m,
+          content:
+            m.content +
+            '\n\n' +
+            g2 +
+            '\n\n[Current state data]\n' +
+            genericCrlf,
+        }
+      : m
+  );
+  const p2 = core.applyImplicitCacheAssist(msgsWithTailAppend, {
+    type: 'model',
+    chatKey: 'c:t988',
+    assistConfig: cfg,
+    chatState: p1.nextChatState,
+    modelCtx: gem,
+    nowMs: 2000,
+  });
+  assert.equal(p2.modified, true);
+  assert.equal(p2.telemetry.reason, 'already_assisted_ac2_guide_sync');
+  assert.deepEqual(p2.nextChatState, p1.nextChatState);
+  const tail2 = p2.messages.find((m) => m.memo === 'anchan_assist_tail');
+  assert.equal((tail2.content.match(/\[Archive Center:\s*narrative guide/gi) || []).length, 1);
+  assert.equal(tail2.content.includes('OLD_G1'), false);
+  assert.equal(tail2.content.includes('MID_G2'), true);
+  assert.equal(tail2.content.includes('SIBLING_988_OK'), true);
+  assert.equal(tail2.content.endsWith(genericCrlf), true, 'Generic CRLF bytes preserved verbatim');
+
+  // Pass 3: append g3 directly at very end (after generic CRLF) -> still reconciles and preserves CRLF
+  const msgsPass3 = p2.messages.map((m) => (m.memo === 'anchan_assist_tail' ? { ...m, content: m.content + '\n\n' + g3 } : m));
+  const p3 = core.applyImplicitCacheAssist(msgsPass3, {
+    type: 'model',
+    chatKey: 'c:t988',
+    assistConfig: cfg,
+    chatState: p2.nextChatState,
+    modelCtx: gem,
+    nowMs: 3000,
+  });
+  assert.equal(p3.modified, true);
+  const tail3 = p3.messages.find((m) => m.memo === 'anchan_assist_tail');
+  assert.equal((tail3.content.match(/\[Archive Center:\s*narrative guide/gi) || []).length, 1);
+  assert.equal(tail3.content.includes('MID_G2'), false);
+  assert.equal(tail3.content.includes('LATEST_G3'), true);
+  assert.ok(tail3.content.includes(genericCrlf));
+
+  // Pass 4: clean retry -> strict idempotent passthrough
+  const p4 = core.applyImplicitCacheAssist(p3.messages, {
+    type: 'model',
+    chatKey: 'c:t988',
+    assistConfig: cfg,
+    chatState: p3.nextChatState,
+    modelCtx: gem,
+    nowMs: 4000,
+  });
+  assert.equal(p4.modified, false);
+  assert.equal(p4.telemetry.reason, 'already_assisted');
+
+  // Genuine non-removable user messages starting with narrative guide (chatId / chatObj / mixed prose) MUST NOT be absorbed!
+  const realChatIdUser = { role: 'user', chatId: 'real-chat-988', content: '[Archive Center: narrative guide | userquote]\n- User quoted guide.' };
+  const realChatObjUser = { role: 'user', content: '[Archive Center: narrative guide | userquote2]\n- Quoted from chatObj.' };
+  const mixedUser = { role: 'user', content: '[Archive Center: narrative guide | mix]\n- Quoted.\n\nCan you explain why this appeared?' };
+  const pGuard = core.applyImplicitCacheAssist([...p3.messages, realChatIdUser, realChatObjUser, mixedUser], {
+    type: 'model',
+    chatKey: 'c:t988',
+    assistConfig: cfg,
+    chatState: p3.nextChatState,
+    chatObj: { message: [{ role: 'user', chatId: 'c988-2', data: realChatObjUser.content }] },
+    modelCtx: gem,
+    nowMs: 5000,
+  });
+  assert.equal(pGuard.modified, false, 'Genuine user dialogue mimicking guide header must not be absorbed on retry');
+  assert.equal(pGuard.messages.some((m) => m.content === realChatIdUser.content), true);
+  assert.equal(pGuard.messages.some((m) => m.content === realChatObjUser.content), true);
+  assert.equal(pGuard.messages.some((m) => m.content === mixedUser.content), true);
+});
+
+test('T989 R7: unified ac2-pdf protection for records AND narrative guide across Pre-M4 (no IDs + 8k cap), M2(2A/2B/2C/2D), M3, and adjacent [Memory] coexistence', () => {
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const cfgM4M3 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'smart_split',
+    windowMaxTokens: 8000,
+    windowChunkPct: 30,
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: true, systemFreeze: true, promoteStaticToSystem: false },
+  };
+  const recPdf1 = '[Archive Center: records of earlier turns of this story | deadbeef01 | ac2-pdf:rec-1]\n(T1) PDF records payload.';
+  const guidePdf1 = '[Archive Center: narrative guide | deadbeef02 | ac2-pdf:guide-1]\n[Plan for this reply]\n- PDF guide payload 1.';
+  const guidePdf2 = '[Archive Center: narrative guide | deadbeef03 | ac2-pdf:guide-2]\n[Plan for this reply]\n- PDF guide payload 2.';
+
+  // 1) Pre-M4: hasExplicitRemovableOrIds === false, leading user PDF messages + heavy chat > 8,000 tok -> M4 MUST preserve PDFs!
+  const heavyChat = Array.from({ length: 16 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `Dialogue turn ${i + 1}: ` + 'M'.repeat(2400),
+  }));
+  const rPreM4 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base system instructions.' },
+      { role: 'user', content: recPdf1 },
+      { role: 'user', content: guidePdf1 },
+      ...heavyChat,
+    ],
+    { type: 'model', chatKey: 'c:pdfM4', assistConfig: cfgM4M3, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.ok(rPreM4.telemetry.windowTrimmedCount > 0, 'M4 must actively trim dialogue under 8k ceiling');
+  assert.equal(rPreM4.messages.some((m) => m.content === recPdf1), true, 'Leading user records PDF must survive M4');
+  assert.equal(rPreM4.messages.some((m) => m.content === guidePdf1), true, 'Leading user guide PDF must survive M4');
+
+  // 2) M2 (2C chat / 2D post) + M3 (2-turn PDF ID change) -> exact bytes & placement survive, zero stale transport ID
+  const rM3T1 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base system.' },
+      { role: 'system', content: guidePdf1 },
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+      { role: 'system', content: recPdf1 },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+      { role: 'system', content: guidePdf1 },
+    ],
+    { type: 'model', chatKey: 'c:pdfM3', assistConfig: cfgM4M3, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  const rM3T2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base system.' },
+      { role: 'system', content: guidePdf2 },
+      { role: 'user', memo: 'u1', removable: true, content: 'turn 1' },
+      { role: 'system', content: recPdf1 },
+      { role: 'assistant', memo: 'a1', removable: true, content: 'reply 1' },
+      { role: 'user', memo: 'u2', removable: true, content: 'turn 2' },
+      { role: 'system', content: guidePdf2 },
+    ],
+    { type: 'model', chatKey: 'c:pdfM3', assistConfig: cfgM4M3, chatState: rM3T1.nextChatState, modelCtx: gem, nowMs: 2000 }
+  );
+  const allM3T2 = rM3T2.messages.map((m) => String(m.content || '')).join('\n');
+  assert.equal(allM3T2.includes('ac2-pdf:guide-1'), false, 'Stale guide-1 PDF transport ID must not remain under M3');
+  assert.equal((allM3T2.match(/ac2-pdf:guide-2/g) || []).length, 2, 'Both pre and post guide-2 PDFs must survive verbatim');
+  assert.equal(rM3T2.messages.find((m) => m.memo === 'anchan_assist_tail')?.content.includes('ac2-pdf:') || false, false, 'PDF must never enter tail');
+
+  // 3) Leading PDF followed by adjacent independent [Memory] -> PDF untouched, [Memory] still relocates!
+  const leadPdfAndMem = `${guidePdf2}\n\n[Memory]\nAdjacent independent memory item.\n[/Memory]`;
+  const rAdj = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: leadPdfAndMem },
+      { role: 'user', memo: 'u1', removable: true, content: 'hello' },
+    ],
+    { type: 'model', chatKey: 'c:pdfAdj', assistConfig: { ...cfgM4M3, modules: { ...cfgM4M3.modules, quantizedWindow: false, systemFreeze: false } }, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.ok(rAdj.messages[0].content.includes('ac2-pdf:guide-2'), 'Leading guide PDF stays untouched');
+  assert.equal(rAdj.messages[0].content.includes('Adjacent independent memory item.'), false, 'Adjacent [Memory] must relocate');
+  assert.ok(rAdj.messages.find((m) => m.memo === 'anchan_assist_tail')?.content.includes('Adjacent independent memory item.'));
+});
+
+test('T990 R8: A/B room isolation matrix for AC2 & ac2-pdf evidence across matched/empty/truncated/plugin/aux/unresolved/default/quoted + zero canary leak', () => {
+  const store = core.createSessionStore();
+  const roomA = 'c1:room-a-990';
+  const roomB = 'c1:room-b-990';
+  const roomC = 'c1:room-c-990';
+  const canarySecret = 'CANARY_AC2_SECRET_990';
+  const canaryPdfId = 'ac2-pdf:canary-pdf-990';
+
+  const ac2PlainSys = `Base rules.\n\n[Archive Center: records of earlier turns]\n(T1) ${canarySecret} happened.`;
+  const ac2PdfSys = `Base rules.\n\n[Archive Center: narrative guide | ${canaryPdfId}]\n- ${canarySecret} guide.`;
+
+  // Room A: matched plain AC2
+  scan100(store, [gemLog100(b100, epoch100 + 1000, ac2PlainSys)], { chatObj: chat100(b100, 'room-a-990') }, roomA);
+  // Room C: matched PDF AC2, then post-interceptor non-PDF log with multimodal -> PDF stays active
+  scan100(store, [gemLog100(a100, epoch100 + 2000, ac2PdfSys)], { chatObj: chat100(a100, 'room-c-990') }, roomC);
+
+  const vmA = core.buildFlagshipViewModel({ history: store.mainHistory, chatKey: roomA, roomVerified: true });
+  assert.equal(vmA.ac2Preset.ac2, true);
+  assert.equal(vmA.ac2Preset.ac2Pdf, false);
+
+  const vmB = core.buildFlagshipViewModel({ history: store.mainHistory, chatKey: roomB, roomVerified: true });
+  assert.equal(vmB.ac2Preset.ac2, false, 'Room A/C AC2 evidence must never leak to Room B');
+  assert.equal(vmB.ac2Preset.ac2Pdf, false);
+
+  const vmDefault = core.buildFlagshipViewModel({ history: store.mainHistory, chatKey: 'default', roomVerified: false });
+  assert.equal(vmDefault.ac2Preset.ac2, false);
+  assert.equal(vmDefault.ac2Preset.ac2Pdf, false);
+
+  const vmC = core.buildFlagshipViewModel({ history: store.mainHistory, chatKey: roomC, roomVerified: true });
+  assert.equal(vmC.ac2Preset.ac2, true);
+  assert.equal(vmC.ac2Preset.ac2Pdf, true);
+
+  // Room C post-interceptor log without PDF text while original telemetry saw ac2Pdf -> PDF precedence holds!
+  const vmCPost = core.buildFlagshipViewModel({
+    history: [{ ...store.mainHistory[0], ac2: false, ac2Pdf: false, ts: epoch100 + 3000 }],
+    chatKey: roomC,
+    roomVerified: true,
+    telemetry: { chatKey: roomC, ac2: true, ac2Pdf: true, ts: epoch100 + 2900 },
+  });
+  assert.equal(vmCPost.ac2Preset.ac2Pdf, true, 'Post-interceptor non-PDF log must not clear original telemetry ac2Pdf');
+
+  // Room C switches back to plain AC2 on a newer turn -> PDF block clears!
+  const vmCCleared = core.buildFlagshipViewModel({
+    history: [
+      { ...store.mainHistory[0], chatKey: roomC, roomConfidence: 'matched', isLikelyMain: true, laneKind: 'main', isError: false, ac2: true, ac2Pdf: false, ts: epoch100 + 9000 },
+      { ...store.mainHistory[0], chatKey: roomC, roomConfidence: 'matched', isLikelyMain: true, laneKind: 'main', isError: false, ac2: true, ac2Pdf: true, ts: epoch100 + 2000 },
+    ],
+    chatKey: roomC,
+    roomVerified: true,
+  });
+  assert.equal(vmCCleared.ac2Preset.ac2, true);
+  assert.equal(vmCCleared.ac2Preset.ac2Pdf, false, 'Newer verified plain AC2 turn clears PDF block');
+
+  // Excluded sources: truncated, plugin, ignored_aux, unresolved, conflicting, foreign telemetry, casual dialogue mention
+  const vmExcluded = core.buildFlagshipViewModel({
+    history: [
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: roomB, ac2: true, ac2Pdf: true, bodyTruncated: true },
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: roomB, ac2: true, ac2Pdf: true, truncatedRawOnly: true },
+      { isLikelyMain: false, laneKind: 'plugin', isError: false, roomConfidence: 'matched', chatKey: roomB, ac2: true, ac2Pdf: true },
+      { isLikelyMain: false, laneKind: 'ignored_aux', isError: false, roomConfidence: 'matched', chatKey: roomB, ac2: true, ac2Pdf: true },
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'unresolved', chatKey: roomB, ac2: true, ac2Pdf: true },
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'conflicting', chatKey: roomB, ac2: true, ac2Pdf: true },
+      { isLikelyMain: true, laneKind: 'main', isError: true, roomConfidence: 'matched', chatKey: roomB, ac2: true, ac2Pdf: true },
+    ],
+    chatKey: roomB,
+    roomVerified: true,
+    telemetry: { chatKey: roomA, ac2: true, ac2Pdf: true, ts: epoch100 + 5000 },
+  });
+  assert.equal(vmExcluded.ac2Preset.ac2, false, 'Truncated/plugin/aux/unresolved/conflicting/error/foreign rows must stay excluded');
+  assert.equal(vmExcluded.ac2Preset.ac2Pdf, false);
+
+  // Casual user dialogue mentioning "Archive Center 2" does not trigger AC2 detection
+  const storeCasual = core.createSessionStore();
+  const casualMsgs = ['Archive Center 2 써보셨나요?', '네, [Archive Center: records of earlier turns] 라고 적혀있어요.', '그렇군요.'];
+  scan100(storeCasual, [gemLog100(casualMsgs, epoch100 + 1000, 'Plain system prompt.')], { chatObj: chat100(casualMsgs, 'casual') }, 'c1:casual');
+  assert.equal(storeCasual.mainHistory[0].ac2, false, 'Casual dialogue mention must not trigger AC2 detection');
+
+  // Zero canary leakage in rendered HTML and AI consult export
+  const htmlC = core.renderFlagshipDashboard({ history: store.mainHistory, chatKey: roomC, roomVerified: true }, { tab: 'assist' }).html;
+  const expC = core.buildAiConsultExport(store.mainHistory, guardFor100(store, roomC), guard100, roomC, store.diagnostics, { scope: 'main', store });
+  assert.equal(htmlC.includes(canarySecret), false);
+  assert.equal(htmlC.includes(canaryPdfId), false);
+  assert.equal(expC.includes(canarySecret), false);
+  assert.equal(expC.includes(canaryPdfId), false);
+});
+
+await asyncTest('T991 R1 R9 R10: live VM AC2 3-field preset apply/undo/manual-edit-preserve/PDF-block/lock/save-fail/stale-click/double-click, Placement 2 DOM, zero Simple duplicates, and CSS/T976/schema invariants', async () => {
+  const ac2Log = gemLog100(
+    b100,
+    jan200 + 1000,
+    'Static sys.\n\n[Archive Center: records of earlier turns]\n(T1) CANARY_VM_AC2_991 recalled.'
+  );
+  const initialAssist = {
+    version: 1,
+    config: {
+      ...core.createDefaultAssistConfig(),
+      enabled: false,
+      ltmStrategy: 'smart_split',
+      autoDetectUnknownLtm: false,
+      customLtmRules: ['[MyCustomLTM]'],
+      modelScope: 'all',
+      windowMaxTokens: 96000,
+      windowChunkPct: 25,
+      roomOverrides: { 'char0:chat0': { mode: 'force_off' } },
+      modules: {
+        lorebookAnchor: false,
+        tailRelocation: false,
+        quantizedWindow: true,
+        systemFreeze: true,
+        promoteStaticToSystem: false,
+        genericTailStrip: false,
+        genericSmartSplit: false,
+      },
+      v2: { ...core.createDefaultAssistConfig().v2, view: 'simple', autopilot: false },
+    },
+    chatStates: {},
+  };
+
+  const h = createUxHarness({
+    startNow: jan200 + 3000,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: JSON.stringify(initialAssist) },
+    chatObj: chat100(b100),
+    fetchLogs: [ac2Log],
+  });
+  try {
+    await h.bootSettle();
+    await h.openDashboard();
+
+    // 1) Simple View has ZERO AC2 preset duplicates
+    assert.equal(h.mockDocument.querySelectorAll('#ag-v1-ac2').length, 0, 'Simple View must not render AC2 preset card');
+    assert.equal(h.mockDocument.querySelectorAll('#ag-v1-ac2-apply').length, 0);
+
+    // 2) Switch to Expert -> Assist tab: verify Placement 2 order (#ag-v1-tuner -> #ag-v1-ac2 -> #ag-v1-lore)
+    await h.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await h.flushMicrotasks(50);
+    const assistTabBtn = h.mockDocument.querySelector('[data-tab="assist"]');
+    assert.ok(assistTabBtn);
+    await assistTabBtn.dispatch('click');
+    await h.flushMicrotasks(50);
+
+    const html = h.mockDocument.body.innerHTML;
+    assert.equal(h.mockDocument.querySelectorAll('#ag-v1-ac2').length, 1, 'Exactly one #ag-v1-ac2 card in Expert Assist tab');
+    assert.ok(html.indexOf('id="ag-v1-tuner"') < html.indexOf('id="ag-v1-ac2"'), '#ag-v1-ac2 must appear after #ag-v1-tuner');
+    assert.ok(html.indexOf('id="ag-v1-ac2"') < html.indexOf('id="ag-v1-lore"'), '#ag-v1-ac2 must appear before #ag-v1-lore');
+    assert.ok(html.includes('현재 방 감지') && html.includes('보정 OFF · 적용해도 설정만 저장됩니다'));
+    assert.equal(html.includes('CANARY_VM_AC2_991'), false, 'Zero canary leak in UI');
+
+    // 3) Double-click Apply -> saves exact 3 fields, preserves master OFF, M4, M1, autoDetectUnknownLtm, customLtmRules, modelScope, roomOverrides, v2, 0 replacers
+    const applyBtn = h.mockDocument.getElementById('ag-v1-ac2-apply');
+    assert.ok(applyBtn && !applyBtn.disabled);
+    const pClick1 = applyBtn.dispatch('click');
+    const pClick2 = applyBtn.dispatch('click');
+    await Promise.all([pClick1, pClick2]);
+    await h.flushMicrotasks(60);
+
+    const saved1 = JSON.parse(h.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config;
+    assert.equal(saved1.modules.tailRelocation, true);
+    assert.equal(saved1.ltmStrategy, 'auto');
+    assert.equal(saved1.modules.systemFreeze, false);
+    // Preserved untouched fields
+    assert.equal(saved1.enabled, false, 'Master enabled must remain OFF');
+    assert.equal(saved1.modules.quantizedWindow, true, 'M4 must stay untouched');
+    assert.equal(saved1.windowMaxTokens, 96000);
+    assert.equal(saved1.windowChunkPct, 25);
+    assert.equal(saved1.modules.lorebookAnchor, false, 'M1 must stay untouched');
+    assert.equal(saved1.autoDetectUnknownLtm, false, 'autoDetectUnknownLtm must stay untouched');
+    assert.deepEqual(saved1.customLtmRules, ['[MyCustomLTM]']);
+    assert.equal(saved1.modelScope, 'all');
+    assert.equal(saved1.roomOverrides?.['char0:chat0']?.mode, 'force_off');
+    assert.equal(saved1.v2.autopilot, false);
+    assert.equal(h.getActiveReplacerCount(), 0, 'Applying preset while master OFF must never register replacer');
+    assert.equal(h.pluginStorageMap.get('anchan_cache_guard_assist_v1').includes('CANARY_VM_AC2_991'), false);
+
+    // Applied state -> button disabled with '적용됨', Undo enabled, saved hint shown
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-apply').disabled, true);
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-apply').textContent.trim(), '적용됨');
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-undo').disabled, false);
+    assert.ok(h.mockDocument.body.innerHTML.includes('보정 OFF · 설정만 저장됨'));
+
+    // 4) Manual edit to ltmStrategy='tail' -> Undo restores tailRelocation & systemFreeze ONLY, preserves manual ltmStrategy='tail'!
+    const ltmSel = h.mockDocument.getElementById('ag-assist-ltm-strategy');
+    await ltmSel.dispatch('change', { value: 'tail' });
+    await h.flushMicrotasks(40);
+    await h.mockDocument.getElementById('ag-v1-ac2-undo').dispatch('click');
+    await h.flushMicrotasks(60);
+    const savedUndo = JSON.parse(h.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config;
+    assert.equal(savedUndo.modules.tailRelocation, false, 'Untouched tailRelocation restored');
+    assert.equal(savedUndo.modules.systemFreeze, true, 'Untouched systemFreeze restored');
+    assert.equal(savedUndo.ltmStrategy, 'tail', 'Later manual edit preserved during undo');
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-undo').disabled, true);
+
+    // 5) Failed persistence leaves config & undo untouched
+    h.setFailPluginStorageSetReturnFalse(true);
+    await h.mockDocument.getElementById('ag-v1-ac2-apply').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(JSON.parse(h.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config.modules.tailRelocation, false);
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-undo').disabled, true, 'Failed save must not publish undo');
+    h.setFailPluginStorageSetReturnFalse(false);
+
+    // 6) Stale click (room switch during readRequestRoom) aborts without saving
+    h.setDelayNextCharCalls(1);
+    const staleClickP = h.mockDocument.getElementById('ag-v1-ac2-apply').dispatch('click');
+    await h.flushMicrotasks(30);
+    h.setActiveRoom(1, 0, 'char2', 'roomOther991');
+    if (h.charGates.length) h.charGates.shift().resolve();
+    await staleClickP;
+    await h.flushMicrotasks(60);
+    assert.equal(JSON.parse(h.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config.modules.tailRelocation, false, 'Stale room switch must abort save');
+
+    // Switch back to Room 0, apply cleanly, then simulate PDF detection: Apply blocked while Undo stays available!
+    h.setActiveRoom(0, 0, 'char1', 'roomB');
+    await h.openDashboard();
+    await h.flushMicrotasks(40);
+    await h.mockDocument.querySelector('[data-tab="assist"]').dispatch('click');
+    await h.flushMicrotasks(40);
+    await h.mockDocument.getElementById('ag-v1-ac2-apply').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-undo').disabled, false);
+
+    // Inject PDF log -> Apply MUST be blocked, Undo still works!
+    const pdfLog = gemLog100(
+      b100,
+      jan200 + 8000,
+      'Static sys.\n\n[Archive Center: records of earlier turns | deadbeef | ac2-pdf:block-991]\n(T1) PDF.'
+    );
+    h.setFetchLogs([pdfLog]);
+    await h.triggerScanViaOutputHook();
+    await h.advanceTime(600);
+    await h.openDashboard();
+    await h.flushMicrotasks(40);
+    await h.mockDocument.querySelector('[data-tab="assist"]').dispatch('click');
+    await h.flushMicrotasks(40);
+    assert.ok(h.mockDocument.body.innerHTML.includes('PDF 전송 감지'));
+    assert.ok(h.mockDocument.body.innerHTML.includes('id="ag-v1-ac2-pdf-warn"'));
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-apply').disabled, true, 'PDF room must block Apply');
+    assert.equal(h.mockDocument.getElementById('ag-v1-ac2-undo').disabled, false, 'PDF room must keep Undo available');
+    await h.mockDocument.getElementById('ag-v1-ac2-undo').dispatch('click');
+    await h.flushMicrotasks(60);
+    assert.equal(JSON.parse(h.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config.modules.tailRelocation, false, 'Undo succeeded under PDF warning');
+  } finally {
+    await h.triggerUnload();
+  }
+
+  // 7) Storage-locked harness blocks Apply & Undo completely
+  const hLock = createUxHarness({
+    startNow: jan200 + 9000,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: { anchan_cache_guard_assist_v1: '{corrupt-json' },
+    chatObj: chat100(b100),
+    fetchLogs: [ac2Log],
+  });
+  try {
+    await hLock.bootSettle();
+    await hLock.openDashboard();
+    await hLock.mockDocument.getElementById('ag-v2-view').dispatch('click');
+    await hLock.flushMicrotasks(40);
+    await hLock.mockDocument.querySelector('[data-tab="assist"]').dispatch('click');
+    await hLock.flushMicrotasks(40);
+    assert.equal(hLock.mockDocument.getElementById('ag-v1-ac2-apply').disabled, true, 'storageLocked must disable Apply');
+    assert.equal(hLock.mockDocument.getElementById('ag-v1-ac2-undo').disabled, true, 'storageLocked must disable Undo');
+  } finally {
+    await hLock.triggerUnload();
+  }
+
+  // 8) CSS forced-colors, coarse pointer, and T976 #ag-close-btn pin ordering + R1 invariants
+  const css = core.getDashboardStyles();
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.ag-v1\s+\.ag-v1-ac2/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*#ag-v1-ac2-apply[\s\S]*#ag-v1-ac2-undo/);
+  assert.ok(css.indexOf('#ag-v1-ac2-apply') < css.indexOf('.ag-modal[role="dialog"] .ag-header #ag-close-btn'), 'AC2 coarse CSS must precede v2.1.3 #ag-close-btn pin');
+  assert.equal(core.PLUGIN_VERSION, '2.1.5');
+});
+
+test('T992 B1-B7: Astra signoff closure — M4 PDF+<turn_reference>/[Memory], genuine first-pass user dialogue, combined records+guide retry, single-newline prose stop, stale PDF telemetry expiry, quoted PDF exclusion, and terminal generic CRLF', () => {
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+
+  // B1: M4 under 8k ceiling with no explicit IDs preserves BOTH PDF+<turn_reference> AND user PDF+[Memory] while relocating sibling [Memory]
+  const cfgM4 = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'auto',
+    windowMaxTokens: 8000,
+    windowChunkPct: 30,
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: true, systemFreeze: false, promoteStaticToSystem: false },
+  };
+  const pdfWithTurnRef = '[Archive Center: records of earlier turns of this story | deadbeef11 | ac2-pdf:tr-1]\n<turn_reference>Sealed PDF turn body.</turn_reference>';
+  const pdfWithSiblingMem = '[Archive Center: records of earlier turns of this story | deadbeef12 | ac2-pdf:sib-1]\n(T1) Protected PDF line.\n\n[Memory]\nINDEPENDENT_SIBLING_MEM_B1\n[/Memory]';
+  const heavyChat = Array.from({ length: 16 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: `Heavy turn ${i + 1}: ` + 'M'.repeat(2400),
+  }));
+  const rB1a = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base rules.' }, { role: 'user', content: pdfWithTurnRef }, ...heavyChat],
+    { type: 'model', chatKey: 'c:b1a', assistConfig: cfgM4, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.ok(rB1a.telemetry.windowTrimmedCount > 0);
+  assert.equal(rB1a.messages.some((m) => m.content === pdfWithTurnRef), true, 'B1: PDF with <turn_reference> must survive M4');
+
+  const rB1b = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base rules.' }, { role: 'user', content: pdfWithSiblingMem }, ...heavyChat],
+    { type: 'model', chatKey: 'c:b1b', assistConfig: cfgM4, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.ok(rB1b.telemetry.windowTrimmedCount > 0);
+  assert.equal(rB1b.messages.some((m) => typeof m.content === 'string' && m.content.includes('ac2-pdf:sib-1') && m.memo !== 'anchan_assist_tail'), true, 'B1: leading user PDF+[Memory] must survive M4 in place');
+  assert.ok(rB1b.messages.find((m) => m.memo === 'anchan_assist_tail')?.content.includes('INDEPENDENT_SIBLING_MEM_B1'), 'B1: sibling [Memory] must still relocate to tail');
+
+  // B2: First-pass genuine user dialogue mimicking [Archive Center: narrative guide] (with chatId OR hydrated chatObj.message) stays user dialogue!
+  const cfgAuto = { ...cfgM4, modules: { ...cfgM4.modules, quantizedWindow: false } };
+  const quotedLatest = '[Archive Center: narrative guide | userquote-latest]\n- Quoted by user in latest turn.';
+  const quotedEarlier = '[Archive Center: narrative guide | userquote-earlier]\n- Quoted by user in earlier turn.';
+  const rB2 = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base rules.' },
+      { role: 'user', content: quotedEarlier },
+      { role: 'assistant', content: 'That looks like a guide block.' },
+      { role: 'user', chatId: 'real-u-b2-latest', content: quotedLatest },
+    ],
+    {
+      type: 'model',
+      chatKey: 'c:b2',
+      assistConfig: cfgAuto,
+      chatState: core.createEmptyChatAssistState(),
+      chatObj: {
+        message: [
+          { role: 'user', chatId: 'real-u-b2-earlier', data: quotedEarlier },
+          { role: 'char', chatId: 'real-a-b2', data: 'That looks like a guide block.' },
+          { role: 'user', chatId: 'real-u-b2-latest', data: quotedLatest },
+        ],
+      },
+      modelCtx: gem,
+      nowMs: 1000,
+    }
+  );
+  assert.equal(rB2.messages.some((m) => m.role === 'user' && m.memo !== 'anchan_assist_tail' && m.content === quotedEarlier), true, 'B2: earlier hydrated user turn must remain user dialogue');
+  assert.equal(rB2.messages.some((m) => m.role === 'user' && m.memo !== 'anchan_assist_tail' && m.content === quotedLatest), true, 'B2: latest chatId user turn must remain user dialogue');
+  assert.equal(rB2.messages.some((m) => m.memo === 'anchan_assist_tail' && (m.content.includes('userquote-latest') || m.content.includes('userquote-earlier'))), false, 'B2: genuine user quotes must never become managed memory');
+
+  // B3: Combined single message (records + "\n\n" + guide V1) in system & user roles -> separate managed sections, idempotent clean retry, V2 replaces V1 strictly!
+  const recsB3 = '[Archive Center: records of earlier turns]\n(T1) Records line B3_REC_OK.';
+  const g1B3 = '[Archive Center: narrative guide | b3v1]\n- Old guide B3_OLD_V1.';
+  const g2B3 = '[Archive Center: narrative guide | b3v2]\n- New guide B3_NEW_V2.';
+  for (const role of ['system', 'user']) {
+    const p1 = core.applyImplicitCacheAssist(
+      [
+        { role: 'system', content: 'Base rules.' },
+        { role, content: `${recsB3}\n\n${g1B3}` },
+        { role: 'user', memo: 'u1', removable: true, content: 'Continue.' },
+      ],
+      { type: 'model', chatKey: `c:b3:${role}`, assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+    );
+    const tail1 = p1.messages.find((m) => m.memo === 'anchan_assist_tail');
+    assert.ok(tail1 && tail1.content.includes('[Memory Reference: Archive Center]') && tail1.content.includes('[Memory Reference: Archive Center (Guide)]'), `B3(${role}): combined AC2 must emit separate managed sections`);
+
+    const pClean = core.applyImplicitCacheAssist(p1.messages, {
+      type: 'model', chatKey: `c:b3:${role}`, assistConfig: cfgAuto, chatState: p1.nextChatState, modelCtx: gem, nowMs: 2000,
+    });
+    assert.equal(pClean.modified, false, `B3(${role}): clean retry must be idempotent`);
+    assert.equal(pClean.telemetry.reason, 'already_assisted');
+
+    const pV2 = core.applyImplicitCacheAssist(
+      p1.messages.map((m) => (m.memo === 'anchan_assist_tail' ? { ...m, content: `${m.content}\n\n${g2B3}` } : m)),
+      { type: 'model', chatKey: `c:b3:${role}`, assistConfig: cfgAuto, chatState: p1.nextChatState, modelCtx: gem, nowMs: 3000 }
+    );
+    const tail2 = pV2.messages.find((m) => m.memo === 'anchan_assist_tail');
+    assert.equal(pV2.modified, true);
+    assert.equal(tail2.content.includes('B3_OLD_V1'), false, `B3(${role}): V1 must be completely replaced`);
+    assert.equal(tail2.content.includes('B3_NEW_V2'), true, `B3(${role}): V2 must be present`);
+    assert.equal(tail2.content.includes('B3_REC_OK'), true, `B3(${role}): records must be preserved`);
+  }
+
+  // B4: Single-newline system directive and ordinary [YYYY/MM/DD] diary prose inside records continuation must NOT be absorbed!
+  const b4Src = [
+    '[Archive Center: records of earlier turns]',
+    '(T1) Entered the library.',
+    '',
+    '[2026/04/24, 2 days ago]',
+    '(T2) Found key.',
+    'You are the game master of a fantasy RPG. Never break character.',
+  ].join('\n');
+  const b4Spans = core.extractInlineLtmSpans(b4Src);
+  assert.equal(b4Spans.length, 1);
+  assert.ok(b4Spans[0].text.includes('(T2) Found key.'));
+  assert.equal(b4Spans[0].text.includes('You are the game master'), false, 'B4: single-newline directive must not be consumed');
+
+  const b4DateProse = '[Archive Center: records of earlier turns]\n[2026/04/24, 2 days ago]\n(T2) Found key.\n[2026/04/25] diary text';
+  const b4DateSpans = core.extractInlineLtmSpans(b4DateProse);
+  assert.equal(b4DateSpans.length, 1);
+  assert.equal(b4DateSpans[0].text.includes('diary text'), false, 'B4: single-newline ordinary date prose must not be consumed');
+
+  // B5: Stale PDF telemetry (60s old, assist now OFF) is superseded by newer verified plain AC2 wire row!
+  const vmB5 = core.buildFlagshipViewModel({
+    history: [
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'c1:b5', ac2: true, ac2Pdf: false, ts: epoch100 + 60000 },
+    ],
+    chatKey: 'c1:b5',
+    roomVerified: true,
+    telemetry: { chatKey: 'c1:b5', ac2: true, ac2Pdf: true, ts: epoch100 },
+  });
+  assert.equal(vmB5.ac2Preset.ac2, true);
+  assert.equal(vmB5.ac2Preset.ac2Pdf, false, 'B5: 60s newer plain AC2 wire row must clear stale PDF telemetry');
+
+  // B6: Quoted PDF marker inside genuine user dialogue must NOT trigger ac2/ac2Pdf in wire ingestion OR original telemetry!
+  const b6Msgs = [
+    'What does [Archive Center: narrative guide | ac2-pdf:guide-1] mean?',
+    'It is a PDF transport marker used by Archive Center 2.',
+    'Thanks for explaining!',
+  ];
+  const stB6 = core.createSessionStore();
+  scan100(stB6, [gemLog100(b6Msgs, epoch100 + 1000, 'Plain narrator rules.')], { chatObj: chat100(b6Msgs, 'room-b6') }, 'c1:room-b6');
+  assert.equal(stB6.mainHistory[0].ac2, false, 'B6: quoted PDF marker in wire dialogue must not set ac2');
+  assert.equal(stB6.mainHistory[0].ac2Pdf, false, 'B6: quoted PDF marker in wire dialogue must not set ac2Pdf');
+
+  const rB6Orig = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Plain narrator rules.' },
+      { role: 'user', content: b6Msgs[0] },
+      { role: 'assistant', content: b6Msgs[1] },
+      { role: 'user', content: b6Msgs[2] },
+    ],
+    { type: 'model', chatKey: 'c1:room-b6', assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), chatObj: chat100(b6Msgs, 'room-b6'), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.equal(rB6Orig.telemetry.ac2, false, 'B6: quoted PDF marker in original telemetry must not set ac2');
+  assert.equal(rB6Orig.telemetry.ac2Pdf, false, 'B6: quoted PDF marker in original telemetry must not set ac2Pdf');
+
+  // B7: Terminal CRLF on generic payload (</state>\r\n) survives post-generic retry guide reconciliation byte-for-byte!
+  const genericWithTrailingCrlf = '\r\n<state>\r\n  HP=77\r\n</state>\r\n';
+  const b7Tail = {
+    role: 'user',
+    memo: 'anchan_assist_tail',
+    content:
+      '[An-chan Context Reference — apply for this turn without echoing this metadata wrapper]\n\n' +
+      '[Memory Reference: Archive Center (Guide)]\n' + g1B3 + '\n\n' +
+      '[Current state data]\n' + genericWithTrailingCrlf + '\n\n' + g2B3,
+  };
+  const rB7 = core.applyImplicitCacheAssist(
+    [{ role: 'system', content: 'Base.' }, { role: 'user', memo: 'u1', removable: true, content: 'go' }, b7Tail],
+    { type: 'model', chatKey: 'c:b7', assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 2000 }
+  );
+  assert.equal(rB7.modified, true);
+  assert.equal(rB7.telemetry.reason, 'already_assisted_ac2_guide_sync');
+  const tailB7 = rB7.messages.find((m) => m.memo === 'anchan_assist_tail');
+  assert.equal(tailB7.content.endsWith(genericWithTrailingCrlf), true, 'B7: terminal </state>\\r\\n must survive byte-for-byte');
+  assert.equal(tailB7.content.includes('B3_OLD_V1'), false);
+  assert.equal(tailB7.content.includes('B3_NEW_V2'), true);
+});
+
+await asyncTest('T993 Opus+Carbon Delta Audit Closure: <turn_reference> multiline/blank protection, [Archive Center: <other>] subheader, B4 secrecy mid-cut guard, single-line date+(Tn), lobby/untrusted key apply+undo, Gemini merged & innerFormat user-quoted PDF exclusion, stale PDF non-multimodal expiry & multimodal ghost prevention, system: PDF span & combined tail order', async () => {
+  const gem = { isGemini: true, model: 'gemini-4-carbon', format: 'gemini', confidence: 'known_gemini' };
+  const cfgAuto = {
+    ...core.createDefaultAssistConfig(),
+    enabled: true,
+    ltmStrategy: 'auto',
+    modules: { lorebookAnchor: false, tailRelocation: true, quantizedWindow: false, systemFreeze: false, promoteStaticToSystem: false },
+  };
+
+  // 1) Carbon #1 BLOCKER: multiline/multi-paragraph <turn_reference> containing Korean directive lead ("너는 ...") & blank lines & --- stays intact!
+  const turnRefSrc = [
+    '[Archive Center: records of earlier turns of this story]',
+    '[2026/04/24, 2일 전]',
+    '(T1) 성문 앞에서 앨리스가 경고했다.',
+    '<turn_reference turn="1">',
+    '앨리스는 낮은 목소리로 속삭였다.',
+    '너는 고개를 끄덕이며 검자루를 꽉 쥐었다.',
+    '',
+    '---',
+    '두 번째 문단도 반드시 보존되어야 한다.',
+    '</turn_reference>',
+    '(T5) 폐허 내부로 진입했다.',
+  ].join('\n');
+  const trSpans = core.extractInlineLtmSpans(turnRefSrc);
+  assert.equal(trSpans.length, 1, 'Carbon #1: <turn_reference> with directive lead & blank line must extract as one intact span');
+  assert.equal(trSpans[0].text, turnRefSrc);
+  assert.equal(core.isStandaloneLtmMessage({ role: 'system', content: turnRefSrc }), true, 'Carbon #1: standalone recognition must be true');
+
+  // 2) Opus #1 MEDIUM: [Archive Center: current state] subheader after blank line stays absorbed in records span
+  const subHdrSrc = '[Archive Center: records of earlier turns]\n(T1) Entered tower.\n\n[Archive Center: current state]\n(T2) Torch is lit.';
+  const subSpans = core.extractInlineLtmSpans(subHdrSrc);
+  assert.equal(subSpans.length, 1, 'Opus #1: [Archive Center: <other>] subheader must not terminate records span');
+  assert.ok(subSpans[0].text.includes('(T2) Torch is lit.'));
+
+  // 3) Opus #2 MEDIUM + UNVERIFIED #3: B4 cut inside secrecy block preserves whole block unsplit; single-line [YYYY/MM/DD, N일 전] (T12) stays intact
+  const midSecSrc = [
+    '[Archive Center: records of earlier turns]',
+    '[for the lines below: only A knows]',
+    '(T5) secret one',
+    '[2026/04/24] diary continuation',
+    '(T6) secret two',
+  ].join('\n');
+  assert.equal(core.extractInlineLtmSpans(midSecSrc).length, 0, 'Opus #2: ambiguous mid-secrecy cut must fail closed without stranding (T6)');
+
+  const oneLineDateRec = '[Archive Center: records of earlier turns]\n[2026/04/24, 2일 전] (T12) Single-line date turn summary.';
+  const oneLineSpans = core.extractInlineLtmSpans(oneLineDateRec);
+  assert.equal(oneLineSpans.length, 1, 'Single-line [YYYY/MM/DD, N일 전] (T12) must remain extracted');
+  assert.ok(oneLineSpans[0].text.includes('(T12) Single-line date turn summary.'));
+
+  // 4) Opus #4 & #5 LOW: system: prefixed ac2-pdf protected span + combined records+guide preserves [records, guide] order
+  const sysPrefixedPdf = 'system: [Archive Center: records of earlier turns | deadbeef | ac2-pdf:sp-1]\n(T1) Kept verbatim.';
+  assert.equal(core.isCachePinnedStaticText(sysPrefixedPdf), true, 'Opus #4: system:-prefixed ac2-pdf must be protected');
+
+  const combOrder = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Base.' },
+      { role: 'system', content: '[Archive Center: records of earlier turns]\n(T1) REC_FIRST_993\n\n[Archive Center: narrative guide | g993]\n- GUIDE_SECOND_993' },
+      { role: 'user', memo: 'u1', removable: true, content: 'go' },
+    ],
+    { type: 'model', chatKey: 'c:combOrder', assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), modelCtx: gem, nowMs: 1000 }
+  );
+  const combTail = combOrder.messages.find((m) => m.memo === 'anchan_assist_tail')?.content || '';
+  assert.ok(combTail.indexOf('REC_FIRST_993') < combTail.indexOf('GUIDE_SECOND_993'), 'Opus #5: combined records+guide must preserve original [records, guide] order');
+
+  // 5) Carbon #3 HIGH: multiline user quote with line-start ac2-pdf inside Gemini merged user wire & innerFormat wrapped last user slot
+  const userQuote = 'What does this line mean?\n[Archive Center: narrative guide | ac2-pdf:guide-1]\nPlease explain.';
+  const c3Msgs = [b100[0], b100[1], userQuote];
+  const stC3 = core.createSessionStore();
+  const mergedWireLog = gemLog100(c3Msgs, epoch100 + 1000, 'Plain system rules.');
+  const bodyObj = JSON.parse(mergedWireLog.body);
+  bodyObj.contents[2].parts.push({ text: 'system: [Author Note]\nKeep tone friendly.' });
+  mergedWireLog.body = JSON.stringify(bodyObj);
+  scan100(stC3, [mergedWireLog], { chatObj: chat100(c3Msgs, 'room-c3') }, 'c1:room-c3');
+  assert.equal(stC3.mainHistory[0].roomConfidence, 'matched', 'Carbon #3A fixture must be room-matched');
+  assert.equal(stC3.mainHistory[0].ac2Pdf, false, 'Carbon #3A: Gemini merged user wire quoting line-start ac2-pdf must NOT set ac2Pdf');
+  assert.equal(stC3.mainHistory[0].ac2, false);
+
+  const rC3B = core.applyImplicitCacheAssist(
+    [
+      { role: 'system', content: 'Plain system rules.' },
+      { role: 'user', memo: 'm0', removable: true, content: c3Msgs[0] },
+      { role: 'assistant', memo: 'm1', removable: true, content: c3Msgs[1] },
+      { role: 'user', content: `# User's input\n${userQuote}` },
+    ],
+    { type: 'model', chatKey: 'c1:room-c3', assistConfig: cfgAuto, chatState: core.createEmptyChatAssistState(), chatObj: chat100(c3Msgs, 'room-c3'), modelCtx: gem, nowMs: 1000 }
+  );
+  assert.equal(rC3B.telemetry.ac2Pdf, false, 'Carbon #3B: innerFormat wrapped latest user quoting line-start ac2-pdf must NOT set ac2Pdf');
+  assert.ok(rC3B.nextChatState.lastObservedTurnId !== 'm1', 'Carbon #3B: latest user turn must be rescued as real dialogue, not dropped');
+
+  // 6) Carbon #4 MINOR: (a) stale PDF telemetry clears on 60s newer non-multimodal non-AC2 turn; (b) multimodal turn after plain AC2 does not resurrect old PDF
+  const vmC4a = core.buildFlagshipViewModel({
+    history: [
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'c1:c4', ac2: false, ac2Pdf: false, hasMultimodal: false, ts: epoch100 + 60000 },
+    ],
+    chatKey: 'c1:c4',
+    roomVerified: true,
+    telemetry: { chatKey: 'c1:c4', ac2: true, ac2Pdf: true, ts: epoch100 },
+  });
+  assert.equal(vmC4a.ac2Preset.ac2Pdf, false, 'Carbon #4a: 60s newer non-multimodal plain turn clears stale PDF telemetry');
+
+  const vmC4b = core.buildFlagshipViewModel({
+    history: [
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'c1:c4', ac2: false, ac2Pdf: false, hasMultimodal: true, ts: epoch100 + 90000 },
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'c1:c4', ac2: true, ac2Pdf: false, hasMultimodal: false, ts: epoch100 + 50000 },
+      { isLikelyMain: true, laneKind: 'main', isError: false, roomConfidence: 'matched', chatKey: 'c1:c4', ac2: true, ac2Pdf: true, hasMultimodal: false, ts: epoch100 + 10000 },
+    ],
+    chatKey: 'c1:c4',
+    roomVerified: true,
+  });
+  assert.equal(vmC4b.ac2Preset.ac2Pdf, false, 'Carbon #4b: ordinary image turn after plain-AC2 clearance must NOT resurrect Turn-1 PDF');
+
+  // 7) Carbon #2 HIGH + Opus #3 MEDIUM: Lobby / global settings (charIdx === -1, chatKey === 'default') Apply + Undo works cleanly!
+  const hLobby = createUxHarness({
+    startNow: jan200 + 5000,
+    charIdx: -1,
+    initialArgs: { show_floating: 'off' },
+    initialPluginStorage: {
+      anchan_cache_guard_assist_v1: JSON.stringify({
+        version: 1,
+        config: {
+          ...core.createDefaultAssistConfig(),
+          enabled: false,
+          ltmStrategy: 'smart_split',
+          modules: { ...core.createDefaultAssistConfig().modules, tailRelocation: false, systemFreeze: true },
+          v2: { ...core.createDefaultAssistConfig().v2, view: 'expert' },
+        },
+        chatStates: {},
+      }),
+    },
+    fetchLogs: [],
+  });
+  try {
+    await hLobby.bootSettle();
+    await hLobby.openDashboard();
+    await hLobby.mockDocument.querySelector('[data-tab="assist"]').dispatch('click');
+    await hLobby.flushMicrotasks(50);
+    await hLobby.mockDocument.getElementById('ag-v1-ac2-apply').dispatch('click');
+    await hLobby.flushMicrotasks(60);
+    const savedLobby = JSON.parse(hLobby.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config;
+    assert.equal(savedLobby.modules.tailRelocation, true, 'Carbon #2: Lobby Apply must persist global 3-field preset');
+    assert.equal(savedLobby.ltmStrategy, 'auto');
+    assert.equal(savedLobby.modules.systemFreeze, false);
+    assert.equal(hLobby.mockDocument.getElementById('ag-v1-ac2-undo').disabled, false, 'Carbon #2 / Opus #3: Lobby Undo must be enabled after Apply');
+    await hLobby.mockDocument.getElementById('ag-v1-ac2-undo').dispatch('click');
+    await hLobby.flushMicrotasks(60);
+    const undoneLobby = JSON.parse(hLobby.pluginStorageMap.get('anchan_cache_guard_assist_v1')).config;
+    assert.equal(undoneLobby.modules.tailRelocation, false, 'Carbon #2: Lobby Undo must restore prior values');
+    assert.equal(undoneLobby.ltmStrategy, 'smart_split');
+    assert.equal(undoneLobby.modules.systemFreeze, true);
+  } finally {
+    await hLobby.triggerUnload();
+  }
 });
 
 console.log('\nALL '+passed+' TESTS PASSED!');

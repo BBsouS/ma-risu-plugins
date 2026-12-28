@@ -1,7 +1,7 @@
 //@name anchan_cache_guard
 //@display-name 캐시 감시관 안쨩 (An-chan Cache Guard)
 //@api 3.0
-//@version 2.1.4
+//@version 2.1.5
 //@update-url https://raw.githubusercontent.com/BBsouS/ma-risu-plugins/main/anchan-cache-guard.js
 //@link https://github.com/BBsouS/ma-risu-plugins GitHub
 //@arg show_floating string 플로팅 안쨩 머리 위젯 표시 (on / off, 기본 on)
@@ -15,7 +15,7 @@
 //@arg ttl_alarm string 캐시 만료 임박 알람 (on / off / 45s / 60s / 90s, 기본 on)
 
 /**
- * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.4
+ * 캐시 감시관 안쨩 (An-chan Cache Guard) v2.1.5
  *
  * Copyright (c) 2026 BBsouS. All Rights Reserved.
  * [이용 약관] 아카라이브 AI 채팅 채널(https://arca.live/b/characterai) 이용자의 개인적·비상업적 사용 및 개인 수정만 허용합니다.
@@ -44,7 +44,7 @@
   'use strict';
 
   const PLUGIN_ID = 'anchan_cache_guard';
-  const PLUGIN_VERSION = '2.1.4';
+  const PLUGIN_VERSION = '2.1.5';
   const STORAGE_KEY_DEVICE = 'anchan_cache_guard_device_v3';
   const STORAGE_KEY_ASSIST = 'anchan_cache_guard_assist_v1';
   const STORAGE_KEY_DIAG_MODE = 'anchan_diag_llm_mode_v1';
@@ -9056,6 +9056,9 @@
             entry.bardWiki = req.segments.some((s) => containsBardWikiMaterial(s.text));
             entry.bardWikiProtected = req.segments.some((s) => protectsBardWikiFragment(s.text));
             entry.bardWikiStrict = req.segments.some((s, idx) => isStrictBardWikiWireSegment(s, idx, req.segments, opts?.chatObj));
+            const ac2CleanWire = !isTruncatedRawOnly && !entry.bodyTruncated;
+            entry.ac2Pdf = ac2CleanWire && req.segments.some((s) => containsAc2PdfWireSegment(s, opts?.chatObj));
+            entry.ac2 = ac2CleanWire && (entry.ac2Pdf || req.segments.some((s) => containsAc2WireSegment(s, opts?.chatObj)));
             entry.genericPre = observeGenericWire(store, safeChatKey, entry, req, opts);
           }
           addedMain++;
@@ -10544,6 +10547,42 @@
     return updateTunerSettings(config, undo, true);
   }
 
+  const AC2_PRESET_TARGETS = Object.freeze({
+    tailRelocation: true,
+    ltmStrategy: 'auto',
+    systemFreeze: false,
+  });
+
+  function deriveAc2PresetChanges(config) {
+    const cfg = normalizeAssistConfig(config);
+    const changes = [];
+    for (const key of ['tailRelocation', 'ltmStrategy', 'systemFreeze']) {
+      const before = readTunerSetting(cfg, key);
+      const after = AC2_PRESET_TARGETS[key];
+      if (before !== after) changes.push({ key, before, after });
+    }
+    return changes;
+  }
+
+  function updateAc2PresetSettings(config, record, reverting) {
+    const allowedChanges = (record?.changes || []).filter(
+      (item) =>
+        item &&
+        Object.hasOwn(AC2_PRESET_TARGETS, item.key) &&
+        AC2_PRESET_TARGETS[item.key] === item.after &&
+        item.before !== item.after
+    );
+    return updateTunerSettings(config, { changes: allowedChanges }, reverting);
+  }
+
+  function applyAc2PresetConfig(config, plan) {
+    return updateAc2PresetSettings(config, plan, false);
+  }
+
+  function undoAc2PresetConfig(config, undo) {
+    return updateAc2PresetSettings(config, undo, true);
+  }
+
   function createEmptyChatAssistState() {
     return {
       updatedAt: 0,
@@ -11963,8 +12002,101 @@
     return parsed;
   }
 
+  const AC2_DATE_HEADER_RE = /^\[\d{4}\/\d{1,2}\/\d{1,2}(?:,\s*(?:\d+일\s*전|\d+\s+days?\s+ago))?\][ \t]*(?:\r?\n|$)/i;
+  const AC2_DATE_PROSE_LINE_RE =
+    /^\[\d{4}\/\d{1,2}\/\d{1,2}(?:,\s*(?:\d+일\s*전|\d+\s+days?\s+ago))?\][ \t]+(?!(?:-\s*)?(?:\(T\d+\b|\[T\d+\b|<turn_reference\b|\[for\s+the\s+lines\s+below\b))\S/i;
+  const AC2_SECRECY_HEADER_RE = /(?:^|\r?\n)[ \t]*\[for\s+the\s+lines\s+below\b[^\r\n\]]*\]/i;
+  const AC2_STRUCTURAL_HEADER_RE =
+    /(?:^|\r?\n)[ \t]*(?:system:[ \t]*)?\[Archive\s*Center:\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)[^\r\n\]]*\]/i;
+  const AC2_STRUCTURAL_PDF_HEADER_RE =
+    /(?:^|\r?\n)[ \t]*(?:system:[ \t]*)?\[Archive\s*Center:\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)[^\r\n\]]*\|\s*ac2-pdf:[a-z0-9-]+\s*\]/i;
+
   function hasAc2PdfTransportMarker(text) {
-    return /\[Archive\s*Center:\s*records\s+of\s+earlier\s+turns[^\r\n\]]*\|\s*ac2-pdf:[a-z0-9-]+\s*\]/i.test(String(text || ''));
+    return /\[Archive\s*Center:\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)[^\r\n\]]*\|\s*ac2-pdf:[a-z0-9-]+\s*\]/i.test(String(text || ''));
+  }
+
+  function hasStructuralAc2PdfHeader(text) {
+    return AC2_STRUCTURAL_PDF_HEADER_RE.test(String(text || ''));
+  }
+
+  function stripLineBoundedSubstring(haystack, needle) {
+    if (!haystack || !needle) return haystack;
+    let out = haystack;
+    let from = 0;
+    while (from <= out.length - needle.length) {
+      const idx = out.indexOf(needle, from);
+      if (idx < 0) break;
+      const end = idx + needle.length;
+      if ((idx === 0 || out[idx - 1] === '\n') && (end === out.length || out[end] === '\n')) {
+        out = out.slice(0, idx) + out.slice(end);
+        from = idx;
+      } else {
+        from = idx + 1;
+      }
+    }
+    return out;
+  }
+
+  function stripChatObjDialogueSpans(text, chatObj) {
+    const norm = String(text || '').replace(/\r\n?/g, '\n');
+    if (!norm || !chatObj || !Array.isArray(chatObj.message)) return norm;
+    let allBeforeIdx = -1;
+    for (let i = 0; i < chatObj.message.length; i++) {
+      if (chatObj.message[i]?.disabled === 'allBefore') allBeforeIdx = i;
+    }
+    const needles = [];
+    for (let i = 0; i < chatObj.message.length; i++) {
+      const m = chatObj.message[i];
+      if (!m || typeof m.data !== 'string') continue;
+      if (m.disabled === true || m.disabled === 'allBefore' || (allBeforeIdx >= 0 && i < allBeforeIdx) || m.isComment === true) continue;
+      const d = m.data.replace(/\r\n?/g, '\n').trim();
+      if (d.length >= 6) needles.push(d);
+    }
+    if (needles.length === 0) return norm;
+    needles.sort((a, b) => b.length - a.length);
+    let residual = norm;
+    for (const d of needles) {
+      residual = stripLineBoundedSubstring(residual, d);
+    }
+    return residual;
+  }
+
+  function isMatchedChatObjDialogueText(text, chatObj) {
+    if (!chatObj || !Array.isArray(chatObj.message)) return false;
+    const norm = String(text || '').replace(/\r\n?/g, '\n').trim();
+    if (!norm) return false;
+    for (const m of chatObj.message) {
+      if (m && typeof m.data === 'string' && m.data.replace(/\r\n?/g, '\n').trim() === norm) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function containsAc2PdfWireSegment(seg, chatObj) {
+    const text = typeof seg?.text === 'string' ? seg.text : '';
+    if (!text || !hasStructuralAc2PdfHeader(text)) return false;
+    const role = String(seg?.role || '');
+    if (role === 'model' || role === 'assistant') return false;
+    if (role && role !== 'system') {
+      if (isMatchedChatObjDialogueText(text, chatObj)) return false;
+      const residual = stripChatObjDialogueSpans(text, chatObj);
+      if (!hasStructuralAc2PdfHeader(residual)) return false;
+    }
+    return true;
+  }
+
+  function containsAc2WireSegment(seg, chatObj) {
+    const text = typeof seg?.text === 'string' ? seg.text : '';
+    if (!text || !AC2_STRUCTURAL_HEADER_RE.test(text)) return false;
+    const role = String(seg?.role || '');
+    if (role === 'model' || role === 'assistant') return false;
+    if (containsAc2PdfWireSegment(seg, chatObj)) return true;
+    const target = role && role !== 'system' ? stripChatObjDialogueSpans(text, chatObj) : text;
+    if (!target || !AC2_STRUCTURAL_HEADER_RE.test(target)) return false;
+    return extractInlineLtmSpans(target).some(
+      (sp) => sp && (sp.label === 'Archive Center' || sp.label === 'Archive Center (Guide)')
+    );
   }
 
   function extractProtectedStaticSpans(text) {
@@ -11983,14 +12115,15 @@
         spans.push({ start: m.index, end: m.index + m[0].length });
       }
     }
-    // Archive Center 2 v1.5.0 PDF 전송 블록이 system[0] 중간에 삽입된 경우에도 섹션 전체 보호
-    const ac2PdfRe = /(?:^|\n)([ \t]*\[Archive\s*Center:\s*records\s+of\s+earlier\s+turns[^\r\n\]]*\|\s*ac2-pdf:[a-z0-9-]+\s*\])/gi;
+    // Archive Center 2 PDF 전송 블록(records / narrative guide, optional system: prefix)이 system[0] 중간에 삽입된 경우에도 섹션 전체 보호 (<turn_reference> 내부 허용)
+    const ac2PdfRe =
+      /(?:^|\r?\n)([ \t]*(?:system:[ \t]*)?\[Archive\s*Center:\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)[^\r\n\]]*\|\s*ac2-pdf:[a-z0-9-]+\s*\])/gi;
     let pm;
     while ((pm = ac2PdfRe.exec(s)) !== null) {
       const start = pm.index + (pm[0].length - pm[1].length);
       const afterHead = pm.index + pm[0].length;
       const tail = s.slice(afterHead);
-      const nextStop = tail.match(/\n(?=(?:#{1,4}\s+|\[(?:LIBRA|HAYAKU|GRADIA|Memory|FLASHBACK|VERBATIM|An-chan|Archive\s*Center)\b|<[A-Za-z가-힣_][A-Za-z0-9가-힣 _-]*>))/i);
+      const nextStop = tail.match(/\r?\n(?=(?:#{1,4}\s+|\[(?:LIBRA|HAYAKU|GRADIA|Memory|FLASHBACK|VERBATIM|An-chan|Archive\s*Center)\b|<(?!turn_reference\b|char>|user>|bot>)[A-Za-z가-힣_][A-Za-z0-9가-힣 _-]*>))/i);
       const end = nextStop ? afterHead + nextStop.index : s.length;
       spans.push({ start, end });
     }
@@ -12000,13 +12133,9 @@
   function isCachePinnedStaticText(text) {
     const trimmed = String(text || '').trim();
     if (!trimmed) return false;
-    // Archive Center 2 v1.5.0 PDF 전송 블록은 bodyIntercepter가 markedText 원문 그대로 PDF로 치환해야 하므로 원형 보존
-    if (/^\[Archive\s*Center:\s*records\s+of\s+earlier\s+turns[^\r\n\]]*\|\s*ac2-pdf:[a-z0-9-]+\s*\]/i.test(trimmed)) {
-      return true;
-    }
     const protectedSpans = extractProtectedStaticSpans(trimmed);
     if (protectedSpans.length > 0) {
-      // 닫힌 보호 스팬 뒤에 다른 동적 LTM이 이어져 있으면 전체를 스킵하지 않고 2B 인라인 추출이 보호 스팬만 피해 처리하도록 false 반환!
+      // 닫힌 보호 스팬(또는 ac2-pdf 전송 스팬) 뒤에 다른 동적 LTM이 이어져 있으면 전체를 스킵하지 않고 2B 인라인 추출이 보호 스팬만 피해 처리하도록 false 반환!
       return !removeSpansPreservingSeam(trimmed, protectedSpans).trim();
     }
     // 닫힘 태그가 없는 단독 캐시 정적 헤더 폴백
@@ -12145,14 +12274,51 @@
       if (items.length > 0) return items;
     }
 
-    // 3) Archive Center 2 records of earlier turns
+    // 3) Archive Center 2 records of earlier turns (공유 비밀 블록은 불가분 원자화, 날짜 그룹 헤더는 하위 레코드와 결합)
     if (kind === 'ac2_lines' || (kind === 'auto' && /^\[Archive\s*Center:\s*records\s+of\s+earlier\s+turns\b/i.test(raw))) {
+      if (AC2_SECRECY_HEADER_RE.test(raw)) {
+        return [raw];
+      }
       const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+      const hasDateHeaders = lines.slice(1).some((ln) => AC2_DATE_HEADER_RE.test(ln.trim()));
       const items = [];
       let cur = [];
+      let inTurnRef = false;
       for (let i = 1; i < lines.length; i++) {
         const ln = lines[i];
         const t = ln.trim();
+        if (inTurnRef) {
+          cur.push(ln);
+          if (/<\/turn_reference>/i.test(t)) inTurnRef = false;
+          continue;
+        }
+        const opensTurnRef = /<turn_reference\b/i.test(t) && !/<\/turn_reference>/i.test(t);
+        if (hasDateHeaders) {
+          if (AC2_DATE_HEADER_RE.test(t)) {
+            if (cur.length > 0) {
+              items.push(cur.join('\n').trim());
+              cur = [];
+            }
+            cur = [ln];
+            continue;
+          }
+          if (!t) {
+            if (cur.length > 0) cur.push(ln);
+            continue;
+          }
+          if (cur.length === 0) {
+            cur = [ln];
+          } else if (AC2_DATE_HEADER_RE.test(cur[0].trim())) {
+            cur.push(ln);
+          } else if (/^(?:-\s*)?(?:\(T\d+\b|\[T\d+\b|<turn_reference\b)/i.test(t)) {
+            items.push(cur.join('\n').trim());
+            cur = [ln];
+          } else {
+            cur.push(ln);
+          }
+          if (opensTurnRef) inTurnRef = true;
+          continue;
+        }
         if (!t) {
           if (cur.length > 0) {
             items.push(cur.join('\n').trim());
@@ -12166,6 +12332,7 @@
         } else {
           cur.push(ln);
         }
+        if (opensTurnRef) inTurnRef = true;
       }
       if (cur.length > 0) items.push(cur.join('\n').trim());
       return items.filter(Boolean);
@@ -12655,10 +12822,37 @@
       return maxEnd;
     };
 
-    // 6) [Archive Center: records of earlier turns ... / narrative guide ...] 섹션 (LF / CRLF 모두 안전, ac2-pdf 전송 마커 보호!)
+    // 6) [Archive Center: records of earlier turns ... / narrative guide ...] 섹션 (LF / CRLF 모두 안전, 날짜 그룹·공유 비밀 경계·ac2-pdf 전송 마커 보호!)
     const acRe = /\[Archive\s*Center:\s*(records\s+of\s+earlier\s+turns|narrative\s+guide)[^\r\n\]]*\]/gi;
-    const acContinuationRe =
+    const acGuideContinuationRe =
       /^(?:\[(?:Archive\s*Center:(?!\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)\b)|Plan\s+for\s+this\s+reply|Narrative\s+notes|Narrative\s+guide|for\s+the\s+lines\s+below)|(?:-\s*)?(?:\(T\d+\b|\[T\d+\b)|<turn_reference\b)/i;
+    const acRecordLineRe = /^(?:(?:-\s*)?(?:\(T\d+\b|\[T\d+\b)|<turn_reference\b)/i;
+    const acSecrecyLineRe = /^\[for\s+the\s+lines\s+below\b[^\r\n\]]*\][ \t]*(?:\r?\n|$)/i;
+    const acRecordsContinuationRe = {
+      test(afterBlank) {
+        if (!afterBlank) return false;
+        const firstLine = String(afterBlank).split(/\r?\n/, 1)[0].trim();
+        if (!firstLine) return false;
+        if (acRecordLineRe.test(firstLine)) return true;
+        if (/^\[(?:Archive\s*Center:(?!\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)\b)|(?:Plan\s+for\s+this\s+reply|Narrative\s+notes|Narrative\s+guide)\b)/i.test(firstLine)) {
+          return true;
+        }
+        const isDateHdr = AC2_DATE_HEADER_RE.test(afterBlank);
+        const isSecrecyHdr = acSecrecyLineRe.test(afterBlank);
+        if (!isDateHdr && !isSecrecyHdr) return false;
+        // 날짜 그룹 헤더 또는 비밀 공유 헤더 뒤에 실제 AC2 바디(또는 날짜/비밀 헤더 + 바디)가 이어질 때만 소비 (평문·시스템 지시문 삼킴 및 고아 헤더 차단!)
+        const linesAfter = String(afterBlank).split(/\r?\n/);
+        for (let k = 1; k < linesAfter.length; k++) {
+          const ln = linesAfter[k].trim();
+          if (!ln) continue;
+          if (sectionHeaderRe.test(ln) || isLikelySystemDirectiveParagraph(ln) || isLikelyStaticCardBlock(ln)) return false;
+          if (acRecordLineRe.test(ln)) return true;
+          if (AC2_DATE_HEADER_RE.test(ln + '\n') || acSecrecyLineRe.test(ln + '\n')) continue;
+          return false;
+        }
+        return false;
+      },
+    };
     const acHardLineStopRe =
       /\r?\n(?=(?:\[Archive\s*Center:\s*(?:records\s+of\s+earlier\s+turns|narrative\s+guide)\b|#{1,4}\s|(?:---+|===+)[ \t]*(?:\r?\n|$)|<(?!turn_reference\b|char>|user>|bot>)[a-zA-Z][\w-]*(?:\s+[^>\r\n]*)?>[ \t]*(?:\r?\n|$)))/i;
     while ((m = acRe.exec(s)) !== null) {
@@ -12667,11 +12861,66 @@
       if (overlapsProtectedOrExisting(start, start + m[0].length)) continue;
       const bodyStart = start + m[0].length;
       const rest = s.slice(bodyStart, getMaxEnd(start));
-      const relEnd = scanHeaderSectionEnd(rest, acContinuationRe, sectionHeaderRe, acHardLineStopRe);
+      const isGuide = /narrative\s+guide/i.test(m[1] || '');
+      // 닫힌 <turn_reference>...</turn_reference> 내부의 RP 대사("너는..." 등)·빈 줄·구분선이 경계 스캔/B4 컷에 걸리지 않도록 동일 길이 마스킹 사본으로 경계를 산출한다.
+      const scanTarget = isGuide
+        ? rest
+        : rest.replace(/<turn_reference\b[^>\r\n]*>[\s\S]*?<\/turn_reference>/gi, (seg) =>
+            '<turn_reference>' + 'x'.repeat(Math.max(0, seg.length - 16))
+          );
+      let relEnd = scanHeaderSectionEnd(scanTarget, isGuide ? acGuideContinuationRe : acRecordsContinuationRe, sectionHeaderRe, acHardLineStopRe);
+      if (!isGuide && relEnd > 0) {
+        // 단일 줄바꿈으로 바로 이어진 시스템 지시문·정적 카드·일반 날짜 평문([YYYY/MM/DD] prose)을 절대 삼키지 않는다 (B4)
+        const slice = scanTarget.slice(0, relEnd);
+        const lineMatches = [];
+        let pos = 0;
+        while (pos < slice.length) {
+          const nlIdx = slice.indexOf('\n', pos);
+          const rawEnd = nlIdx < 0 ? slice.length : nlIdx;
+          const lineNoCr = rawEnd > pos && slice.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+          lineMatches.push({ start: pos, end: lineNoCr, text: slice.slice(pos, lineNoCr).trim() });
+          if (nlIdx < 0) break;
+          pos = nlIdx + 1;
+        }
+        let cutIdx = -1;
+        for (let li = 0; li < lineMatches.length; li++) {
+          const t = lineMatches[li].text;
+          if (!t) continue;
+          if (isLikelySystemDirectiveParagraph(t) || isLikelyStaticCardBlock(t) || AC2_DATE_PROSE_LINE_RE.test(t)) {
+            cutIdx = li;
+            break;
+          }
+        }
+        if (cutIdx >= 0) {
+          // 비밀 공유 그룹 한가운데서 절단이 걸려 뒷부분 비밀 레코드가 라벨을 잃을 위험이 있으면 원문 전체를 안전 보존한다.
+          const secrecyBeforeCut = lineMatches.slice(0, cutIdx).some((l) => acSecrecyLineRe.test(l.text + '\n'));
+          const recordAfterCut = lineMatches.slice(cutIdx + 1).some((l) => acRecordLineRe.test(l.text));
+          if (secrecyBeforeCut && recordAfterCut) continue;
+          // 중단 줄 직전에 고아 날짜/비밀 헤더가 매달려 있으면 그 헤더 직전까지 함께 되감는다.
+          let rewindIdx = cutIdx;
+          while (rewindIdx > 0) {
+            const prevT = lineMatches[rewindIdx - 1].text;
+            if (!prevT) {
+              rewindIdx--;
+              continue;
+            }
+            if (AC2_DATE_HEADER_RE.test(prevT + '\n') || acSecrecyLineRe.test(prevT + '\n')) {
+              rewindIdx--;
+              continue;
+            }
+            break;
+          }
+          relEnd = rewindIdx > 0 ? lineMatches[rewindIdx - 1].end : 0;
+        }
+      }
       const end = bodyStart + relEnd;
       const bodyChunk = s.slice(bodyStart, end).trim();
       const chunk = s.slice(start, end).trim();
-      const isGuide = /narrative\s+guide/i.test(m[1] || '');
+      if (!isGuide && bodyChunk.length > 0) {
+        const lastNonBlank = bodyChunk.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() || '';
+        // 경계가 고아 [for the lines below] 헤더로 끝나는 모호한 구조는 분리하지 않고 원문 보존
+        if (/^\[for\s+the\s+lines\s+below\b[^\r\n\]]*\]$/i.test(lastNonBlank)) continue;
+      }
       if (bodyChunk.length > 0 && chunk.length >= 24) {
         pushSpan({
           start,
@@ -12922,6 +13171,9 @@
     const allowSmartSplit = meta?.allowSmartSplit !== false;
     const strategy = config?.ltmStrategy || 'auto';
     const splittableKind = meta?.splittableKind || 'auto';
+    const isAc2Records =
+      splittableKind === 'ac2_lines' || /^\[Archive\s*Center:\s*records\s+of\s+earlier\s+turns\b/i.test(trimmed);
+    const hasAc2Secrecy = isAc2Records && AC2_SECRECY_HEADER_RE.test(trimmed);
     const isBardWiki = splittableKind === 'bardwiki_sources' || looksLikeBardWikiBlock(trimmed);
     const promoteToPreEligible = Boolean(meta?.promoteToPreEligible) && isBardWiki && strategy !== 'tail';
     const slotKey = safeSlice(String(meta?.slotKey || `ltm:${label}`), 64);
@@ -12931,7 +13183,7 @@
     let items = [];
     let residual = null;
     let bwDemotedToTail = false;
-    if (allowSmartSplit && !isDirective && (strategy === 'smart_split' || strategy === 'auto')) {
+    if (allowSmartSplit && !isDirective && !hasAc2Secrecy && (strategy === 'smart_split' || strategy === 'auto')) {
       ({ items, residual } = splitLtmWithResidual(trimmed, splittableKind));
       const strippedRawLen = trimmed
         .replace(/<\/?[A-Za-z가-힣_][A-Za-z0-9가-힣 _-]{0,40}(?:\s+[^>\r\n]{0,120})?>/g, '')
@@ -12943,7 +13195,11 @@
       const withinItemCap = items.length <= MAX_SMART_SPLIT_ITEMS;
       if (coverageOk && withinItemCap && residual !== null) {
         const estTok = estimateTokens(trimmed);
-        if (
+        if (isAc2Records) {
+          // AC2는 매 턴 RAG 검색 결과와 상대 날짜가 바뀌므로 auto에서는 항상 전체 꼬리 이동해 40k 대화 프리픽스 보존·경계 진동·구 기억 동결 방지.
+          // 명시적 smart_split에서만 비-비밀 2항목 이상 AC2의 엄격 append-only 분할을 허용한다.
+          useSmartSplit = strategy === 'smart_split' && items.length >= 2;
+        } else if (
           isBardWiki &&
           items.length >= 1 &&
           items.length <= 2 &&
@@ -12991,7 +13247,7 @@
     }
 
     if (!useSmartSplit) {
-      if (state.ltmFrozenSlots?.[slotKey]?.promotedToPre) {
+      if (state.ltmFrozenSlots?.[slotKey] && (state.ltmFrozenSlots[slotKey].promotedToPre || isAc2Records)) {
         delete state.ltmFrozenSlots[slotKey];
       }
       dynamicTailItems.push({
@@ -13065,6 +13321,50 @@
     const coverageMatches = baseline.residual === residual &&
       baseline.items.length === prevSlot.itemHashes.length &&
       baseline.items.every((item, i) => fullHashWithLen(item) === prevSlot.itemHashes[i]);
+    if (isAc2Records) {
+      const turns = Number(prevSlot.turnsSinceBaseline) || 0;
+      const strictAppendOnly =
+        coverageMatches &&
+        items.length >= baseline.items.length &&
+        baseline.items.every((bItem, i) => items[i] === bItem);
+      const novelItems = strictAppendOnly ? items.slice(baseline.items.length) : [];
+      const baseTok = Math.max(1, estimateTokens(prevSlot.baselineText));
+      const deltaTok = novelItems.reduce((acc, x) => acc + estimateTokens(x), 0);
+      if (!strictAppendOnly || deltaTok > baseTok * 0.65 || turns >= 25) {
+        state.ltmFrozenSlots[slotKey] = {
+          baselineText: rawText,
+          itemHashes: currHashes.slice(0, MAX_SMART_SPLIT_ITEMS),
+          itemCount: items.length,
+          turnsSinceBaseline: 0,
+          updatedAt: ts,
+        };
+        state.ltmFrozenSlots = normalizeLtmFrozenSlots(state.ltmFrozenSlots);
+        return {
+          action: 'keep_in_place',
+          status: 'rebaselined',
+          cachedCount: items.length,
+          deltaCount: 0,
+          promotedToPre: false,
+        };
+      }
+      prevSlot.turnsSinceBaseline = turns + 1;
+      prevSlot.updatedAt = ts;
+      if (novelItems.length > 0) {
+        dynamicTailItems.push({
+          kind: 'memory_delta',
+          label: `${label} (신규 회상 +${novelItems.length})`,
+          text: novelItems.join('\n\n'),
+        });
+      }
+      return {
+        action: 'replace_with_baseline',
+        replacementText: prevSlot.baselineText,
+        status: 'split_delta',
+        cachedCount: baseline.items.length,
+        deltaCount: novelItems.length,
+        promotedToPre: false,
+      };
+    }
     const remaining = new Map();
     for (const item of baseline.items) remaining.set(item, (remaining.get(item) || 0) + 1);
     let matchedCount = 0;
@@ -13739,6 +14039,7 @@
       if (!isDis && typeof cm?.data === 'string' && cm.data.trim()) {
         const trimmedData = cm.data.trim();
         chatDataSet.add(trimmedData);
+        chatDataSet.add(trimmedData.replace(/\r\n?/g, '\n'));
         if (cm?.role === 'user') {
           lastActiveUserData = trimmedData;
           lastActiveUserChatId = cid;
@@ -13757,7 +14058,8 @@
       (m) =>
         m &&
         (m.removable === true ||
-          (typeof m.memo === 'string' && m.memo && chatIdSet.has(m.memo)))
+          (typeof m.memo === 'string' && m.memo && chatIdSet.has(m.memo)) ||
+          (typeof m.chatId === 'string' && m.chatId && chatIdSet.has(m.chatId)))
     );
 
     let newChatIdx = -1;
@@ -13789,10 +14091,29 @@
 
       // A host cut can leave a single explicit dialogue ID without removable or hydrated metadata.
       const knownId = [memo, m.chatId].find((id) => opts?.previousDialogueIds?.has(id));
+      const msgChatId = typeof m.chatId === 'string' ? m.chatId.trim() : '';
+      const hasVerifiedChatId = Boolean(
+        msgChatId &&
+          !msgChatId.startsWith('anon:') &&
+          (chatIdSet.has(msgChatId) || role === 'user')
+      );
+      const normContentTrim = contentStr.replace(/\r\n?/g, '\n').trim();
+      const matchesHydratedDialogue = Boolean(normContentTrim && (chatDataSet.has(contentStr.trim()) || chatDataSet.has(normContentTrim)));
+      const hasExplicitDialogueIdentity =
+        (role === 'user' || role === 'assistant') &&
+        !isNewChat &&
+        !isSupaMemory &&
+        !isExample &&
+        Boolean(m.removable === true || (memo && chatIdSet.has(memo)) || hasVerifiedChatId || matchesHydratedDialogue);
+      // B1: Pre-M4 PDF transport protection is decoupled from whole-message static pinning so PDF+<turn_reference> or PDF+[Memory] survives M4!
+      const ac2PdfCheckTarget = role === 'user' ? stripChatObjDialogueSpans(contentStr, chatObj) : contentStr;
+      const isProtectedAc2Pdf = !knownId && !hasExplicitDialogueIdentity && hasStructuralAc2PdfHeader(ac2PdfCheckTarget);
       let isChatMsg = false;
-      if ((role === 'user' || role === 'assistant') && !isNewChat && !isSupaMemory && !isExample) {
-        if (hasExplicitRemovableOrIds) {
-          isChatMsg = Boolean(m.removable === true || (memo && chatIdSet.has(memo)));
+      if (!isProtectedAc2Pdf && (role === 'user' || role === 'assistant') && !isNewChat && !isSupaMemory && !isExample) {
+        if (hasExplicitDialogueIdentity) {
+          isChatMsg = true;
+        } else if (hasExplicitRemovableOrIds) {
+          isChatMsg = false;
         } else if (newChatIdx >= 0) {
           isChatMsg = idx > newChatIdx && !isStandaloneLtmMessage(m, customRules);
         } else if (messages.length >= 3 && idx >= afterLeadingSys) {
@@ -13855,6 +14176,7 @@
             !it.isNewChat &&
             !it.isSupaMemory &&
             !it.isExample &&
+            !hasStructuralAc2PdfHeader(stripLineBoundedSubstring(normContent, normLastUser)) &&
             (normTrim === normLastUser ||
               stripEdgePairedLtm(normContent, customRules).cleaned.trim() === normLastUser ||
               (normLastUser.length >= 4 &&
@@ -13908,7 +14230,12 @@
       for (let candIdx = firstChatIdx - 1; candIdx >= 0; candIdx--) {
         const cand = items[candIdx];
         if (!cand || cand.isChatMsg) break;
-        if (cand.role === 'system' || cand.isSupaMemory || isStandaloneLtmMessage(cand.msg, customRules)) {
+        if (
+          cand.role === 'system' ||
+          cand.isSupaMemory ||
+          isStandaloneLtmMessage(cand.msg, customRules) ||
+          hasStructuralAc2PdfHeader(cand.contentStr)
+        ) {
           continue;
         }
         if (cand.role === 'assistant' && !cand.isExample) {
@@ -14983,11 +15310,85 @@
         !it.isGreeting &&
         !it.isExample &&
         !it.hasMultimodals &&
+        !(
+          it.role === 'user' &&
+          ((typeof it.msg.chatId === 'string' && it.msg.chatId.trim().length > 0 && !it.msg.chatId.startsWith('anon:')) ||
+            (it.memo && struct.chatIdSet?.has(it.memo)) ||
+            struct.chatDataSet?.has(it.contentStr.trim()) ||
+            struct.chatDataSet?.has(it.contentStr.replace(/\r\n?/g, '\n').trim()))
+        ) &&
         isStandaloneLtmMessage(it.msg, customRules)
       ) {
         const body = it.contentStr.trim();
         if (body) {
           const spans = extractInlineLtmSpans(body, { customRules });
+          // B3: 단일 메시지에 AC2 records + narrative guide가 결합된 경우 각 섹션을 고유 라벨로 분리 방출해 재진입 가이드 교체가 100% 식별 가능하도록 보장!
+          const isCombinedAc2WithGuide =
+            spans.length >= 2 &&
+            spans.every((sp) => sp && (sp.label === 'Archive Center' || sp.label === 'Archive Center (Guide)')) &&
+            spans.some((sp) => sp && sp.label === 'Archive Center (Guide)');
+          if (isCombinedAc2WithGuide) {
+            const rawStr = it.msg.content;
+            const rawSpans = extractInlineLtmSpans(rawStr, { customRules });
+            if (rawSpans.length === spans.length) {
+              let curContent = rawStr;
+              let mutAny = false;
+              const combKindCounts = new Map();
+              const combSlotKeys = rawSpans.map((sp) => {
+                const kKey = String(sp.label || 'ac2');
+                const kIdx = combKindCounts.get(kKey) || 0;
+                combKindCounts.set(kKey, kIdx + 1);
+                return `standalone:ac2comb:${it.origIdx}:${kKey}:${kIdx}`;
+              });
+              const combTail = [];
+              for (let sIdx = rawSpans.length - 1; sIdx >= 0; sIdx--) {
+                const sp = rawSpans[sIdx];
+                const rawSlice = curContent.slice(sp.start, sp.end);
+                const sKey = combSlotKeys[sIdx];
+                const res = processLtmBlockForAssist(
+                  rawSlice,
+                  {
+                    slotKey: sKey,
+                    label: sp.label,
+                    splittableKind: sp.splittableKind || 'auto',
+                    isMutableDirective: Boolean(sp.isMutableDirective),
+                    allowSmartSplit: it.region === 'pre' && !sp.isMutableDirective,
+                    isNewDistinctTurn,
+                  },
+                  state,
+                  config,
+                  combTail,
+                  nowMs
+                );
+                recordSplitStatus(res, it.region === 'pre' && (it.role === 'system' || isQualifyingStaticPreUserItem(struct, i, customRules)), sKey);
+                if (res.action === 'relocate_to_tail') {
+                  curContent = removeSpansPreservingSeam(curContent, [{ start: sp.start, end: sp.end }]);
+                  relocatedCount++;
+                  mutAny = true;
+                } else if (res.action === 'replace_with_baseline') {
+                  curContent = curContent.slice(0, sp.start) + res.replacementText + curContent.slice(sp.end);
+                  relocatedCount++;
+                  mutAny = true;
+                }
+              }
+              if (combTail.length > 0) {
+                dynamicTailItems.push(...combTail.reverse());
+              }
+              if (mutAny) {
+                it.msg.content = curContent;
+                it.contentStr = curContent;
+                if (!curContent.trim()) {
+                  propagateCachePointBackward(struct, it);
+                  it.removed = true;
+                } else {
+                  it.ltmManaged = true;
+                }
+              } else {
+                it.ltmManaged = true;
+              }
+              continue;
+            }
+          }
           const primarySpan = spans.length === 1 ? spans[0] : null;
           const isBardWikiMsg = looksLikeBardWikiBlock(body);
           let label = it.isSupaMemory
@@ -15073,10 +15474,12 @@
         }
       }
 
-      // 2B) 선두 system + 자격 있는 대형 정적 pre user 내부의 명시적 구분 장기기억 블록 추출 / 스마트 분할 (단일 메시지 Squash 제외 · LF/CRLF 모두 안전)
+      // 2B) 선두 system + 자격 있는 대형 정적 pre user (+ PDF+독립 LTM 복합 pre user) 내부의 명시적 구분 장기기억 블록 추출 / 스마트 분할
       if (
         it.region === 'pre' &&
-        (it.role === 'system' || isQualifyingStaticPreUserItem(struct, i, customRules)) &&
+        (it.role === 'system' ||
+          isQualifyingStaticPreUserItem(struct, i, customRules) ||
+          (it.role === 'user' && !it.isChatMsg && typeof it.msg.content === 'string' && hasStructuralAc2PdfHeader(it.msg.content))) &&
         typeof it.msg.content === 'string' &&
         struct.items.length >= 2 &&
         !it.hasMultimodals
@@ -15312,6 +15715,7 @@
         let isSplitChatOverflowLore = false;
         const inSplitWindow = splitWindowStart >= 0 && i > splitWindowStart;
         const body = it.contentStr.trim();
+        if (hasAc2PdfTransportMarker(body)) continue;
         if (loreWrapperIdxSet.has(i)) {
           if (!inSplitWindow) {
             continue;
@@ -15418,6 +15822,7 @@
         it.role === 'system' &&
         !it.isNewChat &&
         !it.hasMultimodals &&
+        !hasAc2PdfTransportMarker(it.contentStr) &&
         matchesAuthorNoteText(it.contentStr, struct.chatNote, charName, userName)
       ) {
         const body = it.contentStr.trim();
@@ -15455,6 +15860,7 @@
 
       if (it.region === 'post' && it.role === 'system' && !it.isChatMsg && !it.isExample && !it.hasMultimodals) {
         const body = it.contentStr.trim();
+        if (hasAc2PdfTransportMarker(body)) continue;
         // Author's Note는 슬롯 순서(postSysOrdinal)를 밀지 않도록 즉시 꼬리로 분리!
         if (matchesAuthorNoteText(body, struct.chatNote, charName, userName)) {
           if (body) {
@@ -19359,12 +19765,30 @@
     };
   }
 
-  function reconcileAlreadyAssistedAc2Guide(messages) {
+  function reconcileAlreadyAssistedAc2Guide(messages, chatObj) {
     if (!Array.isArray(messages) || messages.length === 0) return null;
     const quickGuideRe = /\[Archive\s*Center:\s*narrative\s+guide\b/i;
+    const tailMemo = `${ANCHAN_ASSIST_MEMO_PREFIX}tail`;
+    const chatIdSet = new Set();
+    const chatDataSet = new Set();
+    if (chatObj && Array.isArray(chatObj.message)) {
+      for (const cm of chatObj.message) {
+        if (!cm || typeof cm !== 'object') continue;
+        if (typeof cm.chatId === 'string' && cm.chatId.trim()) chatIdSet.add(cm.chatId.trim());
+        if (typeof cm.data === 'string' && cm.data.trim()) chatDataSet.add(cm.data.replace(/\r\n?/g, '\n').trim());
+      }
+    }
+
     const out = [];
     const extractedGuides = [];
     const seenGuideTexts = new Set();
+    const pushExtractedGuide = (sp) => {
+      const gText = String(sp?.text || '').trim();
+      if (gText && !seenGuideTexts.has(gText)) {
+        seenGuideTexts.add(gText);
+        extractedGuides.push(gText);
+      }
+    };
 
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
@@ -19375,9 +19799,62 @@
       const memo = typeof m.memo === 'string' ? m.memo : '';
       const hasMultimodals = Array.isArray(m.multimodals) && m.multimodals.length > 0;
       const isAnchanMsg = memo.startsWith(ANCHAN_ASSIST_MEMO_PREFIX);
+
+      // 안쨩 소유 anchan_assist_tail 내부에 새로 덧붙은(기존 [Memory Reference: Archive Center (Guide)] 직후가 아닌) 가이드도 구조적으로 분리·교체한다.
+      if (isAnchanMsg && memo === tailMemo && !hasMultimodals && typeof m.content === 'string' && quickGuideRe.test(m.content)) {
+        const content = m.content;
+        const rawAt = Math.max(...Object.values(GENERIC_TAIL_HEADERS).map((h) => content.lastIndexOf('\n\n' + h + '\n')));
+        const headPart = rawAt < 0 ? content : content.slice(0, rawAt);
+        const tailPart = rawAt < 0 ? '' : content.slice(rawAt);
+        const headGuideSpans = extractInlineLtmSpans(headPart).filter((sp) => {
+          if (!sp || sp.label !== 'Archive Center (Guide)') return false;
+          const beforeSpan = headPart.slice(0, sp.start);
+          const isManagedGuide = /(?:^|\r?\n)\[Memory Reference:\s*Archive Center \(Guide\)\][ \t]*\r?\n$/.test(beforeSpan);
+          return !isManagedGuide;
+        });
+        const tailGuideSpans = tailPart
+          ? extractInlineLtmSpans(tailPart).filter((sp) => sp && sp.label === 'Archive Center (Guide)')
+          : [];
+        if (headGuideSpans.length > 0 || tailGuideSpans.length > 0) {
+          for (const sp of headGuideSpans) pushExtractedGuide(sp);
+          for (const sp of tailGuideSpans) pushExtractedGuide(sp);
+          const nextHead = headGuideSpans.length > 0 ? removeSpansPreservingSeam(headPart, headGuideSpans) : headPart;
+          // B7: generic CRLF 영역(tailPart)에서 덧붙은 가이드 제거 시 원본 말미 CRLF 바이트를 손실 없이 보존한다.
+          let nextTail = tailPart;
+          if (tailGuideSpans.length > 0) {
+            for (let ti = tailGuideSpans.length - 1; ti >= 0; ti--) {
+              const sp = tailGuideSpans[ti];
+              let cutStart = sp.start;
+              const pre = nextTail.slice(0, cutStart);
+              const sep2 = pre.match(/(?:\r\n\r\n|\n\n)$/);
+              if (sep2) {
+                cutStart -= sep2[0].length;
+              } else {
+                const sep1 = pre.match(/(?:\r\n|\n)$/);
+                if (sep1) cutStart -= sep1[0].length;
+              }
+              nextTail = nextTail.slice(0, cutStart) + nextTail.slice(sp.end);
+            }
+          }
+          out.push({ ...m, content: nextHead + nextTail });
+          continue;
+        }
+        out.push(m);
+        continue;
+      }
+
+      const isUserRole = m.role === 'user';
+      const hasExplicitUserIdentity =
+        isUserRole &&
+        (Boolean(m.removable) ||
+          (typeof m.chatId === 'string' && m.chatId.trim().length > 0) ||
+          (memo && chatIdSet.has(memo)) ||
+          (typeof m.content === 'string' && chatDataSet.has(m.content.replace(/\r\n?/g, '\n').trim())));
+
       const isEligibleHostMsg =
         !isAnchanMsg &&
         !hasMultimodals &&
+        !hasExplicitUserIdentity &&
         typeof m.content === 'string' &&
         !m.removable &&
         memo !== 'NewChat' &&
@@ -19387,7 +19864,7 @@
         (m.role === 'system' ||
           memo === 'supaMemory' ||
           memo === 'hypaMemory' ||
-          /^\[Archive\s*Center:\s*narrative\s+guide\b/i.test(m.content.trim()));
+          /^\[Archive\s*Center:\s*(?:narrative\s+guide|records\s+of\s+earlier\s+turns)\b/i.test(m.content.trim()));
 
       if (!isEligibleHostMsg) {
         out.push(m);
@@ -19400,15 +19877,15 @@
         continue;
       }
 
-      for (const sp of guideSpans) {
-        const gText = String(sp.text || '').trim();
-        if (gText && !seenGuideTexts.has(gText)) {
-          seenGuideTexts.add(gText);
-          extractedGuides.push(gText);
-        }
+      const cleaned = removeSpansPreservingSeam(m.content, guideSpans);
+      if (isUserRole && cleaned.trim() && !isStandaloneLtmMessage({ role: 'user', content: cleaned })) {
+        // 진짜 유저 대사와 가이드가 섞인 익명 user 메시지는 보존한다.
+        out.push(m);
+        continue;
       }
 
-      const cleaned = removeSpansPreservingSeam(m.content, guideSpans);
+      for (const sp of guideSpans) pushExtractedGuide(sp);
+
       if (!cleaned.trim()) {
         if (m.cachePoint && out.length > 0 && out[out.length - 1] && typeof out[out.length - 1] === 'object') {
           out[out.length - 1] = { ...out[out.length - 1], cachePoint: true };
@@ -19421,7 +19898,6 @@
     if (extractedGuides.length === 0) return null;
 
     const newGuideSections = extractedGuides.map((g) => `[Memory Reference: Archive Center (Guide)]\n${g}`);
-    const tailMemo = `${ANCHAN_ASSIST_MEMO_PREFIX}tail`;
     const tailIdx = out.findIndex((m) => m && typeof m === 'object' && m.memo === tailMemo && typeof m.content === 'string');
 
     if (tailIdx >= 0) {
@@ -20017,18 +20493,26 @@
         if (conflict.reason !== 'aux_plugin_prompt' && conflict.reason !== 'already_assisted' &&
             conflict.reason !== 'non_model_type') originalRooms.delete(chatKey);
         if (conflict.reason === 'already_assisted' && config.modules.tailRelocation) {
-          const ac2Sync = reconcileAlreadyAssistedAc2Guide(messages);
+          const ac2Sync = reconcileAlreadyAssistedAc2Guide(messages, ctx?.chatObj);
           if (ac2Sync && ac2Sync.modified) {
             const afterEstTokens = ac2Sync.messages.reduce(
               (acc, m) => acc + estimateTokens(typeof m?.content === 'string' ? m.content : flattenContentValue(m?.content).text),
               0
             );
+            const syncAc2Pdf = messages.some((m) => {
+              if (!m || m.removable || m.role === 'assistant' || typeof m.content !== 'string') return false;
+              if (typeof m.chatId === 'string' && m.chatId.trim()) return false;
+              const target = m.role === 'user' ? stripChatObjDialogueSpans(m.content, ctx?.chatObj) : m.content;
+              return hasStructuralAc2PdfHeader(target);
+            });
             return {
               messages: ac2Sync.messages,
               modified: true,
               nextChatState: safeOrigState,
               telemetry: {
                 ...baseTelemetry,
+                ac2: true,
+                ac2Pdf: syncAc2Pdf,
                 afterEstTokens,
                 status: 'applied',
                 reason: 'already_assisted_ac2_guide_sync',
@@ -20786,6 +21270,34 @@
       const staticAnchorPlacement =
         hasPreStatic && hasTurnStatic ? 'mixed' : hasPreStatic ? 'pre' : hasTurnStatic ? 'turn' : '';
 
+      const isEligibleOrigAc2Msg = (m, idx) => {
+        if (!m || m.removable || m.role === 'assistant' || typeof m.content !== 'string') return false;
+        if (typeof m.chatId === 'string' && m.chatId.trim()) return false;
+        if (typeof m.memo === 'string' && m.memo && struct.chatIdSet?.has(m.memo)) return false;
+        if (struct.items[idx]?.isChatMsg) return false;
+        if (m.role === 'user' && (struct.chatDataSet?.has(m.content.trim()) || struct.chatDataSet?.has(m.content.replace(/\r\n?/g, '\n').trim()))) {
+          return false;
+        }
+        return true;
+      };
+      const origAc2Target = (m, idx) => {
+        if (!isEligibleOrigAc2Msg(m, idx)) return '';
+        return m.role === 'user' ? stripChatObjDialogueSpans(m.content, ctx?.chatObj) : m.content;
+      };
+      const origAc2Pdf = messages.some((m, idx) => {
+        const target = origAc2Target(m, idx);
+        return Boolean(target && hasStructuralAc2PdfHeader(target));
+      });
+      const origAc2 =
+        origAc2Pdf ||
+        messages.some((m, idx) => {
+          const target = origAc2Target(m, idx);
+          if (!target) return false;
+          return extractInlineLtmSpans(target, { customRules: config.customLtmRules }).some(
+            (sp) => sp && (sp.label === 'Archive Center' || sp.label === 'Archive Center (Guide)')
+          );
+        });
+
       const result = {
         messages: modified ? out : messages,
         modified,
@@ -20793,6 +21305,8 @@
         telemetry: {
           ...baseTelemetry,
           bardWiki: messages.some((m) => typeof m.content === 'string' && containsBardWikiMaterial(m.content)),
+          ac2: origAc2,
+          ac2Pdf: origAc2Pdf,
           hostContextCut: effectiveHostContextCut,
           rewind: Boolean(looksFullReset || isTrueRewind),
           externalLtm: struct.items.some(it=>it.isSupaMemory || it.ltmManaged || it.hadExplicitLtm),
@@ -21776,6 +22290,39 @@
     return '별도 캐시 핀 없음';
   }
 
+  function deriveAc2RoomEvidence(rows, tel, roomVerified) {
+    if (!roomVerified) return { ac2: false, ac2Pdf: false };
+    const cleanRows = (Array.isArray(rows) ? rows : []).filter((r) => r && !r.bodyTruncated && !r.truncatedRawOnly);
+    const latestRow = cleanRows[0] || null;
+    const rowTs = Number.isFinite(latestRow?.rawTs) ? latestRow.rawTs : Number.isFinite(latestRow?.ts) ? latestRow.ts : 0;
+    const telTs = Number.isFinite(tel?.ts) ? tel.ts : 0;
+    const hasRowAc2 = cleanRows.some((r) => r.ac2 || r.ac2Pdf);
+    const ac2 = Boolean(tel?.ac2 || tel?.ac2Pdf || hasRowAc2);
+    let ac2Pdf = false;
+    if (tel?.ac2Pdf) {
+      // B5/C1: 동일 턴 post-interceptor 치환은 PDF 감지를 유지하되, 10초 이후 도착한 비-PDF 검증 턴(평문 AC2 또는 비-멀티모달 일반 턴)은 오래된 PDF telemetry를 해제한다.
+      const newerNonPdfWire = Boolean(
+        latestRow &&
+          latestRow.ac2Pdf === false &&
+          (latestRow.ac2 === true || !latestRow.hasMultimodal) &&
+          !(latestRow.wireFidelity && matchesTelemetry210(tel, latestRow.wireFidelity)) &&
+          (telTs === 0 || rowTs > telTs + 10000)
+      );
+      ac2Pdf = !newerNonPdfWire;
+    } else if (latestRow?.ac2Pdf) {
+      // 더 최신 원본 telemetry가 명시적으로 평문 AC2(ac2:true, ac2Pdf:false)로 전환된 경우에만 해제
+      ac2Pdf = !(tel && tel.ac2 === true && tel.ac2Pdf === false && telTs > rowTs + 1000);
+    } else if (latestRow && latestRow.ac2 && !latestRow.ac2Pdf) {
+      // 최신 검증 행이 평문 AC2 헤더를 직접 전송했으면 PDF 모드가 꺼졌음이 확인됨
+      ac2Pdf = false;
+    } else if (!tel && latestRow?.hasMultimodal) {
+      // 보정 OFF 환경에서 연속 멀티모달 구간 직전 기준 행이 실제 PDF였던 경우만 유지(이미 평문 AC2로 해제된 과거 PDF 유령 재발화 차단)
+      const priorBase = cleanRows.find((r) => r.ac2Pdf || r.ac2 || !r.hasMultimodal);
+      ac2Pdf = Boolean(priorBase?.ac2Pdf);
+    }
+    return { ac2: ac2 || ac2Pdf, ac2Pdf };
+  }
+
   function buildFlagshipViewModel(input = {}) {
     const { history = [], chatKey, diagnostics = {}, nowMs = Date.now() } = input;
     const config = normalizeAssistConfig(input.assistConfig);
@@ -21853,6 +22400,22 @@
       xray, retention: evaluateRetentionScenarios(history, chatKey, limit),
       economics: buildObservedEconomics(history, chatKey, limit),
       tuner: deriveAssistRecommendations({ ...caps, prompt }, evidence, config),
+      ac2Preset: (() => {
+        const ev = deriveAc2RoomEvidence(rows, tel, roomVerified);
+        const changes = deriveAc2PresetChanges(config);
+        const ac2UndoRec = input.ac2Undo;
+        const canUndo = Boolean(
+          ac2UndoRec?.changes?.length && (!ac2UndoRec.roomKey || ac2UndoRec.roomKey === chatKey)
+        );
+        return {
+          ac2: ev.ac2,
+          ac2Pdf: ev.ac2Pdf,
+          changes,
+          canUndo,
+          masterEnabled: Boolean(config.enabled),
+          enablesGenericNote: Boolean(genericCorrectionEnabled(config) && config.modules.systemFreeze),
+        };
+      })(),
       generic: { pause: describeGenericPause(config, tel, prompt, chatKey), enabled: config.enabled,
         tail: config.modules.genericTailStrip, split: config.modules.genericSmartSplit },
       undo: input.undo?.changes?.length || 0, storageLocked: Boolean(input.storageLocked),
@@ -22097,6 +22660,55 @@
     </section>`;
   }
 
+  function renderAc2Preset(vm) {
+    const p = vm.ac2Preset || { ac2: false, ac2Pdf: false, changes: [], canUndo: false, masterEnabled: false, enablesGenericNote: false };
+    const locked = vm.storageLocked || vm.busy;
+    const value = (v) => typeof v === 'boolean' ? (v ? '켬' : '끔') :
+      ({ auto: '자동', tail: '꼬리', smart_split: '분리' })[v] || '미확인';
+    const labels = {
+      tailRelocation: 'M2 깊이·장기기억',
+      ltmStrategy: '장기기억 전략',
+      systemFreeze: 'M3 시스템 동결',
+    };
+    const statusBadge = p.ac2Pdf
+      ? '<span class="ag-v1-badge ag-v1-badge-warn">PDF 전송 감지</span>'
+      : p.ac2
+        ? '<span class="ag-v1-badge ag-v1-badge-good">현재 방 감지</span>'
+        : '<span class="ag-v1-badge ag-v1-badge-muted">미감지</span>';
+    const diff = p.changes.map((item) => flagshipPair(labels[item.key] || item.key,
+      value(item.before) + ' → ' + value(item.after))).join('');
+    const pdfBanner = p.ac2Pdf
+      ? '<div class="ag-v1-callout ag-v1-callout-warn" id="ag-v1-ac2-pdf-warn"><strong>ac2-pdf 전송 감지됨 · 프리셋 적용 차단</strong><span>PDF 전송 모드에서는 본문이 후행 치환되므로 캐시 보정과 자동 보정을 끄고 감시 전용으로 사용해 주세요.</span></div>'
+      : '';
+    const diffHtml = p.ac2Pdf
+      ? ''
+      : diff
+        ? `<div class="ag-v1-callout" id="ag-v1-ac2-diff">${diff}${p.enablesGenericNote ? '<span class="ag-v1-hint">M3를 끄면 켜 둔 앞쪽 데이터 보정이 다시 동작할 수 있습니다.</span>' : ''}</div>`
+        : '<div class="ag-v1-callout ag-v1-callout-good" id="ag-v1-ac2-applied"><strong>적용됨</strong><span>현재 전역 설정이 AC2 호환 기준과 일치합니다.</span></div>';
+    const applyDisabled = locked || p.ac2Pdf || !p.changes.length;
+    const applyLabel = !p.ac2Pdf && !p.changes.length ? '적용됨' : '호환 설정 적용';
+    const stateAttr = p.ac2Pdf ? 'pdf' : p.ac2 ? 'detected' : 'undetected';
+    return `<section class="ag-v1-card ag-v1-ac2" id="ag-v1-ac2" data-ac2-state="${stateAttr}">
+      <div class="ag-v1-row">
+        <h3>Archive Center 2 호환 프리셋</h3>
+        <div class="ag-v1-badges">${statusBadge}<span class="ag-v1-badge">전역 설정</span></div>
+      </div>
+      <p class="ag-v1-hint">AC2의 회상 기억과 장기기억 처리 방식을 맞춥니다. 전체 켜기와 청크 윈도우(M4) 설정은 유지합니다.</p>
+      ${pdfBanner}
+      ${diffHtml}
+      <div class="ag-v1-controls">
+        <button type="button" class="ag-btn ag-btn-primary" id="ag-v1-ac2-apply" ${applyDisabled ? 'disabled' : ''}>${applyLabel}</button>
+        <button type="button" class="ag-btn" id="ag-v1-ac2-undo" ${locked || !p.canUndo ? 'disabled' : ''}>되돌리기</button>
+        ${!p.masterEnabled && !p.ac2Pdf ? `<span class="ag-v1-hint">${p.changes.length ? '보정 OFF · 적용해도 설정만 저장됩니다' : '보정 OFF · 설정만 저장됨'}</span>` : ''}
+      </div>
+      <div class="ag-v1-list ag-v1-ac2-guide">
+        <p class="ag-v1-hint">AC2 내 캐시 환경 → 기본 (추천) · 안쨩은 플러그인 목록 맨 아래</p>
+        <p class="ag-v1-hint">긴 대화 정리는 아래 3번 청크 윈도우(M4)를 참고하세요.</p>
+        <p class="ag-v1-hint">ac2-pdf 전송 사용 시 캐시 보정을 끄고 감시 전용으로 사용하세요.</p>
+      </div>
+    </section>`;
+  }
+
   function renderLoreScan(vm) {
     const scan = vm.loreScan;
     const message = vm.scanning ? '현재 방 확인 중…' : scan ? '이 방의 로어북을 확인하지 못했습니다. 방을 열고 다시 시도하세요.' :
@@ -22115,7 +22727,7 @@
   }
 
   function renderFlagshipHtml(vm, tab = 'logs') {
-    const body = tab === 'assist' ? renderGenericControls(vm) + renderTuner(vm) + renderLoreScan(vm) :
+    const body = tab === 'assist' ? renderGenericControls(vm) + renderTuner(vm) + renderAc2Preset(vm) + renderLoreScan(vm) :
       renderWireSummary(vm) + renderWhatIf(vm.preview) + renderPromptXRay(vm.xray) +
       renderRoomEconomics(vm) + renderRetentionAdvice(vm.retention);
     return `<div class="ag-v1" data-view="${tab === 'assist' ? 'assist' : 'logs'}">${body}</div>`;
@@ -22161,6 +22773,13 @@
           font-size: 11px; font-weight: 650; padding: 2px 8px; border-radius: 20px; max-width: 100%;
           color: var(--ag-accent); border: 1px solid var(--ag-line); background: var(--ag-inset);
         }
+        .ag-v1 .ag-v1-badges { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; max-width: 100%; }
+        .ag-v1 .ag-v1-badge-good { color: var(--ag-good); border-color: var(--ag-good); }
+        .ag-v1 .ag-v1-badge-warn { color: var(--ag-warn); border-color: var(--ag-warn); }
+        .ag-v1 .ag-v1-badge-muted { color: var(--ag-muted); }
+        .ag-v1 .ag-v1-ac2[data-ac2-state="undetected"] { border-style: dashed; }
+        .ag-v1 .ag-v1-ac2[data-ac2-state="pdf"] { border-color: var(--ag-warn); }
+        .ag-v1 .ag-v1-ac2-guide { gap: 3px; border-top: 1px solid var(--ag-line); padding-top: 7px; }
         .ag-v1 .ag-v1-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
         .ag-v1 .ag-v1-stat { border-radius: 8px; background: var(--ag-inset); padding: 9px 10px; }
         .ag-v1 .ag-v1-stat strong, .ag-v1 .ag-v1-stat span { display: block; }
@@ -22180,6 +22799,8 @@
           background: var(--ag-inset); border-inline-start: 3px solid var(--ag-fill); border-radius: 6px;
           display: grid; gap: 2px; padding: 8px 10px;
         }
+        .ag-v1 .ag-v1-callout-warn { border-inline-start-color: var(--ag-warn); }
+        .ag-v1 .ag-v1-callout-good { border-inline-start-color: var(--ag-good); }
         .ag-v1 .ag-v1-details { padding: 8px 0 0; border-top: 1px solid var(--ag-line); }
         .ag-v1 .ag-v1-details > summary { cursor: pointer; color: var(--ag-accent); font-weight: 650; padding-block: 2px; }
         .ag-v1 .ag-v1-details[open] > summary { margin-bottom: 6px; }
@@ -23181,6 +23802,7 @@
         }
         @media (forced-colors: active) {
           .ag-receipt-fallback, .ag-receipt-fallback-ta { border: 2px solid canvastext; }
+          .ag-v1 .ag-v1-ac2, .ag-v1 .ag-v1-ac2 .ag-v1-callout, .ag-v1 .ag-v1-ac2 .ag-v1-badge { border: 1px solid canvastext; }
         }
         @media (pointer: coarse) {
           .ag-modal .ag-btn, .ag-modal .ag-btn-sm, .ag-modal .ag-tab, .ag-modal .ag-help-btn,
@@ -23190,6 +23812,7 @@
           .ag-modal #ag-simple-more-summary, .ag-modal .ag-simple-warm-label,
           .ag-modal #ag-simple-idle-toggle, .ag-modal #ag-simple-consult,
           .ag-modal #ag-copy-receipt-btn, .ag-modal #ag-simple-copy-receipt-btn, .ag-modal #ag-receipt-fallback-close,
+          .ag-modal #ag-v1-ac2-apply, .ag-modal #ag-v1-ac2-undo,
           .ag-modal .ag-diag-details > summary {
             min-height: 36px; min-width: 36px;
           }
@@ -25657,6 +26280,7 @@
     let showIgnoredAuxLogs = false;
     let showVerifiedRoomOnly = false;
     let tunerUndo = null;
+    let ac2PresetUndo = null;
     let assistPatchBusy = false;
     let loreScanBusy = false;
     const loreScanByRoom = new Map();
@@ -26764,6 +27388,7 @@
         activeBlobUrls.clear();
         clearObservedAlwaysLoreRamCache();
         tunerUndo = null;
+        ac2PresetUndo = null;
         loreScanByRoom.clear();
         lastBeforeRequestHintByChat.clear();
         assistTelemetryHistoryByChat.clear();
@@ -33072,7 +33697,7 @@
         history: store.mainHistory, chatKey: lastKnownChatKey, roomVerified: lastKnownChatKeyHasStableId,
         assistConfig, telemetry: getScopedAssistTelemetry(lastKnownChatKey), promptCaps: {},
         hostCaps: store.hostCaps, diagnostics: store.diagnostics, storageLocked: assistStorageLoadFailed,
-        undo: tunerUndo, busy: assistPatchBusy, loreScan: loreScanByRoom.get(lastKnownChatKey),
+        undo: tunerUndo, ac2Undo: ac2PresetUndo, busy: assistPatchBusy, loreScan: loreScanByRoom.get(lastKnownChatKey),
         scanning: loreScanBusy, verifiedOnly: showVerifiedRoomOnly,
       });
     }
@@ -33143,6 +33768,77 @@
       }
     }
 
+    async function applyAc2PresetAction(view, reverting) {
+      if (assistPatchBusy || assistStorageLoadFailed || isUnloaded) return;
+      const key = lastKnownChatKey;
+      const startRev = digest210('revision', [assistToggleEpoch, assistConfig]);
+      if (reverting) {
+        if (!ac2PresetUndo || (ac2PresetUndo.roomKey && ac2PresetUndo.roomKey !== key)) {
+          renderDashboard();
+          showTempToast('현재 방에서 되돌릴 AC2 프리셋 기록이 없습니다.');
+          return;
+        }
+      } else {
+        const preCheck = currentFlagshipView().ac2Preset;
+        if (preCheck?.ac2Pdf) {
+          renderDashboard();
+          showTempToast('ac2-pdf 전송이 감지되어 프리셋 적용을 막았습니다. 보정을 끄고 감시 전용으로 사용해 주세요.');
+          return;
+        }
+      }
+      const initialAction = reverting
+        ? undoAc2PresetConfig(assistConfig, ac2PresetUndo)
+        : applyAc2PresetConfig(assistConfig, { changes: deriveAc2PresetChanges(assistConfig) });
+      if (!initialAction.changed) {
+        if (reverting) ac2PresetUndo = null;
+        renderDashboard();
+        showTempToast(reverting ? '직접 바꾼 설정을 유지했습니다.' : '이미 AC2 호환 기준이 적용되어 있습니다.');
+        return;
+      }
+      assistPatchBusy = true;
+      renderDashboard();
+      let result = '저장에 실패해 이전 설정을 유지했습니다.';
+      try {
+        const room = await readRequestRoom();
+        const trustedKey = isTrustedRamChatKey(key);
+        if (isUnloaded || key !== lastKnownChatKey || (trustedKey ? room?.key !== key : Boolean(room))) {
+          result = '현재 방이 변경되어 적용을 취소했습니다. 다시 확인해 주세요.';
+        } else if (digest210('revision', [assistToggleEpoch, assistConfig]) !== startRev) {
+          result = '설정이 먼저 변경되어 적용을 취소했습니다. 다시 시도해 주세요.';
+        } else {
+          const freshView = currentFlagshipView();
+          if (!reverting && freshView.ac2Preset?.ac2Pdf) {
+            result = 'ac2-pdf 전송이 감지되어 프리셋 적용을 막았습니다. 보정을 끄고 감시 전용으로 사용해 주세요.';
+          } else {
+            const action = reverting
+              ? undoAc2PresetConfig(assistConfig, ac2PresetUndo)
+              : applyAc2PresetConfig(assistConfig, freshView.ac2Preset);
+            if (!action.changed) {
+              if (reverting) ac2PresetUndo = null;
+              result = reverting ? '직접 바꾼 설정을 유지했습니다.' : '이미 AC2 호환 기준이 적용되어 있습니다.';
+            } else if (await saveReviewedConfig(action.config, reverting ? undefined : key)) {
+              ac2PresetUndo = reverting ? null : action.undo ? { ...action.undo, roomKey: key } : null;
+              result = reverting
+                ? action.skipped
+                  ? '직접 바꾼 값을 제외하고 AC2 프리셋 전 설정으로 되돌렸습니다.'
+                  : 'AC2 호환 프리셋 적용 전 설정으로 되돌렸습니다.'
+                : assistConfig.enabled
+                  ? 'Archive Center 2 호환 설정을 적용했습니다. 이 세션에서 되돌릴 수 있습니다.'
+                  : 'Archive Center 2 호환 설정을 저장했습니다. (보정 OFF · 설정만 저장됨 · 되돌리기 가능)';
+            }
+          }
+        }
+      } catch {
+        // 저장 실패 시 기존 설정과 되돌리기 기록을 그대로 유지한다.
+      } finally {
+        assistPatchBusy = false;
+        if (!isUnloaded && isDashboardOpen) {
+          renderDashboard();
+          showTempToast(result);
+        }
+      }
+    }
+
     async function runRoomLoreScan() {
       if (loreScanBusy) return;
       loreScanBusy = true;
@@ -33197,6 +33893,8 @@
     function bindDashboardAssistTabEvents(view) {
       document.getElementById('ag-v1-tune')?.addEventListener('click', () => applyTunerAction(view, false));
       document.getElementById('ag-v1-undo')?.addEventListener('click', () => applyTunerAction(view, true));
+      document.getElementById('ag-v1-ac2-apply')?.addEventListener('click', () => applyAc2PresetAction(view, false));
+      document.getElementById('ag-v1-ac2-undo')?.addEventListener('click', () => applyAc2PresetAction(view, true));
       document.getElementById('ag-v1-scan-lore')?.addEventListener('click', runRoomLoreScan);
       document.getElementById('ag-v1-reset-generic')?.addEventListener('click', resetCurrentGenericLearning);
       const guardAssistEdit = (opts) => {
@@ -33231,6 +33929,7 @@
         assistChatStates.clear();
         clearObservedAlwaysLoreRamCache();
         tunerUndo = null;
+        ac2PresetUndo = null;
         loreScanByRoom.clear();
         assistLastTelemetryByChat.clear();
         assistTelemetryHistoryByChat.clear();
